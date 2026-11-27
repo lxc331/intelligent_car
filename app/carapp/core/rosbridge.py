@@ -22,9 +22,11 @@ class RosBridge:
     DEAD_SECONDS = 12
     WATCHDOG_SECONDS = 1
     def __init__(self, host, port=9090, on_message=None, on_status=None, log=None,
-                 connection_guard=None):
+                 connection_guard=None, label=None):
         self.host = host
         self.port = port
+        # 多车并行时用来区分线程/日志/指标；缺省退化成地址。
+        self.label = str(label or host)
         self.on_message = on_message or (lambda topic, msg: None)
         self.on_status = on_status or (lambda connected, detail="": None)
         self.log = log or (lambda text: None)
@@ -40,21 +42,54 @@ class RosBridge:
         self._svc_waiters = {}   # id -> callback
         self._svc_seq = 0
 
+        # 连接质量指标：多车界面需要回答"哪台车多久没消息了"。
+        # 只由接收线程写、任意线程读，统一走 _stats_lock。
+        self._stats_lock = threading.Lock()
+        self._messages = 0               # 收到的 publish 消息总数
+        self._topics = {}                # topic -> 收到条数
+        self._last_message_at = 0.0
+        self._connected_since = 0.0
+        self._connect_count = 0          # 成功建立的连接次数（含首次）
+
     # ---------- 对外接口 ----------
     @property
     def connected(self):
         return self._connected
 
+    def stats(self):
+        """当前连接质量快照；供 UI/诊断读取，不阻塞接收线程。"""
+        now = time.monotonic()
+        with self._stats_lock:
+            last = self._last_message_at
+            since = self._connected_since
+            return {
+                "label": self.label,
+                "host": self.host,
+                "port": self.port,
+                "connected": self._connected,
+                "connected_for": (now - since) if since else 0.0,
+                "last_message_age": (now - last) if last else None,
+                "messages": self._messages,
+                "topics": dict(self._topics),
+                "reconnects": max(0, self._connect_count - 1),
+            }
+
     def start(self):
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="rosbridge", daemon=True)
+        self._thread = threading.Thread(target=self._run,
+                                        name="rosbridge:%s" % self.label, daemon=True)
         self._thread.start()
 
     def stop(self):
         self._stop.set()
         self._close()
+        # 让调用方（切车/退出）能确认线程真的退出了，避免多车时线程堆积。
+        thread = self._thread
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=2.0)
 
     def publish(self, topic, msg):
         return self._send({"op": "publish", "topic": topic, "msg": msg})
@@ -111,6 +146,13 @@ class RosBridge:
     def _set_connected(self, value, detail=""):
         if self._connected != value:
             self._connected = value
+            if value:
+                with self._stats_lock:
+                    self._connect_count += 1
+                    self._connected_since = time.monotonic()
+            else:
+                with self._stats_lock:
+                    self._connected_since = 0.0
             self.on_status(value, detail)
 
     def _run(self):
@@ -132,7 +174,7 @@ class RosBridge:
                     ws.send_text(json.dumps(self._subscription_payload(topic, throttle)))
                 ws.sock.settimeout(None)
                 threading.Thread(target=self._heartbeat, args=(ws, heartbeat_done),
-                                 name="ros-heartbeat", daemon=True).start()
+                                 name="ros-heartbeat:%s" % self.label, daemon=True).start()
                 while not self._stop.is_set():
                     raw = ws.recv_text()
                     if raw:
@@ -172,7 +214,16 @@ class RosBridge:
         op = data.get("op")
         if op == "publish":
             topic = data.get("topic", "")
-            self.on_message(topic, data.get("msg"))
+            with self._stats_lock:
+                self._messages += 1
+                self._topics[topic] = self._topics.get(topic, 0) + 1
+                self._last_message_at = time.monotonic()
+            try:
+                self.on_message(topic, data.get("msg"))
+            except Exception as exc:
+                # 单条消息的处理异常不能拖垮整条连接：否则一台车上的一个坏消息
+                # 会让它陷入"断开-重连"循环，还会连带影响同车的其他话题。
+                self.log("处理 %s 上的消息失败：%s" % (topic or "未知话题", exc))
         elif op == "service_response":
             waiter = self._svc_waiters.pop(data.get("id"), None)
             if waiter:

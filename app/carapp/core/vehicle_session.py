@@ -1,0 +1,401 @@
+# -*- coding: utf-8 -*-
+"""一台车的完整运行时：连接、状态、画面、标定、会话代号。
+
+设计要点（多车并行）
+--------------------
+· **一个实例 = 一台车**。会话之间不共享任何可变对象，命令只会走自己的
+  ``bridge``，所以"发给 A 的指令被 B 收到"在物理上不可能发生。
+· **会话代号（generation）属于会话自己**：重连只影响本会话，切车也不再
+  需要全局计数器。所有跨线程回调都带 generation，旧会话的数据会被丢弃。
+· **状态机代替散落的布尔**：``stopped / connecting / online / degraded``
+  加一个原因字符串，界面不需要自己拼 ``ws_connected and cam_connected``。
+· **标定属于会话**：``calibration`` 是这台车的有效参数，不写回全局配置，
+  两台车并行时不会互相覆盖云台限位。
+
+本模块不依赖 Tk：所有方法都可以在无窗口环境下测试。
+"""
+
+import math
+import queue
+import threading
+import time
+
+from carapp.core.camera import CameraStream
+from carapp.core.realtime_ros import RealtimeRosDelivery
+from carapp.core.rosbridge import RosBridge
+from carapp.model.state import CarState
+
+# 底盘指令上限；接车时由工厂按配置覆盖。超限直接拒绝而不是悄悄截断。
+DEFAULT_MAX_SPEED = .20
+DEFAULT_MAX_TURN = .80
+
+# 会话状态
+STOPPED = "stopped"
+CONNECTING = "connecting"
+ONLINE = "online"
+DEGRADED = "degraded"
+
+
+def compute_status(*, started, ws_connected, cam_connected, identity_ok=None,
+                   camera_expected=True):
+    """把若干独立信号收敛成 (状态, 原因)。纯函数，便于离线验证。"""
+    if not started:
+        return STOPPED, "未连接"
+    if identity_ok is False:
+        return DEGRADED, "车辆身份不符，已禁止下发指令"
+    if not ws_connected:
+        return CONNECTING, "等待 ROS 连接"
+    if camera_expected and not cam_connected:
+        return DEGRADED, "ROS 已连接，画面未就绪"
+    return ONLINE, "在线"
+
+
+def _as_callbacks(value):
+    """功能页可能返回单个回调，也可能返回回调列表，这里统一成元组。"""
+    if value is None:
+        return ()
+    if callable(value):
+        return (value,)
+    return tuple(value)
+
+
+class VehicleSession:
+    """一台车。创建后调用 :meth:`start`，退出时调用 :meth:`stop`。
+
+    参数里的 ``bridge_factory`` / ``camera_factory`` / ``identity_provider``
+    都可以注入假实现，测试不需要真车与真网络。
+    """
+
+    def __init__(self, profile_id, host, *, name="", transport="sta",
+                 ws_port=9090, http_port=8080, camera_topic="/image_raw",
+                 camera_mode="jpeg", base_topic="/controller/cmd_vel",
+                 sta_ssid="", calibration=None, log=None, on_message=None,
+                 max_speed=DEFAULT_MAX_SPEED, max_turn=DEFAULT_MAX_TURN,
+                 identity_provider=None, bridge_factory=RosBridge,
+                 camera_factory=CameraStream, delivery_factory=RealtimeRosDelivery,
+                 clock=time.monotonic):
+        self.id = str(profile_id)
+        self.host = str(host)
+        self.name = name or self.id
+        self.transport = transport
+        self.ws_port = int(ws_port)
+        self.http_port = int(http_port)
+        self.camera_topic = camera_topic
+        self.camera_mode = camera_mode
+        self.base_topic = base_topic
+        self.sta_ssid = sta_ssid or ""
+        # 该车的有效标定（servo/traffic_light/junction 等），不写回全局 cfg
+        self.calibration = dict(calibration or {})
+
+        self.log = log or (lambda text: None)
+        self.on_message = on_message      # (session, topic, msg, received_at)
+        self.identity_provider = identity_provider
+        self._clock = clock
+        self._bridge_factory = bridge_factory
+        self._camera_factory = camera_factory
+        self._delivery_factory = delivery_factory
+        self._max_speed = float(max_speed)
+        self._max_turn = float(max_turn)
+
+        self.state = CarState()
+        self.frames = queue.Queue(maxsize=1)
+        self.generation = 0
+        self.started = False
+        self.identity = ""
+        self.identity_ok = None           # None=未核对；False=不符
+        self.bridge = None
+        self.camera = None
+        self.delivery = self._delivery_factory()
+
+        self._lock = threading.Lock()
+        self._identity_thread = None
+        self._subscribed = False
+        self._started_at = 0.0
+        # 实时话题回调；由功能页通过 set_realtime_handlers 注入，
+        # start() 时按当前 generation 生效，重连后由 delivery 自己清空旧数据。
+        self._handlers = {}
+        self._resets = ()
+
+    # ---------------------------------------------------------------- 生命周期
+    def start(self):
+        """建立 ROS 与画面两条连接；重复调用只重启一次。"""
+        with self._lock:
+            if self.started:
+                return False
+            self.started = True
+            self.generation += 1
+            self._started_at = self._clock()
+            self.identity_ok = None
+            self.identity = ""
+            self._subscribed = False
+            self.delivery.begin(self.generation, self._handlers, self._resets)
+            self.bridge = self._bridge_factory(
+                self.host, self.ws_port,
+                on_message=self._on_message,
+                on_status=self._on_status,
+                log=self.log,
+                label=self.id)
+            self.camera = self._camera_factory(
+                self.host, self.http_port, self.camera_topic, self.camera_mode,
+                self.frames, log=self.log)
+        self.bridge.start()
+        self.camera.start()
+        self.state.update(ws_connected=False, cam_connected=False, cam_size=None,
+                          cam_fps=0.0, ws_detail="正在连接")
+        self.log("会话启动：%s（%s）" % (self.name, self.host))
+        return True
+
+    def stop(self, quiet=False):
+        """断开本会话；其他会话不受影响。"""
+        with self._lock:
+            if not self.started:
+                return False
+            self.started = False
+            bridge, camera = self.bridge, self.camera
+            self.bridge = None
+            self.camera = None
+        if bridge is not None:
+            try:
+                self._publish_stop(bridge)
+            except Exception:
+                pass
+            try:
+                bridge.stop()
+            except Exception:
+                pass
+        if camera is not None:
+            try:
+                camera.stop()
+            except Exception:
+                pass
+        self.delivery.invalidate()
+        self.state.update(ws_connected=False, cam_connected=False,
+                          base_cmd=(0.0, 0.0), base_vy=0.0)
+        if not quiet:
+            self.log("会话已断开：%s" % self.name)
+        return True
+
+    def restart_camera(self, topic=None):
+        """切换画面话题：只换视频流，ROS 连接与状态保持。"""
+        if not self.started:
+            return False
+        if topic:
+            self.camera_topic = topic
+        with self._lock:
+            old = self.camera
+            self.camera = self._camera_factory(
+                self.host, self.http_port, self.camera_topic, self.camera_mode,
+                self.frames, log=self.log)
+            new = self.camera
+        if old is not None:
+            try:
+                old.stop_record()
+            except Exception:
+                pass
+            try:
+                old.stop()
+            except Exception:
+                pass
+        new.start()
+        self.state.update(cam_connected=False, cam_size=None, cam_fps=0.0)
+        return True
+
+    # ---------------------------------------------------------------- 回调（后台线程）
+    def _on_status(self, connected, detail=""):
+        session_generation = self.generation
+        self.state.update(ws_connected=bool(connected), ws_detail=detail or "")
+        self.delivery.set_connected(session_generation, bool(connected))
+        if connected:
+            self._subscribe_defaults()
+            self._start_identity_check()
+        else:
+            self._subscribed = False
+            self.state.update(node_count=None, pose=None, pose_seen_at=0.0)
+
+    def _subscribe_defaults(self):
+        if self._subscribed or self.bridge is None:
+            return
+        self._subscribed = True
+        self.bridge.subscribe("/odom", throttle_ms=100)
+        self.bridge.subscribe("/ros_robot_controller/battery", throttle_ms=1000)
+
+    def _on_message(self, topic, msg):
+        received_at = self._clock()
+        if not isinstance(msg, dict):
+            return
+        if self.delivery.handles(topic):
+            self.delivery.deliver(self.generation, topic, msg, received_at)
+            return
+        self._absorb(topic, msg, received_at)
+        if self.on_message is not None:
+            try:
+                self.on_message(self, topic, msg, received_at)
+            except Exception as exc:
+                self.log("会话 %s 的界面回调失败：%s" % (self.name, exc))
+
+    def _absorb(self, topic, msg, received_at):
+        """把通用话题写进本会话状态；各功能各自订阅自己的话题。"""
+        if topic.endswith("/odom"):
+            try:
+                pose = msg["pose"]["pose"]
+                q = pose["orientation"]
+                self.state.update(
+                    pose=(float(pose["position"]["x"]), float(pose["position"]["y"]),
+                          math.degrees(2 * math.atan2(float(q["z"]), float(q["w"])))),
+                    pose_seen_at=received_at)
+            except Exception:
+                pass
+        elif topic.endswith("battery"):
+            raw = msg.get("voltage")
+            if raw is None:
+                raw = msg.get("data")
+            try:
+                if raw is not None:
+                    self.state.update(battery_mv=float(raw))
+            except (TypeError, ValueError):
+                pass
+
+    # ---------------------------------------------------------------- 身份核对
+    def _start_identity_check(self):
+        provider = self.identity_provider
+        if provider is None or self._identity_thread is not None:
+            return
+        generation = self.generation
+
+        def worker():
+            try:
+                result = provider()
+            except Exception as exc:
+                result = {"ok": False, "identity": "", "detail": str(exc)}
+            if not self.started or generation != self.generation:
+                return
+            ok = bool(result.get("ok"))
+            identity = result.get("identity") or ""
+            self.identity = identity
+            # 只有拿到明确结论才写 True/False；异常/无凭据保持"未核对"。
+            self.identity_ok = True if ok else False
+            self.state.update(vehicle_identity=identity, vehicle_identity_ok=ok)
+            if ok:
+                self.log("车辆身份核对通过：%s" % identity)
+            else:
+                self.log("车辆身份未通过：%s（%s）" % (
+                    identity or "未知", result.get("detail") or "无详情"))
+
+        self._identity_thread = threading.Thread(
+            target=worker, name="identity:%s" % self.id, daemon=True)
+        self._identity_thread.start()
+
+    # ---------------------------------------------------------------- 指令
+    @property
+    def connected(self):
+        return bool(self.state.get("ws_connected"))
+
+    @property
+    def can_command(self):
+        """身份不符时禁止下发；未核对（None）不阻塞，避免无密码的现场用不了。"""
+        return self.started and self.identity_ok is not False
+
+    def publish_twist(self, vx=0.0, vy=0.0, wz=0.0, quiet=False):
+        try:
+            vx, vy, wz = float(vx), float(vy), float(wz)
+        except (TypeError, ValueError):
+            return False
+        if not all(math.isfinite(v) for v in (vx, vy, wz)):
+            return False
+        if abs(vx) > self._max_speed + 1e-9 or abs(vy) > self._max_speed + 1e-9 \
+                or abs(wz) > self._max_turn + 1e-9:
+            self.log("拒绝超限指令：%s vx=%.2f vy=%.2f wz=%.2f" % (self.name, vx, vy, wz))
+            return False
+        if not self.can_command:
+            self.log("%s 身份不符，已拒绝下发指令" % self.name)
+            return False
+        bridge = self.bridge
+        if bridge is None:
+            return False
+        ok = bridge.publish(self.base_topic, {
+            "linear": {"x": vx, "y": vy, "z": 0.0},
+            "angular": {"x": 0.0, "y": 0.0, "z": wz},
+        })
+        if ok:
+            self.state.update(base_cmd=(vx, wz), base_vy=vy)
+            if not quiet and (vx or vy or wz):
+                self.state.update(last_action="%s vx=%.2f vy=%.2f wz=%.2f" % (self.name, vx, vy, wz))
+        return ok
+
+    def stop_base(self):
+        bridge = self.bridge
+        if bridge is None:
+            return
+        self._publish_stop(bridge)
+        self.state.update(base_cmd=(0.0, 0.0), base_vy=0.0)
+
+    def _publish_stop(self, bridge):
+        for _ in range(3):
+            bridge.publish(self.base_topic, {
+                "linear": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+            })
+
+    def subscribe(self, topic, throttle_ms=0, message_type=None):
+        bridge = self.bridge
+        if bridge is None:
+            return False
+        return bridge.subscribe(topic, throttle_ms, message_type=message_type)
+
+    def set_realtime_handlers(self, handlers, reset_callbacks=()):
+        """注册绕开 UI 队列的实时话题回调（雷达等）。
+
+        回调在本会话的接收线程里执行，**不得访问 Tk 控件**。启动后再调用
+        也会立刻生效；会话重启时使用同一份注册表。
+        """
+        self._handlers = {topic: _as_callbacks(cbs) for topic, cbs in (handlers or {}).items()}
+        self._resets = tuple(reset_callbacks or ())
+        if self.started:
+            self.delivery.begin(self.generation, self._handlers, self._resets)
+
+    # ---------------------------------------------------------------- 读取
+    @property
+    def status(self):
+        return self.snapshot()["status"]
+
+    def camera_connected(self):
+        camera = self.camera
+        if camera is None:
+            return False
+        return bool(getattr(camera, "connected", False)
+                    and getattr(camera, "last_frame_at", 0.0)
+                    and getattr(camera, "size", None))
+
+    def snapshot(self):
+        """状态 + 指标的一次性快照，供 UI 每帧读取（不做耗时计算）。"""
+        state = self.state.snapshot()
+        camera = self.camera
+        cam_ok = self.camera_connected()
+        metrics = self.bridge.stats() if self.bridge is not None else {}
+        status, reason = compute_status(
+            started=self.started,
+            ws_connected=bool(state.get("ws_connected")),
+            cam_connected=cam_ok,
+            identity_ok=self.identity_ok,
+            camera_expected=True)
+        return {
+            "id": self.id,
+            "name": self.name,
+            "host": self.host,
+            "transport": self.transport,
+            "status": status,
+            "reason": reason,
+            "ws_connected": bool(state.get("ws_connected")),
+            "cam_connected": cam_ok,
+            "identity": self.identity,
+            "identity_ok": self.identity_ok,
+            "battery_mv": state.get("battery_mv"),
+            "pose": state.get("pose"),
+            "cam_size": getattr(camera, "size", None) if cam_ok else None,
+            "cam_fps": camera.fps() if (camera and cam_ok) else 0.0,
+            "camera_topic": self.camera_topic,
+            "last_message_age": metrics.get("last_message_age"),
+            "messages": metrics.get("messages", 0),
+            "reconnects": metrics.get("reconnects", 0),
+            "uptime": (self._clock() - self._started_at) if self.started else 0.0,
+        }
