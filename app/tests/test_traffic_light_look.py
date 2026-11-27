@@ -116,6 +116,7 @@ class LookWiringTests(unittest.TestCase):
     def make(self, **state):
         control = TrafficLightControl.__new__(TrafficLightControl)
         control.ctx = types.SimpleNamespace(log=Mock(), publish_servo=Mock())
+        control.target = ""
         control.look = _build_look(DEFAULTS)
         control.halt = threading.Event()
         values = dict(enabled=True, red_pending=False, crosswalk_active=False)

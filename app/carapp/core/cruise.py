@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vendor_lidar import MODE_NAMES, VendorLidarAlgorithm
+from carapp.core.motion_target import capture_target, target_is_current
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,8 @@ class CruiseRunner:
         self.settings = CruiseSettings()
         self.phase = "待机"
         self.policy = CruisePolicy()
+        # 启动时锁定的控制目标。切车后旧会话自己补零速，绝不把速度发到新车。
+        self.target = ""
 
     def _phase(self, text):
         if text!=self.phase:
@@ -101,7 +104,7 @@ class CruiseRunner:
             self.settings = settings
             self.policy = CruisePolicy(settings,clock=self.clock)
             if self.running:
-                self.ctx.stop_base()
+                self.ctx.stop_base(self.target)
                 self._phase("参数已更新，重新评估雷达")
 
     def start(self, settings):
@@ -120,8 +123,9 @@ class CruiseRunner:
                 raise ValueError(check[2])
             self.settings,self.policy = settings,CruisePolicy(settings,clock=self.clock)
             self.cancel = threading.Event()
+            self.target = capture_target(self.ctx)
             self.running = True
-            self.ctx.stop_base()
+            self.ctx.stop_base(self.target)
             self._phase(MODE_NAMES[settings.mode]+"已启动")
             self.thread = threading.Thread(target=self._run,name="cruise-lidar",daemon=True)
             self.thread.start()
@@ -129,6 +133,14 @@ class CruiseRunner:
     def step(self):
         with self.lock:
             if not self.running or self.cancel.is_set():
+                return
+            if not target_is_current(self.ctx, self.target):
+                # 切车后旧任务立即收尾：stop_base(旧目标) 走旧会话补零速，
+                # 而不是把零速或下一条速度发给刚切过去的新车。
+                self.running = False
+                self.cancel.set()
+                self.ctx.stop_base(self.target)
+                self._phase("控制目标已切换，巡航已停止")
                 return
             if not self.ctx.state.get("ws_connected") or not self.ctx.bridge.connected:
                 decision = (0.,0.,"ROS 连接中断，已取消巡航",True)
@@ -148,11 +160,11 @@ class CruiseRunner:
             if fatal:
                 self.running = False
                 self.cancel.set()
-                self.ctx.stop_base()
-            elif not self.ctx.publish_twist(vx,wz,quiet=True):
+                self.ctx.stop_base(self.target)
+            elif not self.ctx.publish_twist(vx,wz,quiet=True,vehicle_id=self.target):
                 self.running = False
                 self.cancel.set()
-                self.ctx.stop_base()
+                self.ctx.stop_base(self.target)
                 text = "底盘指令发送失败，已取消巡航"
             self._phase(text)
 
@@ -160,7 +172,7 @@ class CruiseRunner:
         self.cancel.set()
         with self.lock:
             self.running = False
-            self.ctx.stop_base()
+            self.ctx.stop_base(self.target)
             self._phase(reason)
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=.6)
@@ -177,4 +189,4 @@ class CruiseRunner:
                 self.cancel.set()
                 self._phase("巡航异常，已停止："+str(exc))
         finally:
-            self.ctx.stop_base()
+            self.ctx.stop_base(self.target)

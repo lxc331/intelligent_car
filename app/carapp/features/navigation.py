@@ -21,6 +21,7 @@ from carapp.core.navigation_record import NavigationRecord
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
+from carapp.core.motion_target import capture_target
 from carapp.features.base import Feature
 from carapp.features.sandbox_navigation import SandboxNavigation
 from carapp.ui import theme
@@ -46,6 +47,9 @@ class NavigationFeature(Feature):
         self.goal = None
         self.active = self.closed = self.engaged = False
         self._identity = self._car_identity()
+        # 连接时锁定的控制目标：stop_all() 可能在切车之后由后台 tick 再次
+        # 触发，带旧目标才能给旧车补零速，而不是停到新车上。
+        self._motion_target = ""
         self._was_connected = False
         self._loads = queue.Queue()
         self._load_generation = 0
@@ -491,6 +495,7 @@ class NavigationFeature(Feature):
                 known_hosts=os.path.join(APP_DIR, "config", "ssh_known_hosts"), connection_guard=guard,
                 motion_interlock=getattr(self.ctx, "motion_interlock", None))
             self.session = NavigationSession(remote)
+            self._motion_target = capture_target(self.ctx)
             self.session.submit("connect")
             self._notice("正在检查车端 Nav2、定位和传感器…")
         except Exception as exc:
@@ -548,7 +553,7 @@ class NavigationFeature(Feature):
         self._navigate_after_plan = None
         if self.session:
             self.session.request_cancel(stop=True)
-        self.ctx.stop_base()
+        self.ctx.stop_base(self._motion_target)
         self._notice("已请求结束导航服务，等待车端确认停止。")
 
     def select_pose(self, mode, x, y, yaw):
@@ -668,7 +673,7 @@ class NavigationFeature(Feature):
         self._stop_requested = True
         if self.session:
             self.session.request_cancel()
-        self.ctx.stop_base()
+        self.ctx.stop_base(self._motion_target)
 
     def ros_subscriptions(self):
         return {"/tf": 100, "/tf_static": 0, "/scan_raw": 100}

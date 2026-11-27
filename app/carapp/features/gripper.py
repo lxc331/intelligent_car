@@ -18,6 +18,7 @@ import time
 import tkinter as tk
 
 from carapp.config import save_config
+from carapp.core.motion_target import capture_target, target_is_current
 from carapp.features.base import Feature
 from carapp.ui import theme
 from carapp.ui.videoscreen import VehicleVideo
@@ -38,6 +39,8 @@ class GripperFeature(Feature):
         self._jog_evt = None        # 当前点动线程停止事件
         self._jog_dir = None
         self._motion_thread = None
+        # 当前运动线程锁定的控制目标；切车后 stop 走旧会话补零速。
+        self._motion_target = ""
         self.tracking = None
         self._layout_timer = None
         self._layout_closed = False
@@ -345,6 +348,8 @@ class GripperFeature(Feature):
             return
         ev = threading.Event()
         self._jog_evt = ev
+        self._motion_target = capture_target(self.ctx)
+        target = self._motion_target
         vx = sx * self._speed()
         vy = sy * self._speed()
         wz = sz * self._turn()
@@ -352,12 +357,13 @@ class GripperFeature(Feature):
 
         def worker():
             try:
-                while not ev.is_set():
-                    if not self.ctx.publish_twist(vx, wz, quiet=True, vy=vy):
+                while not ev.is_set() and target_is_current(self.ctx, target):
+                    if not self.ctx.publish_twist(vx, wz, quiet=True, vy=vy,
+                                                  vehicle_id=target):
                         break
                     ev.wait(1.0 / hz)
             finally:
-                self.ctx.stop_base()
+                self.ctx.stop_base(target)
 
         self._motion_thread = threading.Thread(target=worker, daemon=True)
         self._motion_thread.start()
@@ -372,7 +378,7 @@ class GripperFeature(Feature):
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=0.3)
         if owned_motion or not self.ctx.motion_in_use(exclude=self):
-            self.ctx.stop_base()
+            self.ctx.stop_base(self._motion_target)
 
     def nudge(self, sx, sz, seconds):
         """点动：走固定时长后自动停，便于精确对位。"""
@@ -388,29 +394,34 @@ class GripperFeature(Feature):
         self._abort = False
         cancel = threading.Event()
         self._jog_evt = cancel
+        self._motion_target = capture_target(self.ctx)
+        target = self._motion_target
         # Tk 变量同样只能在主线程读
         vx = sx * self._speed()
         wz = sz * self._turn()
 
         def worker():
             try:
-                self._move_for(vx, wz, seconds, cancel)
+                self._move_for(vx, wz, seconds, cancel, vehicle_id=target)
             except Exception as exc:
                 self.ctx.log("点动中断：%s" % exc)
         self._motion_thread = threading.Thread(target=worker, daemon=True)
         self._motion_thread.start()
         self.ctx.log("点动 %.1f 秒" % seconds)
 
-    def _move_for(self, vx, wz, seconds, cancel=None):
+    def _move_for(self, vx, wz, seconds, cancel=None, *, vehicle_id=None):
         cancel = cancel or threading.Event()
         deadline = time.monotonic() + seconds
         try:
-            while time.monotonic() < deadline and not self._abort and not cancel.is_set():
-                if not self.ctx.publish_twist(vx, wz, quiet=True):
+            while (time.monotonic() < deadline and not self._abort
+                   and not cancel.is_set()
+                   and target_is_current(self.ctx, vehicle_id)):
+                if not self.ctx.publish_twist(vx, wz, quiet=True,
+                                              vehicle_id=vehicle_id):
                     raise RuntimeError("底盘指令发送失败")
                 cancel.wait(min(0.05, max(0, deadline - time.monotonic())))
         finally:
-            self.ctx.stop_base()
+            self.ctx.stop_base(vehicle_id)
 
     # ---------- 舵机 ----------
     def send(self, targets, duration=0.8):
@@ -465,6 +476,8 @@ class GripperFeature(Feature):
 
         self._busy = True
         self._abort = False
+        self._motion_target = capture_target(self.ctx)
+        target = self._motion_target
         # 注意：Tk 变量只能在主线程读，这里先取出，别丢进后台线程里 get()
         level_name = self.var_level.get()
         slow = self._speed()
@@ -473,30 +486,35 @@ class GripperFeature(Feature):
 
         def worker():
             steps = [
-                ("张爪", lambda: self.ctx.publish_servo({"gripper": self.actions["open"]}, 0.8), 0.9),
-                ("降臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_down"]}, 0.8), 1.1),
-                ("前进靠近", lambda: self._move_for(slow, 0, fwd), 0.2),
-                ("合爪", lambda: self.ctx.publish_servo({"gripper": self.actions["close"]}, 0.8), 1.2),
-                ("抬臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_up"]}, 1.0), 1.4),
-                ("后退", lambda: self._move_for(-slow, 0, back), 0.2),
+                ("张爪", lambda: self.ctx.publish_servo({"gripper": self.actions["open"]}, 0.8,
+                                                        vehicle_id=target), 0.9),
+                ("降臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_down"]}, 0.8,
+                                                        vehicle_id=target), 1.1),
+                ("前进靠近", lambda: self._move_for(slow, 0, fwd, vehicle_id=target), 0.2),
+                ("合爪", lambda: self.ctx.publish_servo({"gripper": self.actions["close"]}, 0.8,
+                                                        vehicle_id=target), 1.2),
+                ("抬臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_up"]}, 1.0,
+                                                        vehicle_id=target), 1.4),
+                ("后退", lambda: self._move_for(-slow, 0, back, vehicle_id=target), 0.2),
             ]
             try:
                 for name, act, wait in steps:
-                    if self._abort:
+                    if self._abort or not target_is_current(self.ctx, target):
                         self.ctx.log("序列在中途被中止（%s 之后）" % name)
                         break
                     self.ctx.log("  → %s" % name)
                     if act() is False:
                         raise RuntimeError("%s 指令发送失败，终止序列" % name)
                     deadline = time.monotonic() + wait
-                    while not self._abort and time.monotonic() < deadline:
+                    while (not self._abort and target_is_current(self.ctx, target)
+                           and time.monotonic() < deadline):
                         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-                if not self._abort:
+                if not self._abort and target_is_current(self.ctx, target):
                     self.ctx.log("=== 序列完成 ===")
             except Exception as exc:
                 self.ctx.log("序列中断：%s" % exc)
             finally:
-                self.ctx.stop_base()
+                self.ctx.stop_base(target)
                 self._busy = False
 
         threading.Thread(target=worker, daemon=True).start()

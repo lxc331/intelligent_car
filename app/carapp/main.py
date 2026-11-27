@@ -320,6 +320,19 @@ class App:
             return lambda: require_wifi(ssid)
         return None
 
+    def _connection_guard(self):
+        """集成终端 / Wi-Fi 配置按「当前选中的车」取接入守卫。
+
+        多车改造后 guard 已由会话工厂按档案注入（guard_factory=
+        _guard_for_profile）；这两个页面仍是无参的旧入口，且都在发起连接
+        前校验过车辆身份未变，所以按 cfg["car"] 构造与之等价。
+        """
+        car = self.cfg.get("car") or {}
+        profile = get_profile(self.cfg, car.get("profile_id"))
+        if profile is None:
+            return None
+        return self._guard_for_profile({**profile, "transport": car.get("transport")})
+
     def _identity_provider(self, host, profile_id):
         """SSH 读取 CPU 序列号，用于确认"这台 IP 确实是这台车"。"""
         terminal = self.cfg.get("terminal") or {}
@@ -523,6 +536,14 @@ class App:
         normalize_servo_config(apply_calibration(self.cfg, plan["profile_id"] or None))
         save_config(self.cfg)
         self.registry.set_active(session.id)
+        # 切车时 _invalidate_ros_data() 把实时投递层置为断开；立即按新 active
+        # 重绑回调并对齐连接状态，不等下一次 _tick。否则 deliver() 会一直丢弃
+        # /scan_raw，切车后雷达永远显示「不可用」（已连接的会话不会再触发
+        # _on_status 来把 _connected 补回 True）。点当前车重复切换时 key 不变，
+        # 所以先清掉两个幂等键强制重绑、重订阅。
+        self._wired_key = None
+        self._subscribed_key = None
+        self._wire_active()
         self._sync_active_config(session)
         self._connection_notice = None
         self.topbar.sync_selection()

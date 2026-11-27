@@ -81,6 +81,30 @@ class RealtimeScanDeliveryTests(unittest.TestCase):
         self.delivery.set_connected(1, True)
         self.assertFalse(self.send(sequence=3))
 
+    def test_rebind_after_switch_keeps_already_connected_session_delivering(self):
+        """切车会 invalidate 再重绑回调；已连上的会话不会再收到 _on_status，
+        重绑必须按真实连接状态对齐，否则 /scan_raw 会被永久丢弃。"""
+        self.send()
+        self.delivery.invalidate()
+        self.delivery.rebind(1, self.handlers, (self.monitor.reset,), connected=True)
+        self.assertTrue(self.send(sequence=2, received_at=101.))
+        self.assertEqual(self.monitor.snapshot()['sequence'], 1)
+        self.assertEqual(self.monitor.snapshot()['error'], '')
+
+    def test_rebind_still_waits_when_session_is_not_connected(self):
+        self.delivery.invalidate()
+        self.delivery.rebind(1, self.handlers, (self.monitor.reset,), connected=False)
+        self.assertFalse(self.send(sequence=2))
+        self.delivery.set_connected(1, True)
+        self.assertTrue(self.send(sequence=2, received_at=101.))
+        self.assertEqual(self.monitor.snapshot()['sequence'], 1)
+
+    def test_begin_would_drop_scan_after_switch(self):
+        """对照：旧写法用 begin() 重绑会把 _connected 清零导致雷达不可用。"""
+        self.delivery.invalidate()
+        self.delivery.begin(1, self.handlers, (self.monitor.reset,))
+        self.assertFalse(self.send(sequence=2))
+
     def test_switch_waits_for_inflight_update_then_resets_before_accepting_new_data(self):
         entered, release, switched = threading.Event(), threading.Event(), threading.Event()
         errors = []

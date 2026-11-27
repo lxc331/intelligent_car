@@ -7,6 +7,7 @@ import time
 import tkinter as tk
 
 from carapp.config import save_config, validate_servo_targets
+from carapp.core.motion_target import capture_target, target_is_current
 from carapp.core.color_tracker import COLORS, ColorTracker
 from carapp.core.pick_approach import approach_config
 from carapp.core.visual_pick import (VisualPickRunner, calibration_problem,
@@ -232,11 +233,24 @@ class TrackingPickControls:
         self.owner._abort = False
         self.events, self.trace_entries = [], []
         owned_recording = not camera.recording
+        target = capture_target(self.ctx)
+
+        def drive(vx, wz, t=target):
+            if not vx and not wz:
+                # 零速统一走 stop_base：切车后由旧会话补零速，既不会把
+                # 停止指令发给新车，也不会因指令被拒而让旧车停不下来。
+                self.ctx.stop_base(t)
+                return True
+            return self.ctx.publish_twist(vx, wz, quiet=True, vehicle_id=t)
+
         self.runner = VisualPickRunner(run_cfg, cal, self.ctx.cfg["servo"]["actions"],
             self.tracker.snapshot,
             lambda: {"pose": self.ctx.state.get("pose"), "seen_at": self.ctx.state.get("pose_seen_at",0)} if self.ctx.state.get("pose") else None,
-            lambda vx,wz: self.ctx.publish_twist(vx,wz,quiet=True), self.ctx.publish_servo,
-            self.status, lambda: self.ctx.bridge.connected, self.trace_entries.append)
+            drive,
+            lambda targets, duration: self.ctx.publish_servo(targets, duration, vehicle_id=target),
+            self.status,
+            lambda: self.ctx.bridge.connected and target_is_current(self.ctx, target),
+            self.trace_entries.append)
         runner = self.runner
 
         def worker():

@@ -11,6 +11,7 @@ import threading
 import time
 
 from carapp.config import validate_servo_targets
+from carapp.core.motion_target import capture_target, target_is_current
 
 
 MAX_ACTIONS = 16
@@ -196,6 +197,8 @@ class AIActionRunner:
         self._identity = None
         self._camera = None
         self._bridge = None
+        # 序列启动时锁定的控制目标；切车后所有下发都被 _check_target 拒绝。
+        self._target = ""
         self.phase = "待机"
         self.hz = min(20., max(5., float(ctx.cfg.get("base", {}).get("publish_hz", 10.))))
 
@@ -227,6 +230,8 @@ class AIActionRunner:
             raise RuntimeError("AI 执行器已关闭")
         if not self.allowed():
             raise RuntimeError("运动许可已取消或其他功能正在使用小车")
+        if not target_is_current(self.ctx, self._target):
+            raise RuntimeError("控制目标已切换，本次 AI 动作已终止")
         if not self.ctx.state.get("ws_connected") or not getattr(self.ctx.bridge, "connected", False):
             raise RuntimeError("ROS 连接中断")
         if self.ctx.bridge is not self._bridge:
@@ -258,6 +263,7 @@ class AIActionRunner:
             self._identity = self._session_identity()
             self._camera = getattr(getattr(self.ctx, "app", None), "camera", None)
             self._bridge = self.ctx.bridge
+            self._target = capture_target(self.ctx)
             try:
                 self._check_permission()
             except Exception as exc:
@@ -278,8 +284,10 @@ class AIActionRunner:
             if cancel.is_set() or epoch != self._epoch or not self._active:
                 return False
             self._check_permission()
-            ok = (self.ctx.publish_servo(dict(servo), duration) if servo is not None else
-                  self.ctx.publish_twist(vx, wz, quiet=True, vy=vy))
+            ok = (self.ctx.publish_servo(dict(servo), duration, vehicle_id=self._target)
+                  if servo is not None else
+                  self.ctx.publish_twist(vx, wz, quiet=True, vy=vy,
+                                         vehicle_id=self._target))
             if not ok:
                 raise RuntimeError("小车指令发送失败")
             return True
@@ -341,7 +349,7 @@ class AIActionRunner:
         finally:
             with self.lock:
                 try:
-                    self.ctx.stop_base()
+                    self.ctx.stop_base(self._target)
                 finally:
                     self._active = False
                     if epoch == self._epoch:
@@ -356,7 +364,7 @@ class AIActionRunner:
             self._cancel.set()
             self._epoch += 1
             self._phase("AI 动作已取消")
-            self.ctx.stop_base()
+            self.ctx.stop_base(self._target)
             thread = self.thread
         if thread is not threading.current_thread():
             thread.join(timeout=1.)

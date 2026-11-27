@@ -5,6 +5,7 @@ import time
 from carapp.core.traffic_light import JunctionViews, TrafficLightController
 from carapp.core.traffic_light_detector import TrafficLightDetector
 from carapp.core.traffic_scene import TrafficScenePolicy
+from carapp.core.motion_target import capture_target, target_is_current
 
 LOOK_UP_DEFAULTS = dict(confirm_pitch=1720, dip_pitch=1450, restore_pitch=1500,
                         confirm_delay=1.4, confirm_hold=8., confirm_retry=.8,
@@ -62,12 +63,20 @@ class TrafficLightControl:
         except (TypeError, ValueError) as exc:
             self.ctx.log("红绿灯抬头参数无效，改用默认值：%s" % exc)
             self.look = JunctionViews()
-        self.controller = TrafficLightController(ctx.stop_base, self._changed,
-                                                 detector=detector, scene=scene)
+        self.target = capture_target(self.ctx)
+        self.controller = TrafficLightController(
+            lambda: self.ctx.stop_base(self.target), self._changed,
+            detector=detector, scene=scene)
         self.halt = threading.Event()
         self.thread = threading.Thread(target=self._run_look, name="traffic-light-look",
                                        daemon=True)
         self.thread.start()
+
+    def _servo(self, targets):
+        """联锁下发舵机的唯一出口；未捕获到目标时保持原来的调用形式。"""
+        if self.target:
+            return self.ctx.publish_servo(targets, vehicle_id=self.target)
+        return self.ctx.publish_servo(targets)
 
     def _changed(self, state):
         self.ctx.state.update(traffic_light=state)
@@ -79,6 +88,10 @@ class TrafficLightControl:
         # slow frame can neither postpone nor trigger a tilt.
         while not self.halt.wait(self.POLL):
             try:
+                # 联锁跟随当前车：切车后重捕目标，避免继续用旧车身份下发；
+                # 万一 reset() 尚未执行，切车瞬间那一帧仍会被 _check_target 拒绝。
+                if not target_is_current(self.ctx, self.target):
+                    self.target = capture_target(self.ctx)
                 self._apply_look()
             except Exception as exc:
                 self.ctx.log("红绿灯抬头失败：%s" % exc)
@@ -88,7 +101,7 @@ class TrafficLightControl:
         if not state.get("enabled"):
             if self.look.lifted:
                 self.look.reset()
-                self.ctx.publish_servo({"pitch": self.look.restore})
+                self._servo({"pitch": self.look.restore})
             return
         action, notice = self.look.step(bool(state.get("red_pending")),
                                         bool(state.get("crosswalk_active")),
@@ -96,16 +109,16 @@ class TrafficLightControl:
         if notice:
             self.ctx.log(notice)
         if action == JunctionViews.LIFT:
-            self.ctx.publish_servo({"pitch": self.look.pitch})
+            self._servo({"pitch": self.look.pitch})
         elif action == JunctionViews.DIP:
-            self.ctx.publish_servo({"pitch": self.look.dip})
+            self._servo({"pitch": self.look.dip})
         elif action == JunctionViews.RESTORE:
-            self.ctx.publish_servo({"pitch": self.look.restore})
+            self._servo({"pitch": self.look.restore})
 
     def _lower_camera(self):
         if self.look.lifted:
             self.look.reset()
-            self.ctx.publish_servo({"pitch": self.look.restore})
+            self._servo({"pitch": self.look.restore})
 
     def toggle(self):
         enabled = not self.snapshot()["enabled"]
@@ -128,6 +141,9 @@ class TrafficLightControl:
         return self.controller.guard_twist(vx, vy, wz, publish)
 
     def reset(self):
+        # _bind_interlock() 在 registry.set_active 之后调用，这里重捕到的是
+        # 新车；复位指令发给新车，旧车不会收到。
+        self.target = capture_target(self.ctx)
         self._lower_camera()
         self.controller.reset()
 

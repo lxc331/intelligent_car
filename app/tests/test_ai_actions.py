@@ -118,15 +118,15 @@ class Context:
         self.hold = False
         self.publish_ok = True
 
-    def publish_twist(self, vx=0., wz=0., quiet=False, *, vy=0.):
+    def publish_twist(self, vx=0., wz=0., quiet=False, *, vy=0., vehicle_id=None):
         self.sent.append((time.monotonic(), "move", (vx, vy, wz)))
         return self.publish_ok
 
-    def publish_servo(self, targets, duration):
+    def publish_servo(self, targets, duration, *, vehicle_id=None):
         self.sent.append((time.monotonic(), "servo", dict(targets)))
         return self.publish_ok
 
-    def stop_base(self):
+    def stop_base(self, vehicle_id=None):
         self.sent.append((time.monotonic(), "move", (0., 0., 0.)))
 
     def motion_interlock(self):
@@ -290,10 +290,10 @@ class AIActionRunnerTests(unittest.TestCase):
     def test_motion_ownership_stays_reserved_until_final_stop_send_finishes(self):
         entered, release = threading.Event(), threading.Event()
         original = self.ctx.stop_base
-        def delayed_stop():
+        def delayed_stop(*args, **kwargs):
             entered.set()
             release.wait(1.)
-            original()
+            original(*args, **kwargs)
         self.ctx.stop_base = delayed_stop
         try:
             self.assertTrue(self.runner.start(self.move(.02)))

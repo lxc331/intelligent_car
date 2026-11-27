@@ -93,6 +93,19 @@ class AppContext:
             return False
         return True
 
+    # ---- 长任务的目标绑定：所有持续下发都必须经过这里 ----
+    def motion_target(self):
+        """长动作/常驻任务启动时捕获控制目标，之后每次下发显式带上它。
+
+        没有会话时返回空串；``_check_target`` 对空串放行，兼容启动阶段
+        与没有注册表的测试上下文。
+        """
+        return self.active_vehicle_id
+
+    def target_active(self, vehicle_id):
+        """目标是否仍是当前车；切车后旧任务应退出循环而不是刷拒绝日志。"""
+        return not vehicle_id or vehicle_id == self.active_vehicle_id
+
     def save_dir(self, sub=""):
         base = self.cfg["camera"].get("save_dir", "捕获")
         path = base if os.path.isabs(base) else os.path.join(APP_DIR, base)

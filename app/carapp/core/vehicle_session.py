@@ -467,11 +467,17 @@ class VehicleSession:
 
         回调在本会话的接收线程里执行，**不得访问 Tk 控件**。启动后再调用
         也会立刻生效；会话重启时使用同一份注册表。
+
+        这里只是「换回调」，不是「开始一次新连接」：切车时 App 会先
+        invalidate 实时数据，再对每台会话重绑 handlers，但已连上的会话不会
+        再触发 _on_status。若用 begin() 把 _connected 清零，deliver() 会一直
+        丢弃 /scan_raw，切车后雷达就永远不可用。用 rebind 按真实连接状态对齐。
         """
         self._handlers = {topic: _as_callbacks(cbs) for topic, cbs in (handlers or {}).items()}
         self._resets = tuple(reset_callbacks or ())
         if self.started:
-            self.delivery.begin(self.generation, self._handlers, self._resets)
+            self.delivery.rebind(self.generation, self._handlers,
+                                 self._resets, self.connected)
 
     # ---------------------------------------------------------------- 读取
     @property
