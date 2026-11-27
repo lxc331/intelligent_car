@@ -104,7 +104,7 @@ class PageSpeedTests(unittest.TestCase):
                                     camera=camera, features=[], frame_listeners=[],
                                     log=Mock(), bridge=bridge)
         feature = CruiseFeature(AppContext(app))
-        with patch("carapp.features.cruise.CameraPanel", _CameraPanel):
+        with patch("carapp.features.cruise.VehicleVideo", _CameraPanel):
             feature.build(root)
         self.addCleanup(feature.on_close)
         self.assertIs(feature.speed, feature.speed_picker.var)

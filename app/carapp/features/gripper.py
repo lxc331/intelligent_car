@@ -20,7 +20,7 @@ import tkinter as tk
 from carapp.config import save_config
 from carapp.features.base import Feature
 from carapp.ui import theme
-from carapp.ui.camerapanel import CameraPanel
+from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.speedpicker import SpeedPicker
 from carapp.features.tracking_pick import TrackingPickControls
 
@@ -87,7 +87,7 @@ class GripperFeature(Feature):
             cell.bind("<Configure>", self._queue_control_layout)
         self._build_sliders(right)
 
-        self.cam = CameraPanel(parent, self.ctx)
+        self.cam = VehicleVideo(parent, self.ctx)
         self.cam.pack(fill="both", expand=True, padx=0, pady=(6, 6))
 
     def _collect_control_layout(self, parent):

@@ -82,6 +82,24 @@ class CameraRenderTests(unittest.TestCase):
         self.panel.snapshot()
         self.assertIn("还没有画面", self.ctx.log.call_args.args[0])
 
+    def test_transient_frame_loss_keeps_last_picture(self):
+        # 车端偶发丢帧时保留最后一帧，避免界面"闪一下又黑"。
+        self.panel._on_frame(1., self.payload, "jpeg")
+        with patch.object(self.panel, "winfo_ismapped", return_value=True):
+            self.panel.on_tick(self.state)
+            self.assertIsNotNone(self.panel._imgtk)
+            self.panel.on_tick(dict(cam_connected=False,
+                                    cam_error="摄像头连接中断：视频服务在线，但话题 /image_raw 没有图像数据"))
+        self.assertIsNotNone(self.panel._imgtk, "丢帧不应立刻清成黑屏")
+        self.assertEqual(self.panel._last_frame[0], 1.)
+
+    def test_no_image_hint_names_the_car_side_camera_node(self):
+        self.panel._on_frame(1., self.payload, "jpeg")
+        error = "摄像头连接中断：视频服务在线，但话题 /image_raw 没有图像数据"
+        with patch.object(self.panel, "winfo_ismapped", return_value=True):
+            self.panel.on_tick(dict(cam_connected=False, cam_error=error))
+        self.assertIn("相机节点", self.panel.lbl_info.cget("text"))
+
 
 class BackgroundMaintenanceTests(unittest.TestCase):
     def test_feature_default_background_and_realtime_hooks_are_optional(self):

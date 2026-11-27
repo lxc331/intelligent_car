@@ -105,6 +105,8 @@ DEFAULTS = {
         "pick_backward_sec": 0.4,
     },
     "camera": {
+        # 画面显示模式：active=只显示顶栏选中的车；all=所有已连接车辆同屏。
+        "show_mode": "active",
         "default_topic": "/image_raw",
         "topics": [
             "/image_raw",

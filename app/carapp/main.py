@@ -38,6 +38,7 @@ from carapp.ui import theme  # noqa: E402
 from carapp.ui.focus import window_has_focus  # noqa: E402
 from carapp.ui.logpanel import LogPanel  # noqa: E402
 from carapp.ui.topbar import TopBar  # noqa: E402
+from carapp.ui.videoscreen import MODE_ACTIVE, MODE_ALL, normalize_mode  # noqa: E402
 
 try:
     from PIL import Image  # noqa: F401
@@ -74,6 +75,11 @@ class App:
         self._null_queue = queue.Queue(maxsize=1)
         self.cam_topic = None
         self.frame_listeners = []
+        # 全局画面显示模式：active=只显示顶栏选中的车，all=所有已连接车辆同屏。
+        # 它决定拉几条视频流，所以放在 App 上，任何页面都读同一个值。
+        self.video_mode = normalize_mode((cfg.get("camera") or {}).get("show_mode"))
+        # 按车的帧订阅：多车同屏时每格只收自己那台车的帧。
+        self._session_frame_listeners = {}
         self.logpanel = None
         self._log_queue = queue.Queue()
         self._ui_queue = queue.Queue()
@@ -99,6 +105,7 @@ class App:
         self._build_sessions()
 
         self._build_ui()
+        self._ui_ready = True   # 只有界面建好后，切车被拒才弹提示框
         self.root.bind("<FocusIn>", self._window_focus_in, add="+")
         self.root.bind("<FocusOut>", self._window_focus_out, add="+")
         self._start_sessions()
@@ -204,6 +211,36 @@ class App:
         active = self.registry.active
         return active.frames if active is not None else self._null_queue
 
+    # ---------------- 画面帧分发 ----------------
+    def add_frame_listener(self, cb):
+        """接收"当前车"的帧（旧接口，单画面页面继续用）。"""
+        if cb not in self.frame_listeners:
+            self.frame_listeners.append(cb)
+
+    def remove_frame_listener(self, cb):
+        try:
+            self.frame_listeners.remove(cb)
+        except ValueError:
+            pass
+
+    def add_session_frame_listener(self, vehicle_id, cb):
+        """只接收指定车辆的帧。多车同屏时每格绑一条，互不串画面。"""
+        listeners = self._session_frame_listeners.setdefault(str(vehicle_id), [])
+        if cb not in listeners:
+            listeners.append(cb)
+
+    def remove_session_frame_listener(self, vehicle_id, cb):
+        key = str(vehicle_id)
+        listeners = self._session_frame_listeners.get(key)
+        if not listeners:
+            return
+        try:
+            listeners.remove(cb)
+        except ValueError:
+            pass
+        if not listeners:
+            self._session_frame_listeners.pop(key, None)
+
     # ---------------- 会话装配 ----------------
     def _build_sessions(self):
         """按配置造会话（先不连接）；非 STA 的第二台会被注册表拒绝。"""
@@ -227,20 +264,54 @@ class App:
             session.start()
 
     # ---------------- 画面按需拉流 ----------------
-    # 只有"当前显示的那台车"持有画面租约；其余车只连 ROS，不建视频连接。
-    # 多车页以后要给每台车单独申请租约，直接调 session.acquire_stream 即可。
-    STREAM_OWNER_ACTIVE = "active"
+    # active 模式：只有当前车拉流；all 模式：所有已连接车辆同屏，全部拉流。
+    # 两种模式都只由这里决定，页面不需要自己开流。
+    STREAM_OWNER_UI = "ui"
+
+    def _stream_targets(self):
+        """当前显示模式下应该拉流的会话 id 集合。
+
+        不按"是否已启动"过滤：租约表达的是"这台车应该被显示"，会话启动时
+        再决定建不建流。若在这里过滤，启动前的分配会被当成"不需要"而撤销。
+        """
+        if self.video_mode == MODE_ALL:
+            return {s.id for s in self.registry.all()}
+        active = self.registry.active
+        return {active.id} if active is not None else set()
 
     def _sync_streams(self):
-        """按"现在正在显示哪台车"重新分配画面租约。幂等，可反复调用。"""
-        active = self.registry.active
+        """按显示模式重新分配画面租约。幂等，可反复调用。"""
+        targets = self._stream_targets()
         for session in self.registry.all():
-            if session is active:
-                session.acquire_stream(self.STREAM_OWNER_ACTIVE)
+            if session.id in targets:
+                session.acquire_stream(self.STREAM_OWNER_UI)
             else:
-                session.release_stream(self.STREAM_OWNER_ACTIVE)
+                session.release_stream(self.STREAM_OWNER_UI)
+        active = self.registry.active
         if active is not None:
             self.cam_topic = active.camera_topic
+
+    def set_video_mode(self, mode):
+        """切换"当前车 / 全部车"画面显示；会立即调整拉流并记住选择。"""
+        mode = normalize_mode(mode)
+        if mode == self.video_mode:
+            return False
+        self.video_mode = mode
+        self.cfg.setdefault("camera", {})["show_mode"] = mode
+        try:
+            save_config(self.cfg)
+        except Exception as exc:
+            self.log("保存画面显示模式失败：%s" % exc)
+        self._sync_streams()
+        update = getattr(self.topbar, "update_video_button", None)
+        if update:
+            update()
+        self.log("画面显示：%s" % ("全部车辆（按车拉流）" if mode == MODE_ALL
+                                   else "仅当前车辆（省带宽）"))
+        return True
+
+    def toggle_video_mode(self):
+        return self.set_video_mode(MODE_ACTIVE if self.video_mode == MODE_ALL else MODE_ALL)
 
     def _guard_for_profile(self, profile):
         """AP 热点模式必须确认连的是这台车的热点；STA/有线不需要。"""
@@ -374,23 +445,53 @@ class App:
             active.set_frame_handler(self.traffic_light.frame_handler())
 
     # ---------------- 主机切换 / 自动发现 ----------------
+    def motion_holders(self):
+        """哪些页面还在占用底盘（用于切车被拒时告诉用户具体原因）。"""
+        names = []
+        for feature in getattr(self, "features", []):
+            try:
+                if feature.motion_active:
+                    names.append(getattr(feature, "title", "") or getattr(feature, "key", "未知页面"))
+            except Exception:
+                pass
+        return names
+
+    def _refuse_switch(self, reason):
+        """切车被拒绝时明确说明是谁占着底盘，不只写一行日志。"""
+        holders = self.motion_holders()
+        detail = "、".join(holders) if holders else "未知页面"
+        message = ("切换车辆未执行：%s（%s 仍占用底盘）。"
+                   "请先点「■ 停止全部」，或等动作结束后再切。" % (reason, detail))
+        self.log(message)
+        if getattr(self, "_ui_ready", False):
+            try:
+                from tkinter import messagebox
+                messagebox.showwarning("无法切换车辆", message, parent=self.root)
+            except Exception:
+                pass
+
     def change_host(self, host, profile_id=None, transport=None, sta_ssid=None):
         try:
             plan = plan_connection(self.cfg, host, profile_id, transport, sta_ssid)
         except ValueError as exc:
             self.log("连接设置未应用：%s" % exc)
             return False
-        if self.ctx.motion_in_use():
-            self.log("运动或动作序列执行中，请先停止并等待结束后切换连接")
-            return False
+        # 切车先停车：以前这里会先判断"是否在动"然后直接拒绝，结果只要遥控
+        # 有一次按键状态没清干净（松手在按钮外、失焦等），点哪台车都切不过去，
+        # 看起来就是"永远在控制同一台车"。现在先无条件停车再判断。
         for feature in self.features:
             if hasattr(feature, "stop_all"):
                 feature.stop_all()
             tracking = getattr(feature, "tracking", None)
             if tracking:
                 tracking.reset()
+        # stop_all 是异步的，给线程一点收尾时间再判断；仍然占着就明确告诉
+        # 用户是哪一页，而不是只写一行容易被忽略的日志。
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and self.ctx.motion_in_use():
+            time.sleep(.05)
         if self.ctx.motion_in_use():
-            self.log("正在停止上台车的运动线程，请稍后再切换")
+            self._refuse_switch("停止动作超时")
             return False
         self._invalidate_ros_data()
         for feature in self.features:
@@ -426,6 +527,8 @@ class App:
         self._connection_notice = None
         self.topbar.sync_selection()
         self.log("切换小车：%s" % self.vehicle_label())
+        self.log("控制目标：%s %s（%s）—— 之后的方向与云台指令只发给这台车"
+                 % (session.name, session.id, session.host))
         if not session.started:
             session.start()
         self._bind_interlock()
@@ -511,18 +614,26 @@ class App:
                 break
 
         active = self.registry.active
-        # 1) 画面帧只分发当前车：保持"谁注册 frame_listeners，谁拿到当前画面"的旧语义
-        if active is not None:
+        # 1) 每台车各自取最新帧：先分给"绑定这台车"的面板，当前车再广播给旧页面。
+        #    多车同屏时每格只会收到自己那台车的帧，不会串画面。
+        default_mode = "jpeg" if HAS_PIL else "png"
+        for session in self.registry.all():
             try:
-                ts, payload = active.frames.get_nowait()
-                mode = "jpeg" if HAS_PIL else "png"
-                for cb in list(self.frame_listeners):
+                ts, payload = session.frames.get_nowait()
+            except queue.Empty:
+                continue
+            frame_mode = getattr(session, "camera_mode", None) or default_mode
+            for callback in list(self._session_frame_listeners.get(session.id, ())):
+                try:
+                    callback(ts, payload, frame_mode)
+                except Exception:
+                    pass
+            if session is active:
+                for callback in list(self.frame_listeners):
                     try:
-                        cb(ts, payload, mode)
+                        callback(ts, payload, frame_mode)
                     except Exception:
                         pass
-            except queue.Empty:
-                pass
 
         # 2) 每台车的画面状态写回各自的 CarState（面板读的是 state，不是 snapshot）
         for session in self.registry.all():

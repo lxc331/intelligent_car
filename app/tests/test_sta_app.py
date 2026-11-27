@@ -57,12 +57,13 @@ class STAAppTests(unittest.TestCase):
         save.assert_not_called()
 
     def test_public_motion_query_blocks_switch(self):
+        # 切车会先尝试停车；停不下来（这里永远为 True）才拒绝，且不写配置。
         self.app.ctx.motion_in_use.return_value = True
         before = copy.deepcopy(self.cfg)
         self.assertFalse(self.app.change_host('192.168.137.192', 'HW-A0857935', 'sta'))
         self.assertEqual(self.cfg, before)
         self.feature.on_vehicle_change.assert_not_called()
-        self.feature.stop_all.assert_not_called()
+        self.feature.stop_all.assert_called_once()
         self.assertEqual(len(self.app.registry), 0)
 
     def test_switching_vehicle_moves_the_video_stream(self):

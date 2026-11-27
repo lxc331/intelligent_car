@@ -130,6 +130,11 @@ class CameraStream(threading.Thread):
             return self._rec_dir
 
     # ---------- 主循环 ----------
+    # 视频服务返回 200 只代表"HTTP 连上了"，不代表话题有图像。只有真正切出
+    # 第一帧才算连上，否则界面会一边显示"已连接"一边黑屏——这在车端相机节点
+    # 没启动时最容易误判。
+    NO_DATA_SECONDS = 6.
+
     def run(self):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while not self._halt.is_set():
@@ -141,25 +146,46 @@ class CameraStream(threading.Thread):
                 self._resp = response
                 if self._halt.is_set():
                     break
-                self.log("摄像头已连接 %s" % self.url)
+                self.log("视频服务已响应 %s，等待图像…" % self.url)
                 self.frames = self.bytes = 0
                 self.t0 = time.time()
                 self.size = None
                 buf = bytearray()
                 checked = time.monotonic()
+                opened_at = time.monotonic()
+                got_frame = False
                 while not self._halt.is_set():
                     if self.connection_guard and time.monotonic() - checked >= 4:
                         self.connection_guard()
                         checked = time.monotonic()
-                    chunk = response.read1(8192)
+                    try:
+                        chunk = response.read1(8192)
+                    except Exception as exc:
+                        # 连上了服务但一直没图像：socket 会先超时。这里换成
+                        # 用户能看懂的原因，而不是裸的 "timed out"。
+                        if not got_frame:
+                            raise ConnectionError(
+                                "视频服务在线，但话题 %s 没有图像数据"
+                                "（检查车端相机节点是否启动）" % self.topic)
+                        raise exc
                     if not chunk:
-                        raise ConnectionError("流已结束")
+                        if got_frame:
+                            raise ConnectionError("流已结束")
+                        raise ConnectionError(
+                            "视频服务在线，但话题 %s 没有图像数据" % self.topic)
                     buf.extend(chunk)
                     while True:
                         frame = self._cut_frame(buf)
                         if not frame:
                             break
+                        if not got_frame:
+                            got_frame = True
+                            self.log("摄像头已连接（收到首帧）%s" % self.url)
                         self._deliver(frame)
+                    if not got_frame and time.monotonic() - opened_at > self.NO_DATA_SECONDS:
+                        raise ConnectionError(
+                            "视频服务在线，但 %d 秒内话题 %s 没有图像"
+                            "（检查车端相机节点是否启动）" % (int(self.NO_DATA_SECONDS), self.topic))
             except Exception as exc:
                 self.last_error = "摄像头连接中断：%s" % exc
                 if not self._halt.is_set():

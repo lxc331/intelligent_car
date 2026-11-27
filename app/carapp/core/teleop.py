@@ -22,6 +22,8 @@ class TeleopController:
         self.next_camera = 0.
         self.speed = .06
         self.turn = .4
+        # 指令绑定的会话 id：按下时锁定，中途切车就停，绝不把动作发给新车。
+        self.target = ""
         self.hz = min(30., max(5., float(ctx.cfg.get("base", {}).get("publish_hz", 10))))
         self.closed = threading.Event()
         self.thread = None
@@ -44,10 +46,13 @@ class TeleopController:
             if not self.ctx.state.get("ws_connected"):
                 self.ctx.log("遥控未执行：ROS 未连接")
                 return False
+            if not self.target:
+                self.target = self.ctx.active_vehicle_id
             self.pressed.add(key)
             if key in ACTION_KEYS:
                 joint, action = ACTION_KEYS[key]
-                if not self.ctx.publish_servo({joint: self.ctx.cfg["servo"]["actions"][action]}, .8):
+                if not self.ctx.publish_servo({joint: self.ctx.cfg["servo"]["actions"][action]}, .8,
+                                              vehicle_id=self.target):
                     self._stop_locked()
             else:
                 if key in CAMERA_KEYS:
@@ -67,6 +72,15 @@ class TeleopController:
                 self._tick_locked(self.clock())
 
     def _tick_locked(self, now):
+        if self.pressed and self.target and self.target != self.ctx.active_vehicle_id:
+            # 界面已经切到别的车：先停住原车，再清空按键，避免"按着 w 切车"开到新车上。
+            self._stop_target()
+            self.blocked.update(self.pressed)
+            self.pressed.clear()
+            self.last_twist = (0., 0., 0.)
+            self.target = ""
+            self.ctx.log("控制目标已切换，遥控已停止；如需继续请重新按键")
+            return
         if self.pressed and not self.ctx.state.get("ws_connected"):
             self._stop_locked()
             return
@@ -76,11 +90,13 @@ class TeleopController:
         twist = (sx * self.speed / scale, sy * self.speed / scale,
                  (int("a" in keys) - int("d" in keys)) * self.turn)
         if any(twist):
-            if not self.ctx.publish_twist(twist[0], twist[2], quiet=True, vy=twist[1]):
+            options = {"vehicle_id": self.target} if self.target else {}
+            if not self.ctx.publish_twist(twist[0], twist[2], quiet=True,
+                                          vy=twist[1], **options):
                 self._stop_locked()
                 return
         elif any(self.last_twist):
-            self.ctx.stop_base()
+            self._stop_target()
         self.last_twist = twist
 
         if keys.intersection(CAMERA_KEYS) and now >= self.next_camera:
@@ -102,15 +118,28 @@ class TeleopController:
                 value = max(lo, min(hi, previous + step))
                 if value != previous:
                     targets[joint] = value
-            if targets and not self.ctx.publish_servo(targets, .15):
+            servo_options = {"vehicle_id": self.target} if self.target else {}
+            if targets and not self.ctx.publish_servo(targets, .15, **servo_options):
                 self._stop_locked()
             self.next_camera = now + .15
+
+        if not self.pressed:
+            self.target = ""
 
     def _stop_locked(self):
         self.blocked.update(self.pressed)
         self.pressed.clear()
         self.last_twist = (0., 0., 0.)
-        self.ctx.stop_base()
+        # 停车要发到"刚才在控制的那台车"，不是切过去的新车。
+        self._stop_target()
+        self.target = ""
+
+    def _stop_target(self):
+        target = self.target
+        if target:
+            self.ctx.stop_base(target)
+        else:
+            self.ctx.stop_base()
 
     def stop(self):
         with self.lock:

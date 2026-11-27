@@ -5,7 +5,7 @@ from carapp.core.teleop import CONTROL_KEYS, TeleopController
 from carapp.config import save_config
 from carapp.features.base import Feature
 from carapp.ui import theme
-from carapp.ui.camerapanel import CameraPanel
+from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.focus import widget_has_focus
 from carapp.ui.speedpicker import SpeedPicker
 
@@ -21,6 +21,8 @@ class RemoteFeature(Feature):
         self._mouse_key = None
         self._releases = {}
         self.controller = None
+        # 共享 ROS 域的一次性确认：确认前不驱动，避免"以为在开一台，其实两台都动"。
+        self._domain_ack = False
 
     def build(self, parent):
         self.controller = TeleopController(self.ctx)
@@ -59,10 +61,14 @@ class RemoteFeature(Feature):
         self.status = tk.Label(parent, text="鼠标模式：按住方向按钮移动，松开或移出按钮即停。",
                                bg=theme.BG, fg=theme.ACCENT, anchor="w", font=theme.FONT_SMALL)
         self.status.pack(fill="x", padx=12, pady=(5, 0))
+        # 明确显示"现在控制的是哪台车"：切车失败时这里不会变，用户立刻能发现。
+        self.lbl_target = tk.Label(parent, text="控制目标：--", bg=theme.BG,
+                                   fg=theme.TEXT_DIM, anchor="w", font=theme.FONT_SMALL)
+        self.lbl_target.pack(fill="x", padx=12)
         self.targets = tk.Label(parent, text="舵机目标：--（非位置回读）", bg=theme.BG,
                                 fg=theme.TEXT_DIM, anchor="w", font=theme.FONT_SMALL)
         self.targets.pack(fill="x", padx=12, pady=(2, 0))
-        self.cam = CameraPanel(parent, self.ctx)
+        self.cam = VehicleVideo(parent, self.ctx)
         self.cam.pack(fill="both", expand=True, pady=(6, 6))
         self.speed_changed(persist=False)
 
@@ -146,9 +152,34 @@ class RemoteFeature(Feature):
         with self.controller.lock:
             return bool(self.controller.pressed or any(self.controller.last_twist))
 
+    def _confirm_shared_domain(self):
+        """两台车在同一个 ROS 域时，指令会同时到达两台车，先让用户确认。"""
+        if self._domain_ack or not self.ctx.state.get("shared_graph"):
+            return True
+        message = ("检测到两台车共用同一个 ROS 域：\n"
+                   "你的操作会同时驱动两台车。\n\n"
+                   "建议先在车端设置不同的 ROS_DOMAIN_ID，"
+                   "或设置 ROS_LOCALHOST_ONLY=1 后重启节点。\n\n仍要继续吗？")
+        if not getattr(self.ctx.app, "_ui_ready", False):
+            self.ctx.log("⚠ 共享 ROS 域：" + message.replace("\n", " "))
+            self._domain_ack = True
+            return True
+        try:
+            from tkinter import messagebox
+            if messagebox.askyesno("ROS 域共享", message, parent=self.ctx.root):
+                self._domain_ack = True
+                return True
+        except Exception:
+            self._domain_ack = True
+            return True
+        self.ctx.log("已取消：共享 ROS 域下不建议行驶，请先隔离两台车的 ROS 域")
+        return False
+
     def _ready(self):
         if not self._active or not self.ctx.state.get("ws_connected"):
             self.ctx.log("请进入遥控页并等待 ROS 连接后再操作")
+            return False
+        if not self._confirm_shared_domain():
             return False
         if self.ctx.motion_in_use(exclude=self):
             self.ctx.log("请等待其他底盘或夹取动作停止后再遥控")
@@ -260,12 +291,31 @@ class RemoteFeature(Feature):
         else:
             text = "鼠标模式：按住方向按钮持续移动，松开或移出按钮即停；连续操控无时长限制。"
         self.status.config(text=text, fg=theme.OK if self._armed else theme.ACCENT)
+        self._update_target_label()
         values = st.get("servo_targets") or {}
         names = self.ctx.cfg["servo"]["names"]
         self.targets.config(text="舵机目标：%s（非位置回读；云台首次以俯视 %d / 水平 1500 为基准）" %
                             ("  ".join("%s %s" % (names[k], v) for k, v in values.items() if k in names) or "--",
                              self.ctx.cfg["servo"]["actions"]["look_down"]))
         self.cam.on_tick(st)
+
+    def _update_target_label(self):
+        registry = getattr(self.ctx.app, "registry", None)
+        session = registry.active if registry is not None else None
+        if session is None:
+            self.lbl_target.config(text="控制目标：未连接任何车辆", fg=theme.WARN)
+            return
+        connected = bool(self.ctx.state.get("ws_connected"))
+        shared = bool(self.ctx.state.get("shared_graph"))
+        if shared:
+            text = ("控制目标：%s · %s · ⚠ ROS 域与其它车共享（指令会同时到达两台车）"
+                    % (session.name, session.host))
+        else:
+            text = "控制目标：%s · %s · %s" % (
+                session.name, session.host,
+                "ROS 已连接" if connected else "ROS 未连接，操作会被拒绝")
+        self.lbl_target.config(text=text,
+                               fg=theme.ERR if shared else (theme.OK if connected else theme.WARN))
 
     def on_close(self):
         self.stop_all()

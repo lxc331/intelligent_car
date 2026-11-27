@@ -311,6 +311,27 @@ class VehicleSession:
         self._subscribed = True
         self.bridge.subscribe("/odom", throttle_ms=100)
         self.bridge.subscribe("/ros_robot_controller/battery", throttle_ms=1000)
+        # 连上就问一次图：如果同一台车的图里出现重名节点，说明另一台车也挂在
+        # 同一个 ROS 域上——此时任何 cmd_vel 都会同时到达两台车，必须先隔离。
+        try:
+            self.bridge.call_service("/rosapi/nodes", {}, self._on_nodes_checked)
+        except Exception:
+            pass
+
+    def _on_nodes_checked(self, values, result):
+        if not result or not self.started:
+            return
+        nodes = (values or {}).get("nodes") or []
+        duplicates = len(nodes) - len(set(nodes))
+        self.state.update(node_count=len(set(nodes)), shared_graph=duplicates > 0,
+                          duplicate_nodes=duplicates)
+        if duplicates <= 0:
+            return
+        names = sorted({n for n in nodes if nodes.count(n) > 1})[:4]
+        self.log("⚠ 检测到共享 ROS 域：本机图里有 %d 个重名节点（如 %s）。"
+                 "发往 %s 的指令会同时到达另一台车。"
+                 "请在车端设置不同的 ROS_DOMAIN_ID，或 ROS_LOCALHOST_ONLY=1 后重启节点。"
+                 % (duplicates, "、".join(names) or "未知", self.name))
 
     def _on_message(self, topic, msg):
         received_at = self._clock()
@@ -487,6 +508,8 @@ class VehicleSession:
             "reason": reason,
             "ws_connected": bool(state.get("ws_connected")),
             "cam_connected": cam_ok,
+            "shared_graph": bool(state.get("shared_graph")),
+            "duplicate_nodes": int(state.get("duplicate_nodes") or 0),
             "streaming": self.camera is not None,
             "stream_expected": wanted,
             "identity": self.identity,

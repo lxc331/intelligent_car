@@ -91,7 +91,7 @@ class VendorCruiseWidgetTests(unittest.TestCase):
             camera=self.camera, features=[], frame_listeners=[], log=self.logs.append,
             bridge=types.SimpleNamespace(connected=True, publish=lambda topic, msg: self.sent.append(msg) or True))
         self.feature = CruiseFeature(AppContext(self.app))
-        with patch("carapp.features.cruise.CameraPanel", _CameraPanel):
+        with patch("carapp.features.cruise.VehicleVideo", _CameraPanel):
             self.feature.build(self.root)
         self.app.features.append(self.feature)
         self.feature.on_activate()

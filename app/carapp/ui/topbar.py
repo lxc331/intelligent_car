@@ -146,6 +146,15 @@ class TopBar(tk.Frame):
                                      activebackground=theme.BORDER, font=theme.FONT_SMALL, padx=10)
         self.btn_stop_all.pack(side="right", padx=(10, 2))
 
+        # 画面显示模式：当前车 / 全部车。全局变量 App.video_mode，所有页面共用。
+        self.btn_video = tk.Button(right, text="",
+                                   command=getattr(app, "toggle_video_mode", lambda: None),
+                                   bg=theme.PANEL_2, relief="flat",
+                                   activebackground=theme.BORDER,
+                                   font=theme.FONT_SMALL, padx=8)
+        self.btn_video.pack(side="right", padx=2)
+        self.update_video_button()
+
         self.btn_traffic_light = tk.Button(right, text="红绿灯功能：关闭",
             command=lambda: app.traffic_light.toggle(), bg=theme.PANEL_2, fg=theme.TEXT_DIM,
             relief="flat", activebackground=theme.BORDER, font=theme.FONT_SMALL, padx=8)
@@ -166,6 +175,13 @@ class TopBar(tk.Frame):
     @staticmethod
     def _car_label(car):
         return "%s · %s" % (car.get("name", ""), car.get("id", ""))
+
+    def update_video_button(self):
+        """按全局显示模式刷新按钮文案（App.set_video_mode 调用）。"""
+        mode = getattr(self.app, "video_mode", "active")
+        showing_all = mode == "all"
+        self.btn_video.config(text="画面：全部车" if showing_all else "画面：当前车",
+                              fg=theme.ACCENT if showing_all else theme.TEXT_DIM)
 
     def sync_selection(self):
         car = self.app.cfg["car"]
@@ -412,7 +428,10 @@ class TopBar(tk.Frame):
         running, waiting = st.get("cruise_running"), st.get("cruise_waiting")
         self.lbl_cruise.config(text="红绿灯暂停，自动恢复" if running and enabled and blocked else "等待雷达，自动恢复" if running and waiting else "运行中（支持后台）" if running else "已停止",
                                fg=theme.WARN if running and (waiting or enabled and blocked) else theme.OK if running else theme.TEXT_DIM)
-        if st["ws_connected"]:
+        if st.get("shared_graph"):
+            # 两台车挂在同一个 ROS 域：指令会同时到达两台车，必须显眼。
+            self.lbl_conn.config(text="⚠ ROS 域共享", fg=theme.ERR)
+        elif st["ws_connected"]:
             self.lbl_conn.config(text="● 已连接", fg=theme.OK)
         else:
             self.lbl_conn.config(text="● 重连中", fg=theme.WARN)

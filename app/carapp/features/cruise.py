@@ -14,7 +14,7 @@ from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vendor_lidar import split_scan
 from carapp.features.base import Feature
 from carapp.ui import theme
-from carapp.ui.camerapanel import CameraPanel
+from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.speedpicker import SpeedPicker
 
 
@@ -125,7 +125,7 @@ class CruiseFeature(Feature):
             self.phase.configure(wraplength=width)
             self.mode_help.configure(wraplength=width)
         panel.bind("<Configure>", wrap)
-        self.cam = CameraPanel(parent, self.ctx)
+        self.cam = VehicleVideo(parent, self.ctx)
         self.cam.pack(fill="both", expand=True, pady=(0, 6))
         try:
             self.runner.configure(self.read_settings())

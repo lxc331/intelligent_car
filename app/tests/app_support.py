@@ -127,13 +127,16 @@ def make_app(cfg=None, sessions=(), features=None):
         app.registry.add(session)
     app.cam_topic = None
     app.frame_listeners = []
+    app.video_mode = "active"
+    app._session_frame_listeners = {}
     app.features = list(features or [])
     app._active_feature = None
     app._wired_key = None
     app._subscribed_key = None
     app._active_was_connected = False
     app._connection_notice = None
-    app.topbar = types.SimpleNamespace(update_state=Mock(), sync_selection=Mock())
+    app.topbar = types.SimpleNamespace(update_state=Mock(), sync_selection=Mock(),
+                                       update_video_button=Mock())
     app.logpanel = types.SimpleNamespace(add=Mock())
     app.log = Mock()
     app.root = types.SimpleNamespace(after=Mock(), after_cancel=Mock())

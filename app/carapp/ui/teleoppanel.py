@@ -57,15 +57,25 @@ class _MotionGate:
     def log(self, message):
         self.ctx.log(message)
 
-    def publish_twist(self, vx=0., wz=0., quiet=False, *, vy=0.):
+    @property
+    def active_vehicle_id(self):
+        return getattr(self.ctx, "active_vehicle_id", "")
+
+    def publish_twist(self, vx=0., wz=0., quiet=False, *, vy=0., vehicle_id=None):
         with self.lock:
             if any((vx, vy, wz)):
                 if not self.allowed.is_set():
                     return False
+            if vehicle_id:
+                return self.ctx.publish_twist(vx, wz, quiet=quiet, vy=vy,
+                                              vehicle_id=vehicle_id)
             return self.ctx.publish_twist(vx, wz, quiet=quiet, vy=vy)
 
-    def stop_base(self):
-        self.ctx.stop_base()
+    def stop_base(self, vehicle_id=None):
+        if vehicle_id:
+            self.ctx.stop_base(vehicle_id)
+        else:
+            self.ctx.stop_base()
 
 
 class TeleopPanel(tk.Frame):

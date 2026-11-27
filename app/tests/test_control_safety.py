@@ -93,7 +93,9 @@ class ControlSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             camera = object()
             panel = types.SimpleNamespace(_pending=None, _last_frame=(0, b'jpeg-data', 'jpeg'),
-                       _frame_camera=camera, ctx=types.SimpleNamespace(app=types.SimpleNamespace(camera=camera),
+                       _frame_camera=camera, vehicle_id=None,
+                       _camera=lambda: camera,
+                       ctx=types.SimpleNamespace(app=types.SimpleNamespace(camera=camera),
                        save_dir=lambda: folder, log=self.logs.append))
             CameraPanel.snapshot(panel)
             files = list(Path(folder).glob('*.jpg'))

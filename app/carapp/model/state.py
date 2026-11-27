@@ -19,6 +19,9 @@ class CarState:
             "battery_mv": None,
             "pose": None,          # (x, y, yaw_deg)
             "node_count": None,
+            # 共享 ROS 域检测：另一台车挂在同一域时，指令会同时到达两台车。
+            "shared_graph": False,
+            "duplicate_nodes": 0,
             "cam_fps": 0.0,
             "cam_size": None,      # (w, h)
             "cam_res_name": "",

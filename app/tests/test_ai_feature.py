@@ -43,7 +43,7 @@ class AIFeatureTests(unittest.TestCase):
         self.sent, self.global_stops = [], []
         self.patch_env = patch.dict('os.environ', {'DEEPSEEK_API_KEY': ''})
         self.patch_env.start()
-        self.camera_patch = patch('carapp.features.ai_assistant.CameraPanel', CameraStub)
+        self.camera_patch = patch('carapp.features.ai_assistant.VehicleVideo', CameraStub)
         self.camera_patch.start()
         self.prefs_patch = patch('carapp.features.ai_assistant.load_preferences', return_value={})
         self.prefs_patch.start()

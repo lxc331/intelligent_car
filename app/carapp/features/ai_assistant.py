@@ -12,7 +12,7 @@ from carapp.core.ai_client import AIClient, AISettings, load_preferences, save_p
 from carapp.core.ai_voice import MicrophoneRecorder, start_system_dictation
 from carapp.features.base import Feature
 from carapp.ui import theme
-from carapp.ui.camerapanel import CameraPanel
+from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.focus import widget_has_focus
 
 PREFERENCES = Path(APP_DIR) / "config" / "ai_settings.json"
@@ -161,7 +161,7 @@ class AIAssistantFeature(Feature):
         scroll = ttk.Scrollbar(result_frame,command=self.result.yview)
         scroll.pack(side="right",fill="y");self.result.pack(side="left",fill="both",expand=True)
         self.result.config(yscrollcommand=scroll.set)
-        self.cam = CameraPanel(right,self.ctx)
+        self.cam = VehicleVideo(right,self.ctx)
         self.cam.pack(fill="both",expand=True)
         for variable in (self.provider,self.base_url,self.model,self.api_key,self.asr_mode,self.asr_url,self.asr_model,self.asr_key):
             variable.trace_add("write",self._configuration_changed)
