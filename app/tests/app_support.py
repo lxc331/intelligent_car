@@ -80,13 +80,16 @@ class FakeCamera:
 
 def make_session(profile_id="HW-TEST", host="127.0.0.1", *, transport="sta",
                  ssid="zte-lab", name=None, on_message=None, started=True,
-                 bridge_factory=None, camera_factory=None, **kwargs):
+                 bridge_factory=None, camera_factory=None, stream=True, **kwargs):
     session = VehicleSession(
         profile_id, host, name=name or profile_id, transport=transport, sta_ssid=ssid,
         on_message=on_message,
         bridge_factory=bridge_factory or FakeBridge,
         camera_factory=camera_factory or FakeCamera,
         **kwargs)
+    if stream:
+        # 默认模拟"这台车正在被显示"：持有画面租约才有视频流。
+        session.acquire_stream("test")
     if started:
         session.start()
     return session

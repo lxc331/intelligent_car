@@ -65,6 +65,19 @@ class STAAppTests(unittest.TestCase):
         self.feature.stop_all.assert_not_called()
         self.assertEqual(len(self.app.registry), 0)
 
+    def test_switching_vehicle_moves_the_video_stream(self):
+        # 只有当前显示的车拉流：切车后旧车必须立刻断流。
+        with patch('carapp.main.save_config'):
+            self.assertTrue(self.app.change_host('192.168.167.118', 'HW-10CCA58E', 'sta'))
+            first = self.app.registry.active
+            self.assertTrue(first.streaming)
+            self.assertTrue(self.app.change_host('192.168.137.192', 'HW-A0857935', 'sta'))
+            second = self.app.registry.active
+        self.assertIsNot(first, second)
+        self.assertTrue(second.streaming)
+        self.assertFalse(first.streaming, '旧车切走后不应继续占带宽')
+        self.assertIsNotNone(first.bridge, '断流不影响 ROS 连接')
+
     def test_sta_does_not_use_ap_ssid_guard(self):
         self.assertIsNone(self.app._guard_for_profile({'transport': 'sta'}))
         with patch('carapp.main.require_wifi') as require:

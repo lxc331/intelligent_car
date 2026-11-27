@@ -84,9 +84,13 @@ class Harness:
             self.cameras.append(camera)
             return camera
 
+        stream = kwargs.pop("stream", True)
         self.session = VehicleSession(
             profile_id, host, name=kwargs.pop("name", "1 号车"),
             bridge_factory=bridge_factory, camera_factory=camera_factory, **kwargs)
+        # 默认模拟"这台车正在被显示"：只有持有画面租约的会话才会建视频流。
+        if stream:
+            self.session.acquire_stream("test")
 
     @property
     def bridge(self):

@@ -218,11 +218,29 @@ class App:
         active = self.registry.active
         if active is not None:
             self._sync_active_config(active)
+        # 在 start() 之前定好谁拉画面：否则会先建一次流再被停掉。
+        self._sync_streams()
 
     def _start_sessions(self):
         self._bind_interlock()   # 先挂帧处理器，避免启动后再重建一次视频流
         for session in self.registry.all():
             session.start()
+
+    # ---------------- 画面按需拉流 ----------------
+    # 只有"当前显示的那台车"持有画面租约；其余车只连 ROS，不建视频连接。
+    # 多车页以后要给每台车单独申请租约，直接调 session.acquire_stream 即可。
+    STREAM_OWNER_ACTIVE = "active"
+
+    def _sync_streams(self):
+        """按"现在正在显示哪台车"重新分配画面租约。幂等，可反复调用。"""
+        active = self.registry.active
+        for session in self.registry.all():
+            if session is active:
+                session.acquire_stream(self.STREAM_OWNER_ACTIVE)
+            else:
+                session.release_stream(self.STREAM_OWNER_ACTIVE)
+        if active is not None:
+            self.cam_topic = active.camera_topic
 
     def _guard_for_profile(self, profile):
         """AP 热点模式必须确认连的是这台车的热点；STA/有线不需要。"""
@@ -332,11 +350,15 @@ class App:
         if active is None:
             self.log("还没有连接任何车辆，已记录画面话题：%s" % topic)
             return False
+        streaming = active.streaming
         if active.camera is not None and active.camera_topic == topic:
             return True
         ok = active.restart_camera(topic)
-        if ok:
+        if ok and streaming:
             self.log("切换 %s 的画面话题：%s" % (active.name, topic))
+        elif ok:
+            self.log("%s 当前未显示，已记住画面话题：%s（显示时生效）"
+                     % (active.name, topic))
         return ok
 
     def stop_camera(self):
@@ -407,7 +429,9 @@ class App:
         if not session.started:
             session.start()
         self._bind_interlock()
-        self.start_camera(self.cam_topic or self.cfg["camera"]["default_topic"])
+        # 切车即换画面：新车上车拉流，旧车立刻断流（不留在后台占带宽）。
+        # 话题用这台车自己的，不沿用上一台车选过的图像话题。
+        self._sync_streams()
         return True
 
     def discover_car(self, callback):
@@ -503,13 +527,18 @@ class App:
         # 2) 每台车的画面状态写回各自的 CarState（面板读的是 state，不是 snapshot）
         for session in self.registry.all():
             camera = session.camera
-            fresh = bool(camera and camera.connected
+            if camera is None:
+                # 没显示的车不拉流，别把它标成"画面异常"。
+                session.state.update(cam_connected=False, cam_error="未显示，暂不拉流",
+                                     cam_fps=0, cam_size=None)
+                continue
+            fresh = bool(camera.connected
                          and time.monotonic() - camera.last_frame_at < 3)
             session.state.update(
                 cam_connected=fresh,
-                cam_error=(camera.last_error if camera else "等待摄像头服务") or "等待新画面",
-                cam_fps=camera.fps() if (camera and fresh) else 0,
-                cam_size=camera.size if (camera and fresh) else None)
+                cam_error=(camera.last_error or "等待新画面"),
+                cam_fps=camera.fps() if fresh else 0,
+                cam_size=camera.size if fresh else None)
 
         # 3) 当前车的实时回调与功能订阅（切车或重连后各做一次）
         self._wire_active()

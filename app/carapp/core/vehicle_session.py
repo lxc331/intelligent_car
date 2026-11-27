@@ -114,6 +114,9 @@ class VehicleSession:
         self._identity_thread = None
         self._subscribed = False
         self._started_at = 0.0
+        # 画面租约：谁在显示这台车，谁持有租约。没有租约就不建视频连接，
+        # 多车时只有"正在看的那台"占带宽，其余车只保持 ROS。
+        self._stream_leases = set()
         # 实时话题回调；由功能页通过 set_realtime_handlers 注入，
         # start() 时按当前 generation 生效，重连后由 delivery 自己清空旧数据。
         self._handlers = {}
@@ -121,7 +124,7 @@ class VehicleSession:
 
     # ---------------------------------------------------------------- 生命周期
     def start(self):
-        """建立 ROS 与画面两条连接；重复调用只重启一次。"""
+        """建立 ROS 连接；只有被显示（持有画面租约）时才同时拉视频流。"""
         with self._lock:
             if self.started:
                 return False
@@ -133,12 +136,16 @@ class VehicleSession:
             self._subscribed = False
             self.delivery.begin(self.generation, self._handlers, self._resets)
             self.bridge = self._make_bridge()
-            self.camera = self._make_camera(self.camera_topic)
+            self.camera = self._make_camera(self.camera_topic) if self._stream_leases else None
+            camera = self.camera
         self.bridge.start()
-        self.camera.start()
+        if camera is not None:
+            camera.start()
         self.state.update(ws_connected=False, cam_connected=False, cam_size=None,
-                          cam_fps=0.0, ws_detail="正在连接")
-        self.log("会话启动：%s（%s）" % (self.name, self.host))
+                          cam_fps=0.0, ws_detail="正在连接",
+                          cam_error="等待画面" if camera is not None else "未显示，暂不拉流")
+        self.log("会话启动：%s（%s）%s" % (
+            self.name, self.host, "" if camera is not None else " · 未拉画面"))
         return True
 
     def stop(self, quiet=False):
@@ -190,16 +197,79 @@ class VehicleSession:
         if handler is self.frame_handler:
             return False
         self.frame_handler = handler
-        if self.started:
+        if self.started and self.camera is not None:
             return self.restart_camera()
+        return True
+
+    # ------------------------------------------------------------ 画面按需拉流
+    @property
+    def streaming(self):
+        """是否正在拉视频流（只表示"有人看"，不代表画面已就绪）。"""
+        return self.camera is not None
+
+    def acquire_stream(self, owner="ui"):
+        """声明"这台车的画面正在被显示"。
+
+        第一个租约会真正建立视频连接；重复调用同一个 owner 不会重建。
+        返回 True 表示本次调用**新开**了视频流。
+        """
+        owner = str(owner)
+        with self._lock:
+            if owner in self._stream_leases:
+                return False
+            first = not self._stream_leases
+            self._stream_leases.add(owner)
+            if not (first and self.started and self.camera is None):
+                return False
+            self.camera = self._make_camera(self.camera_topic)
+            camera = self.camera
+        camera.start()
+        self.state.update(cam_connected=False, cam_size=None, cam_fps=0.0,
+                          cam_error="等待画面")
+        self.log("开始拉取画面：%s（%s）" % (self.name, self.camera_topic))
+        return True
+
+    def release_stream(self, owner="ui"):
+        """撤销租约；最后一个租约撤销时才断开视频连接，ROS 不动。
+
+        返回 True 表示本次调用**停掉**了视频流。
+        """
+        owner = str(owner)
+        with self._lock:
+            if owner not in self._stream_leases:
+                return False
+            self._stream_leases.discard(owner)
+            if self._stream_leases or self.camera is None:
+                return False
+            camera, self.camera = self.camera, None
+        try:
+            camera.stop_record()
+        except Exception:
+            pass
+        try:
+            camera.stop()
+        except Exception:
+            pass
+        # 丢弃残留帧：下次显示时不会先闪一下旧画面。
+        try:
+            while True:
+                self.frames.get_nowait()
+        except queue.Empty:
+            pass
+        self.state.update(cam_connected=False, cam_size=None, cam_fps=0.0,
+                          cam_error="未显示，暂不拉流")
+        self.log("停止拉取画面：%s（省带宽，ROS 保持连接）" % self.name)
         return True
 
     def restart_camera(self, topic=None):
         """切换画面话题：只换视频流，ROS 连接与状态保持。"""
-        if not self.started:
-            return False
         if topic:
             self.camera_topic = topic
+        if not self.started:
+            return False
+        if not self._stream_leases:
+            # 没人看这台车：只记住话题，等真正显示时按新话题建流。
+            return True
         with self._lock:
             old = self.camera
             self.camera = self._make_camera(self.camera_topic)
@@ -400,13 +470,14 @@ class VehicleSession:
         state = self.state.snapshot()
         camera = self.camera
         cam_ok = self.camera_connected()
+        wanted = bool(self._stream_leases)
         metrics = self.bridge.stats() if self.bridge is not None else {}
         status, reason = compute_status(
             started=self.started,
             ws_connected=bool(state.get("ws_connected")),
             cam_connected=cam_ok,
             identity_ok=self.identity_ok,
-            camera_expected=True)
+            camera_expected=wanted)
         return {
             "id": self.id,
             "name": self.name,
@@ -416,6 +487,8 @@ class VehicleSession:
             "reason": reason,
             "ws_connected": bool(state.get("ws_connected")),
             "cam_connected": cam_ok,
+            "streaming": self.camera is not None,
+            "stream_expected": wanted,
             "identity": self.identity,
             "identity_ok": self.identity_ok,
             "battery_mv": state.get("battery_mv"),
