@@ -1,26 +1,17 @@
 """Page scheduling without Tk, sockets or vehicle access."""
-import queue
 import types
 import unittest
 from unittest.mock import Mock
 
-from carapp.main import App
-from carapp.model.state import CarState
+from app_support import make_app, make_session
 
 
 class PageTickDispatchTests(unittest.TestCase):
     def app(self):
-        app = App.__new__(App)
-        app._closing = False
-        app._ui_queue, app._log_queue, app.cam_q = queue.Queue(), queue.Queue(), queue.Queue(1)
-        app.state, app.camera = CarState(), None
-        app.topbar = types.SimpleNamespace(update_state=Mock())
-        app.logpanel = types.SimpleNamespace(add=Mock())
-        app.log = Mock()
-        app.frame_listeners = []
-        app.root = types.SimpleNamespace(after=Mock())
+        app = make_app(sessions=[make_session()])
         app.features = [types.SimpleNamespace(on_background_tick=Mock(), on_tick=Mock(),
-                                             on_activate=Mock(), on_deactivate=Mock()) for _ in range(3)]
+                                              on_activate=Mock(), on_deactivate=Mock())
+                        for _ in range(3)]
         app._active_feature = app.features[1]
         return app
 
@@ -39,11 +30,11 @@ class PageTickDispatchTests(unittest.TestCase):
         app = self.app()
         listeners = [Mock(), Mock()]
         app.frame_listeners = listeners
-        app.cam_q.put((123., b'camera frame'))
+        app.registry.active.frames.put((123., b'camera frame'))
         app._tick()
         for listener in listeners:
             self.assertEqual(listener.call_args.args[:2], (123., b'camera frame'))
-        self.assertTrue(app.cam_q.empty())
+        self.assertTrue(app.registry.active.frames.empty())
 
     def test_switch_deactivates_old_page_and_renders_new_page(self):
         app = self.app()

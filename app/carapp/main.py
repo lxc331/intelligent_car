@@ -18,16 +18,17 @@ APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from carapp.config import apply_calibration, load_config, normalize_servo_config, save_config  # noqa: E402
-from carapp.core.camera import CameraStream  # noqa: E402
+from carapp.config import (apply_calibration, effective_calibration, load_config,
+                           normalize_servo_config, save_config)  # noqa: E402
 from carapp.core.discovery import scan as scan_net  # noqa: E402
-from carapp.core.rosbridge import RosBridge  # noqa: E402
-from carapp.core.realtime_ros import RealtimeRosDelivery  # noqa: E402
 from carapp.core.connection import diagnose, require_wifi, search_prefixes  # noqa: E402
 from carapp.core.connection_profiles import (apply_connection, get_profile, plan_connection,
                                              TRANSPORT_LABELS)  # noqa: E402
 from carapp.core.credentials import local_password  # noqa: E402
 from carapp.core.vehicle_identity import verify_vehicle_identity  # noqa: E402
+from carapp.core.vehicle_factory import VehicleSessionFactory  # noqa: E402
+from carapp.core.vehicle_policy import auto_connect_specs  # noqa: E402
+from carapp.core.vehicle_registry import VehicleRegistry  # noqa: E402
 from carapp.core.vision import VisionDetector  # noqa: E402
 from carapp.features import FEATURES  # noqa: E402
 from carapp.features.base import AppContext  # noqa: E402
@@ -48,7 +49,6 @@ except Exception:
 class App:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.state = CarState()
         self.root = tk.Tk()
         self.root.title("小车控制台  ·  ClawPi")
         self.root.geometry("1240x980")
@@ -57,16 +57,26 @@ class App:
         theme.style_ttk(self.root)
 
         self.ctx = AppContext(self)
-        self.bridge = None
-        self.camera = None
-        self.cam_q = queue.Queue(maxsize=1)
+        # 多车：所有连接对象都归会话所有；App 只持有注册表。
+        self.registry = VehicleRegistry(log=self.log)
+        self.factory = VehicleSessionFactory(
+            ws_port=int(cfg["car"]["ws_port"]),
+            http_port=int(cfg["car"]["http_port"]),
+            camera_topic=cfg["camera"].get("default_topic", "/image_raw"),
+            camera_mode="jpeg" if HAS_PIL else "png",
+            base_topic=cfg["base"].get("topic", "/controller/cmd_vel"),
+            log=self.log,
+            on_message=self._on_session_message,
+            identity_provider_factory=self._identity_provider,
+            calibration_for=lambda profile_id: effective_calibration(self.cfg, profile_id),
+            guard_factory=self._guard_for_profile)
+        self._null_state = CarState()          # 没有任何会话时的只读占位
+        self._null_queue = queue.Queue(maxsize=1)
         self.cam_topic = None
         self.frame_listeners = []
         self.logpanel = None
         self._log_queue = queue.Queue()
         self._ui_queue = queue.Queue()
-        self._connection_generation = 0
-        self._realtime_ros = RealtimeRosDelivery()
         self._scan_running = False
         self._connection_notice = None
         self._nodes_timer = None
@@ -76,18 +86,22 @@ class App:
         self._active_feature = None
         self._had_window_focus = False
         self._focus_timer = None
+        # 已给活跃会话注册过功能订阅/实时回调的标记：(id, generation)
+        self._wired_key = None
+        self._subscribed_key = None
+        self._active_was_connected = False
         # Tk 回调里的异常默认只打到控制台；run.bat 窗口被挡住时看起来就是
         # “点了没反应”。统一转进日志面板，现场才能看到原因。
         self.root.report_callback_exception = self._report_ui_error
 
         self.vision = self._build_vision(cfg)
         self.traffic_light = TrafficLightControl(self.ctx)
+        self._build_sessions()
 
         self._build_ui()
         self.root.bind("<FocusIn>", self._window_focus_in, add="+")
         self.root.bind("<FocusOut>", self._window_focus_out, add="+")
-        self._start_bridge()
-        self.start_camera(cfg["camera"].get("default_topic", "/image_raw"))
+        self._start_sessions()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._tick_timer = self.root.after(100, self._tick)
@@ -169,131 +183,118 @@ class App:
         if not self._closing:
             self._ui_queue.put((callback, args))
 
-    def _connection_guard(self):
-        car = self.cfg["car"]
-        if car.get("transport") == "wifi":
-            profile = next((p for p in self.cfg["cars"] if p["id"] == car.get("profile_id")), {})
-            ssid = profile.get("ssid")
+    # ---------------- 会话门面：ctx.state / bridge / camera 指向"当前车" ----------------
+    @property
+    def state(self):
+        active = self.registry.active
+        return active.state if active is not None else self._null_state
+
+    @property
+    def bridge(self):
+        active = self.registry.active
+        return active.bridge if active is not None else None
+
+    @property
+    def camera(self):
+        active = self.registry.active
+        return active.camera if active is not None else None
+
+    @property
+    def cam_q(self):
+        active = self.registry.active
+        return active.frames if active is not None else self._null_queue
+
+    # ---------------- 会话装配 ----------------
+    def _build_sessions(self):
+        """按配置造会话（先不连接）；非 STA 的第二台会被注册表拒绝。"""
+        for spec in auto_connect_specs(self.cfg):
+            profile = {"id": spec["id"], "name": spec["name"],
+                       "endpoints": spec["endpoints"], "sta_ssid": spec["sta_ssid"]}
+            try:
+                session = self.factory.create(profile, transport=spec["transport"])
+                self.registry.add(session)
+            except ValueError as exc:
+                self.log("跳过 %s：%s" % (spec["name"], exc))
+        active = self.registry.active
+        if active is not None:
+            self._sync_active_config(active)
+
+    def _start_sessions(self):
+        self._bind_interlock()   # 先挂帧处理器，避免启动后再重建一次视频流
+        for session in self.registry.all():
+            session.start()
+
+    def _guard_for_profile(self, profile):
+        """AP 热点模式必须确认连的是这台车的热点；STA/有线不需要。"""
+        if (profile or {}).get("transport") == "wifi":
+            ssid = (profile or {}).get("ssid")
             return lambda: require_wifi(ssid)
         return None
 
-    def _session_callback(self, generation, callback, *args):
-        if not self._closing and generation == self._connection_generation:
-            callback(*args)
+    def _identity_provider(self, host, profile_id):
+        """SSH 读取 CPU 序列号，用于确认"这台 IP 确实是这台车"。"""
+        terminal = self.cfg.get("terminal") or {}
+        username = terminal.get("username") or "pi"
+        port = int(terminal.get("port") or 22)
+        password = local_password()
+        known_hosts = os.path.join(APP_DIR, "config", "ssh_known_hosts")
+        return lambda: verify_vehicle_identity(host, username, password,
+                                               port=port, known_hosts=known_hosts)
 
-    # ---------------- 后台连接 ----------------
-    def _start_bridge(self):
-        car = self.cfg["car"]
-        self._connection_generation += 1
-        generation = self._connection_generation
+    def _sync_active_config(self, session):
+        """把当前车写回 cfg["car"]，供顶栏显示与旧配置读取路径使用。"""
+        car = self.cfg.setdefault("car", {})
+        car.update({"host": session.host, "profile_id": session.id,
+                    "transport": session.transport, "sta_ssid": session.sta_ssid})
+
+    # ---------------- 连接由会话自己维护 ----------------
+    # 建链/重连/心跳/订阅都在 VehicleSession 内部完成；App 不再持有唯一连接，
+    # 也不再需要全局 generation：每条消息都带着所属会话，天然不会串车。
+
+    # ---------------- 消息路由（按会话分派） ----------------
+    def _on_session_message(self, session, topic, msg, received_at):
+        # 只有当前车把消息转发给功能页；其它车的状态由会话自己维护。
+        if self._closing or session is not self.registry.active:
+            return
+        self._post(self._on_ros_message, topic, msg, received_at)
+
+    def _wire_active(self):
+        """把实时回调切到当前车；切换 active 或重连时各执行一次。"""
+        active = self.registry.active
+        if active is None:
+            self._wired_key = None
+            return
+        key = (active.id, active.generation)
+        if key == self._wired_key:
+            return
         handlers, resets = {}, []
-        for feature in self.features:
+        for feature in getattr(self, "features", []):
             for topic, callback in getattr(feature, "realtime_ros_handlers", lambda: {})().items():
                 handlers.setdefault(topic, []).append(callback)
             reset = getattr(feature, "reset_realtime_ros", None)
             if reset:
                 resets.append(reset)
-        self._realtime_ros.begin(generation, handlers, resets)
-        if self.bridge:
-            self.bridge.stop()
-        def post(callback):
-            return lambda *args: self._post(self._session_callback, generation, callback, *args)
-        self.bridge = RosBridge(
-            car["host"], int(car["ws_port"]),
-            on_message=lambda topic, msg: self._receive_ros_message(generation, topic, msg),
-            on_status=lambda connected, detail="": self._receive_ros_status(generation, connected, detail),
-            log=post(self.log),
-            connection_guard=self._connection_guard(),
-        )
-        self.bridge.start()
-        self._start_identity_check()
+        for session in self.registry.all():
+            if session is active:
+                session.set_realtime_handlers(handlers, resets)
+            else:
+                session.set_realtime_handlers({}, ())
+        self._wired_key = key
 
-    # ---------------- 车辆身份核对 ----------------
-    def _start_identity_check(self):
-        """Ask the car itself who it is, without blocking the UI thread."""
-        car = dict(self.cfg["car"])
-        profile = get_profile(self.cfg, car.get("profile_id"))
-        target = {"host": car.get("host", ""),
-                  "name": (profile or {}).get("name", ""),
-                  "profile_id": (profile or {}).get("id", "")}
-        terminal = self.cfg.get("terminal") or {}
-        credentials = {"username": terminal.get("username") or "pi",
-                       "port": int(terminal.get("port") or 22),
-                       "password": local_password(),
-                       "known_hosts": os.path.join(APP_DIR, "config", "ssh_known_hosts")}
-        generation = self._connection_generation
-
-        def worker():
-            result = verify_vehicle_identity(
-                target["host"], credentials["username"], credentials["password"],
-                port=credentials["port"], known_hosts=credentials["known_hosts"])
-            self._post(self._identity_checked, generation, target, result)
-
-        threading.Thread(target=worker, name="vehicle-identity", daemon=True).start()
-
-    def _identity_checked(self, generation, target, result):
-        if self._closing or generation != self._connection_generation:
-            return
-        identity = result.get("identity") or ""
-        expected = target.get("profile_id") or ""
-        if not result.get("ok"):
-            # 没有密码 / 没有主机密钥 / SSH 不通时保持安静，不干扰正常连接。
-            return
-        self.state.update(vehicle_identity=identity, vehicle_identity_ok=identity == expected)
-        if expected and identity != expected:
-            self.log("⚠ 车辆身份不符：连到的是 %s，当前档案是 %s %s；"
-                     "自动动作前请先核对车辆与连接地址" % (identity, target.get("name") or "", expected))
-        else:
-            self.log("车辆身份核对通过：%s" % identity)
-
-    def _receive_ros_message(self, generation, topic, msg):
-        # Timestamp at receipt, before any wait. Sensor callbacks never touch Tk.
-        received_at = time.monotonic()
-        if self._closing:
-            return
-        if self._realtime_ros.handles(topic):
-            self._realtime_ros.deliver(generation, topic, msg, received_at)
-        else:
-            self._post(self._session_callback, generation, self._on_ros_message, topic, msg, received_at)
-
-    def _receive_ros_status(self, generation, connected, detail=""):
-        if not self._closing and self._realtime_ros.set_connected(generation, connected):
-            self._post(self._session_callback, generation, self._on_ros_status, connected, detail)
+    def _apply_feature_subscriptions(self, session):
+        types = {}
+        for feature in getattr(self, "features", []):
+            types.update(getattr(feature, "ros_subscription_types", lambda: {})())
+        for feature in getattr(self, "features", []):
+            for topic, throttle in getattr(feature, "ros_subscriptions", lambda: {})().items():
+                session.subscribe(topic, throttle, message_type=types.get(topic))
 
     def _invalidate_ros_data(self):
-        delivery = getattr(self, "_realtime_ros", None)
-        if delivery:
-            delivery.invalidate()
-
-    def _on_ros_status(self, connected, detail=""):
-        if self._closing:
-            return
-        was_connected = self.state.get("ws_connected")
-        self.state.update(ws_connected=connected, ws_detail=detail)
-        if not connected:
-            self.state.update(node_count=None, battery_mv=None, pose=None, pose_seen_at=0,
-                              servo_targets={}, gripper_target=None, base_cmd=(0.0, 0.0), base_vy=0.0)
-            if was_connected:
-                for feature in self.features:
-                    if hasattr(feature, "stop_all"):
-                        feature.stop_all()
-                    tracking = getattr(feature, "tracking", None)
-                    if tracking:
-                        tracking.reset()
-                self.log("连接已断开，动作已取消；恢复连接后需手动重新发起动作")
-        else:
-            # 重连后只恢复状态订阅，不恢复运动或舵机动作。
-            self.ctx.stop_base()
-            self.bridge.subscribe("/odom", throttle_ms=100)
-            self.bridge.subscribe("/ros_robot_controller/battery", throttle_ms=1000)
-            for feature in getattr(self, "features", []):
-                types = getattr(feature, "ros_subscription_types", lambda: {})()
-                for topic, throttle in getattr(feature, "ros_subscriptions", lambda: {})().items():
-                    options = {"throttle_ms": throttle}
-                    if topic in types:
-                        options["message_type"] = types[topic]
-                    self.bridge.subscribe(topic, **options)
-            self._request_nodes()
+        for session in self.registry.all():
+            try:
+                session.delivery.invalidate()
+            except Exception:
+                pass
 
     def _on_ros_message(self, topic, msg, received_at=None):
         if not isinstance(msg, dict):
@@ -303,25 +304,6 @@ class App:
             callback = getattr(feature, "on_ros_message", None)
             if callback:
                 callback(topic, msg, received_at)
-        if topic.endswith("/odom"):
-            try:
-                p = msg["pose"]["pose"]
-                x = float(p["position"]["x"])
-                y = float(p["position"]["y"])
-                q = p["orientation"]
-                yaw = math.degrees(2 * math.atan2(float(q["z"]), float(q["w"])))
-                self.state.update(pose=(x, y, yaw), pose_seen_at=time.monotonic())
-            except Exception:
-                pass
-        elif topic.endswith("battery"):
-            try:
-                raw = msg.get("voltage")
-                if raw is None:
-                    raw = msg.get("data")
-                if raw is not None:
-                    self.state.update(battery_mv=float(raw))
-            except Exception:
-                pass
 
     def _poll_nodes(self):
         """单条自循环的定时链：init 时启动一次，之后自己续期。"""
@@ -330,37 +312,44 @@ class App:
             int(self.cfg["status"]["nodes_interval"] * 1000), self._poll_nodes)
 
     def _request_nodes(self):
-        if self.bridge and self.bridge.connected:
-            generation = self._connection_generation
-            self.bridge.call_service("/rosapi/nodes", {},
-                lambda *args: self._post(self._session_callback, generation, self._on_nodes, *args))
+        active = self.registry.active
+        bridge = active.bridge if active is not None else None
+        if bridge and bridge.connected:
+            bridge.call_service("/rosapi/nodes", {},
+                lambda values, result: self._post(self._on_nodes, values, result))
 
     def _on_nodes(self, values, result):
         nodes = (values or {}).get("nodes") or []
         self.state.update(node_count=len(nodes) if result else None)
 
-    # ---------------- 摄像头 ----------------
+    # ---------------- 摄像头（始终作用于当前车） ----------------
     def start_camera(self, topic):
-        self.stop_camera()
-        car = self.cfg["car"]
-        self.cam_q = queue.Queue(maxsize=1)
         self.cam_topic = topic
-        self.state.update(cam_connected=False, cam_size=None, cam_fps=0, cam_error="等待摄像头服务")
-        mode = "jpeg" if HAS_PIL else "png"
-        self.camera = CameraStream(car["host"], int(car["http_port"]), topic, mode,
-                                   self.cam_q, log=self.log,
-                                   connection_guard=self._connection_guard(),
-                                   frame_handler=self.traffic_light.frame_handler())
-        self.camera.start()
+        control = getattr(self, "traffic_light", None)
+        if control:
+            control.reset()
+        active = self.registry.active
+        if active is None:
+            self.log("还没有连接任何车辆，已记录画面话题：%s" % topic)
+            return False
+        if active.camera is not None and active.camera_topic == topic:
+            return True
+        ok = active.restart_camera(topic)
+        if ok:
+            self.log("切换 %s 的画面话题：%s" % (active.name, topic))
+        return ok
 
     def stop_camera(self):
         control = getattr(self, "traffic_light", None)
         if control:
             control.reset()
-        if self.camera:
-            self.camera.stop_record()
-            self.camera.stop()
-            self.camera = None
+
+    def _bind_interlock(self):
+        """红绿灯联锁只盯当前车的画面，避免两车帧混进同一个检测器。"""
+        self.traffic_light.reset()
+        active = self.registry.active
+        if active is not None:
+            active.set_frame_handler(self.traffic_light.frame_handler())
 
     # ---------------- 主机切换 / 自动发现 ----------------
     def change_host(self, host, profile_id=None, transport=None, sta_ssid=None):
@@ -383,20 +372,41 @@ class App:
             return False
         self._invalidate_ros_data()
         for feature in self.features:
-            if hasattr(feature,"on_vehicle_change"):
+            if hasattr(feature, "on_vehicle_change"):
                 feature.on_vehicle_change()
+
+        session_id = plan["profile_id"] or ("manual:%s" % plan["host"])
+        session = self.registry.get(session_id)
+        if session is not None and session.transport != plan["transport"]:
+            # 同一台车换了接入方式（有线 ↔ STA ↔ 热点）：旧会话留着会继续用老
+            # 地址，而且会把 transport 写回配置。先拆掉，再按新方式重建。
+            self.registry.remove(session_id, stop=True)
+            session = None
+        if session is None:
+            profile = {"id": session_id,
+                       "name": (get_profile(self.cfg, plan["profile_id"]) or {}).get("name") or plan["host"],
+                       "endpoints": {plan["transport"]: plan["host"]},
+                       "sta_ssid": plan["sta_ssid"]}
+            try:
+                session = self.factory.create(profile, transport=plan["transport"])
+                self.registry.add(session)
+            except ValueError as exc:
+                self.log("无法加入这台车：%s" % exc)
+                self.topbar.sync_selection()
+                return False
+
         apply_connection(self.cfg, plan)
-        # 两台车的云台方向/限位相反，切车后必须换成本车的标定，否则会沿用
-        # 上台车的动作值，把云台顶到另一台车的机械限位。
-        normalize_servo_config(apply_calibration(self.cfg))
+        # 云台方向/限位按车不同，切换后必须换成本车的标定，否则会顶到机械限位。
+        normalize_servo_config(apply_calibration(self.cfg, plan["profile_id"] or None))
         save_config(self.cfg)
-        self.state.update(ws_connected=False, cam_size=None, node_count=None,
-                          battery_mv=None, pose=None, pose_seen_at=0, servo_targets={}, gripper_target=None,
-                          base_cmd=(0.0, 0.0), base_vy=0.0, ws_detail="正在连接")
+        self.registry.set_active(session.id)
+        self._sync_active_config(session)
         self._connection_notice = None
         self.topbar.sync_selection()
         self.log("切换小车：%s" % self.vehicle_label())
-        self._start_bridge()
+        if not session.started:
+            session.start()
+        self._bind_interlock()
         self.start_camera(self.cam_topic or self.cfg["camera"]["default_topic"])
         return True
 
@@ -404,7 +414,8 @@ class App:
         if self._scan_running:
             return
         self._scan_running = True
-        generation = self._connection_generation
+        # 记下发起搜索时的当前车；搜索期间切了车就丢弃结果。
+        active_id = self.registry.active_id
         import copy
         car, profiles = copy.deepcopy(self.cfg["car"]), copy.deepcopy(self.cfg["cars"])
 
@@ -422,7 +433,7 @@ class App:
             self._post(done, found)
         def done(found):
             self._scan_running = False
-            if generation != self._connection_generation:
+            if active_id != self.registry.active_id:
                 self.topbar.btn_scan.config(state="normal", text="自动搜索")
                 self.log("搜索期间已切换车辆，已忽略旧搜索结果")
                 return
@@ -430,10 +441,15 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _auto_recover(self):
-        """持续显示就绪状态；各连接线程持续重试当前车辆，禁止自动换车。"""
+        """显示当前车的连接状态；断线由会话自己重试，不自动换车。"""
         if self._closing:
             return
-        ready = (self.state.get("ws_connected"), self.state.get("cam_connected"))
+        active = self.registry.active
+        if active is None:
+            ready = (False, False)
+        else:
+            snap = active.snapshot()
+            ready = (snap["ws_connected"], snap["cam_connected"])
         if ready != self._connection_notice:
             self._connection_notice = ready
             if ready == (True, True):
@@ -469,25 +485,55 @@ class App:
                 self.logpanel.add(self._log_queue.get_nowait())
             except queue.Empty:
                 break
-        # 摄像头最新帧分发给各功能（谁注册谁拿到）
-        try:
-            ts, payload = self.cam_q.get_nowait()
-            mode = "jpeg" if HAS_PIL else "png"
-            for cb in list(self.frame_listeners):
-                try:
-                    cb(ts, payload, mode)
-                except Exception:
-                    pass
-        except queue.Empty:
-            pass
 
-        if self.camera:
-            fresh = self.camera.connected and time.monotonic() - self.camera.last_frame_at < 3
-            self.state.update(cam_connected=fresh, cam_error=self.camera.last_error or "等待新画面",
-                              cam_fps=self.camera.fps() if fresh else 0,
-                              cam_size=self.camera.size if fresh else None)
+        active = self.registry.active
+        # 1) 画面帧只分发当前车：保持"谁注册 frame_listeners，谁拿到当前画面"的旧语义
+        if active is not None:
+            try:
+                ts, payload = active.frames.get_nowait()
+                mode = "jpeg" if HAS_PIL else "png"
+                for cb in list(self.frame_listeners):
+                    try:
+                        cb(ts, payload, mode)
+                    except Exception:
+                        pass
+            except queue.Empty:
+                pass
+
+        # 2) 每台车的画面状态写回各自的 CarState（面板读的是 state，不是 snapshot）
+        for session in self.registry.all():
+            camera = session.camera
+            fresh = bool(camera and camera.connected
+                         and time.monotonic() - camera.last_frame_at < 3)
+            session.state.update(
+                cam_connected=fresh,
+                cam_error=(camera.last_error if camera else "等待摄像头服务") or "等待新画面",
+                cam_fps=camera.fps() if (camera and fresh) else 0,
+                cam_size=camera.size if (camera and fresh) else None)
+
+        # 3) 当前车的实时回调与功能订阅（切车或重连后各做一次）
+        self._wire_active()
+        if active is not None:
+            key = (active.id, active.generation)
+            if active.connected and key != self._subscribed_key:
+                self._subscribed_key = key
+                self._apply_feature_subscriptions(active)
+                self._request_nodes()
+            elif not active.connected:
+                self._subscribed_key = None
+            if not active.connected and self._active_was_connected:
+                for feature in self.features:
+                    if hasattr(feature, "stop_all"):
+                        feature.stop_all()
+                    tracking = getattr(feature, "tracking", None)
+                    if tracking:
+                        tracking.reset()
+                self.log("连接已断开，动作已取消；恢复连接后需手动重新发起动作")
+            self._active_was_connected = active.connected
 
         st = self.state.snapshot()
+        st["vehicles"] = self.registry.snapshots()
+        st["active_id"] = self.registry.active_id
         try:
             self.topbar.update_state(st)
             for feat in self.features:
@@ -536,7 +582,14 @@ class App:
                     feature.stop_all()
                 except Exception as exc:
                     self.log("停止动作时发生异常：%s" % exc)
-        self.ctx.stop_base()
+        # 兜底停所有车，而不只是当前车：点"停止全部"时必须真的全停。
+        registry = getattr(self, "registry", None)
+        if registry is not None:
+            for session in registry.all():
+                try:
+                    session.stop_base()
+                except Exception as exc:
+                    self.log("停止 %s 时发生异常：%s" % (session.name, exc))
         self.log("已停止全部运动；需要手动重新启动")
 
     def select_tab(self, key):
@@ -562,8 +615,9 @@ class App:
                 feat.on_close()
             self.traffic_light.close()
             self.stop_camera()
-            if self.bridge:
-                self.bridge.stop()
+            registry = getattr(self, "registry", None)
+            if registry is not None:
+                registry.stop_all()
         finally:
             self.root.destroy()
 

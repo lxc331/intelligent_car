@@ -102,6 +102,9 @@ class Harness:
         self.camera.connected = True
         self.camera.size = (640, 480)
         self.camera.last_frame_at = time.monotonic()
+        # 连接建立瞬间会先发三脚零速（安全兜底），本类只关心之后的指令，
+        # 该行为由 test_remote_control 的专门用例覆盖。
+        self.bridge.published.clear()
 
 
 class StatusTests(unittest.TestCase):
@@ -177,11 +180,11 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(h.session.publish_twist(.1, 0., 0.))
 
     def test_identity_mismatch_blocks_commands(self):
-        h = Harness(identity_provider=lambda: {"ok": False, "identity": "HW-00000000",
-                                               "detail": "不符"})
+        h = Harness(identity_provider=lambda: {"ok": True, "identity": "HW-00000000"})
         h.session.start()
         h.bridge.on_status(True, "ws")
         self.assertTrue(wait_until(lambda: h.session.identity_ok is False))
+        h.bridge.published.clear()          # 忽略连接瞬间的安全零速
         self.assertFalse(h.session.publish_twist(.1, 0., 0.))
         self.assertEqual(h.bridge.published, [])
         self.assertEqual(h.session.snapshot()["status"], DEGRADED)

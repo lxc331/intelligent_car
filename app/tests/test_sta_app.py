@@ -6,9 +6,8 @@ from unittest.mock import Mock, patch
 
 from carapp.config import DEFAULTS, normalize_connection_config
 from carapp.core.connection_profiles import TRANSPORT_LABELS
-from carapp.main import App
-from carapp.model.state import CarState
 from carapp.ui.topbar import TopBar
+from app_support import make_app
 
 
 class Variable:
@@ -25,14 +24,12 @@ class STAAppTests(unittest.TestCase):
         self.cfg = normalize_connection_config(copy.deepcopy(DEFAULTS))
         self.cfg['cars'][1].update(sta_host='192.168.137.192', sta_ssid='Win11_Meng_plus')
         self.cfg['tracking_pick']['calibrations']['keep'] = {'x': .5, 'y': .7}
-        self.app = App.__new__(App)
-        self.app.cfg, self.app.state = self.cfg, CarState()
+        self.app = make_app(cfg=self.cfg)
         self.app.log = Mock()
         self.app.ctx = types.SimpleNamespace(motion_in_use=Mock(return_value=False))
         self.feature = types.SimpleNamespace(stop_all=Mock(), on_vehicle_change=Mock(), tracking=None)
         self.app.features = [self.feature]
-        self.app.topbar = types.SimpleNamespace(sync_selection=Mock())
-        self.app._start_bridge, self.app.start_camera = Mock(), Mock()
+        self.app.start_camera = Mock()
         self.app.cam_topic = '/image_raw'
 
     def test_three_modes_save_independent_endpoints(self):
@@ -46,6 +43,8 @@ class STAAppTests(unittest.TestCase):
         self.assertEqual((car['host'], car['wifi_host'], car['sta_host']),
                          ('192.168.150.2','192.168.149.1','192.168.137.192'))
         self.assertEqual(self.cfg['tracking_pick']['calibrations']['keep'], {'x': .5, 'y': .7})
+        # 三次切换都在同一个地址族里换档案，会话只应有一台车
+        self.assertEqual(len(self.app.registry), 1)
 
     def test_invalid_sta_has_no_session_side_effects(self):
         before = copy.deepcopy(self.cfg)
@@ -54,7 +53,7 @@ class STAAppTests(unittest.TestCase):
         self.assertEqual(self.cfg, before)
         self.feature.stop_all.assert_not_called()
         self.feature.on_vehicle_change.assert_not_called()
-        self.app._start_bridge.assert_not_called()
+        self.assertEqual(len(self.app.registry), 0)
         save.assert_not_called()
 
     def test_public_motion_query_blocks_switch(self):
@@ -64,13 +63,12 @@ class STAAppTests(unittest.TestCase):
         self.assertEqual(self.cfg, before)
         self.feature.on_vehicle_change.assert_not_called()
         self.feature.stop_all.assert_not_called()
+        self.assertEqual(len(self.app.registry), 0)
 
     def test_sta_does_not_use_ap_ssid_guard(self):
-        self.cfg['car'].update(profile_id='HW-A0857935', transport='sta')
-        self.assertIsNone(self.app._connection_guard())
-        self.cfg['car']['transport'] = 'wifi'
+        self.assertIsNone(self.app._guard_for_profile({'transport': 'sta'}))
         with patch('carapp.main.require_wifi') as require:
-            self.app._connection_guard()()
+            self.app._guard_for_profile({'transport': 'wifi', 'ssid': 'HW-A0857935'})()
         require.assert_called_once_with('HW-A0857935')
 
     def bar(self, transport='sta'):

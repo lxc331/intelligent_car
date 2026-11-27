@@ -11,8 +11,7 @@ from carapp.core.laser_scan import LaserMonitor
 from carapp.features.base import AppContext
 from carapp.features.cruise import CruiseFeature
 from carapp.features.gripper import GripperFeature
-from carapp.main import App
-from carapp.model.state import CarState
+from app_support import FakeBridge, make_app, make_session
 
 
 def scan(sequence=1, distance=4.):
@@ -26,13 +25,19 @@ class BackgroundCruiseTests(unittest.TestCase):
     def setUp(self):
         self.now=100.
         self.sent=[]
-        self.app=App.__new__(App)
-        self.app.cfg=copy.deepcopy(DEFAULTS)
-        self.app.state=CarState()
-        self.app.state.update(ws_connected=True,cam_connected=True)
-        self.app.log=Mock()
-        self.app.bridge=types.SimpleNamespace(connected=True,publish=lambda topic,msg:self.sent.append(msg) or True)
-        self.app.ctx=AppContext(self.app)
+        def bridge_factory(*args, **kwargs):
+            bridge = FakeBridge(*args, **kwargs)
+            original = bridge.publish
+            def publish(topic, msg):
+                if not original(topic, msg):
+                    return False
+                self.sent.append(msg)
+                return True
+            bridge.publish = publish
+            return bridge
+        self.session = make_session(bridge_factory=bridge_factory)
+        self.app = make_app(cfg=copy.deepcopy(DEFAULTS), sessions=[self.session])
+        self.session.state.update(ws_connected=True,cam_connected=True)
         self.cruise=CruiseFeature(self.app.ctx)
         self.app.features=[self.cruise]
         self.cruise.monitor.update(scan(),self.now)

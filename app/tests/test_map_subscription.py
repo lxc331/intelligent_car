@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from carapp.core.rosbridge import RosBridge
 from carapp.core.map_data import MapModel
 from carapp.main import App
-from carapp.model.state import CarState
+from app_support import make_app, make_session
 
 
 MESSAGE_TYPE = "nav_msgs/msg/OccupancyGrid"
@@ -60,18 +60,18 @@ class MapSubscriptionTests(unittest.TestCase):
         self.assertIsNone(snapshot["grid"])
 
     def test_main_passes_type_metadata_without_breaking_legacy_subscriptions(self):
-        app = App.__new__(App)
-        app._closing = False
-        app.state = CarState()
-        app.ctx = types.SimpleNamespace(stop_base=Mock())
-        app.bridge = types.SimpleNamespace(subscribe=Mock())
-        app._request_nodes = Mock()
-        app.features = [types.SimpleNamespace(ros_subscriptions=lambda:{"/map":1000},
-            ros_subscription_types=lambda:{"/map":MESSAGE_TYPE}),
-            types.SimpleNamespace(ros_subscriptions=lambda:{"/scan_raw":100})]
-        app._on_ros_status(True)
-        app.bridge.subscribe.assert_any_call("/map",throttle_ms=1000,message_type=MESSAGE_TYPE)
-        app.bridge.subscribe.assert_any_call("/scan_raw",throttle_ms=100)
+        session = make_session()
+        calls = []
+        session.subscribe = lambda topic, throttle_ms=0, message_type=None: (
+            calls.append((topic, throttle_ms, message_type)) or True)
+        app = make_app(sessions=[session])
+        app.features = [
+            types.SimpleNamespace(ros_subscriptions=lambda: {"/map": 1000},
+                                  ros_subscription_types=lambda: {"/map": MESSAGE_TYPE}),
+            types.SimpleNamespace(ros_subscriptions=lambda: {"/scan_raw": 100})]
+        App._apply_feature_subscriptions(app, session)
+        self.assertIn(("/map", 1000, MESSAGE_TYPE), calls)
+        self.assertIn(("/scan_raw", 100, None), calls)
 
 
 if __name__ == "__main__":

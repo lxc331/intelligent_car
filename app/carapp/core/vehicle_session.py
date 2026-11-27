@@ -71,7 +71,8 @@ class VehicleSession:
                  camera_mode="jpeg", base_topic="/controller/cmd_vel",
                  sta_ssid="", calibration=None, log=None, on_message=None,
                  max_speed=DEFAULT_MAX_SPEED, max_turn=DEFAULT_MAX_TURN,
-                 identity_provider=None, bridge_factory=RosBridge,
+                 identity_provider=None, connection_guard=None, frame_handler=None,
+                 bridge_factory=RosBridge,
                  camera_factory=CameraStream, delivery_factory=RealtimeRosDelivery,
                  clock=time.monotonic):
         self.id = str(profile_id)
@@ -90,6 +91,8 @@ class VehicleSession:
         self.log = log or (lambda text: None)
         self.on_message = on_message      # (session, topic, msg, received_at)
         self.identity_provider = identity_provider
+        self.connection_guard = connection_guard
+        self.frame_handler = frame_handler
         self._clock = clock
         self._bridge_factory = bridge_factory
         self._camera_factory = camera_factory
@@ -129,15 +132,8 @@ class VehicleSession:
             self.identity = ""
             self._subscribed = False
             self.delivery.begin(self.generation, self._handlers, self._resets)
-            self.bridge = self._bridge_factory(
-                self.host, self.ws_port,
-                on_message=self._on_message,
-                on_status=self._on_status,
-                log=self.log,
-                label=self.id)
-            self.camera = self._camera_factory(
-                self.host, self.http_port, self.camera_topic, self.camera_mode,
-                self.frames, log=self.log)
+            self.bridge = self._make_bridge()
+            self.camera = self._make_camera(self.camera_topic)
         self.bridge.start()
         self.camera.start()
         self.state.update(ws_connected=False, cam_connected=False, cam_size=None,
@@ -175,6 +171,29 @@ class VehicleSession:
             self.log("会话已断开：%s" % self.name)
         return True
 
+    def _make_bridge(self):
+        kwargs = {"on_message": self._on_message, "on_status": self._on_status,
+                  "log": self.log, "label": self.id}
+        if self.connection_guard is not None:
+            kwargs["connection_guard"] = self.connection_guard
+        return self._bridge_factory(self.host, self.ws_port, **kwargs)
+
+    def _make_camera(self, topic):
+        kwargs = {"log": self.log}
+        if self.frame_handler is not None:
+            kwargs["frame_handler"] = self.frame_handler
+        return self._camera_factory(self.host, self.http_port, topic,
+                                    self.camera_mode, self.frames, **kwargs)
+
+    def set_frame_handler(self, handler):
+        """挂画面帧处理器（红绿灯检测）。切换处理器时重建视频流。"""
+        if handler is self.frame_handler:
+            return False
+        self.frame_handler = handler
+        if self.started:
+            return self.restart_camera()
+        return True
+
     def restart_camera(self, topic=None):
         """切换画面话题：只换视频流，ROS 连接与状态保持。"""
         if not self.started:
@@ -183,9 +202,7 @@ class VehicleSession:
             self.camera_topic = topic
         with self._lock:
             old = self.camera
-            self.camera = self._camera_factory(
-                self.host, self.http_port, self.camera_topic, self.camera_mode,
-                self.frames, log=self.log)
+            self.camera = self._make_camera(self.camera_topic)
             new = self.camera
         if old is not None:
             try:
@@ -206,11 +223,17 @@ class VehicleSession:
         self.state.update(ws_connected=bool(connected), ws_detail=detail or "")
         self.delivery.set_connected(session_generation, bool(connected))
         if connected:
+            # 重连后先补一脚零速：断线期间车可能还在按上一条指令走，
+            # 订阅之前先把底盘压住，再恢复状态订阅（不恢复运动）。
+            self.stop_base()
             self._subscribe_defaults()
             self._start_identity_check()
         else:
             self._subscribed = False
-            self.state.update(node_count=None, pose=None, pose_seen_at=0.0)
+            # 断线后清空遥测与动作目标，避免界面继续显示上一刻的假状态。
+            self.state.update(node_count=None, battery_mv=None, pose=None, pose_seen_at=0.0,
+                              servo_targets={}, gripper_target=None,
+                              base_cmd=(0.0, 0.0), base_vy=0.0)
 
     def _subscribe_defaults(self):
         if self._subscribed or self.bridge is None:
@@ -269,17 +292,23 @@ class VehicleSession:
                 result = {"ok": False, "identity": "", "detail": str(exc)}
             if not self.started or generation != self.generation:
                 return
-            ok = bool(result.get("ok"))
             identity = result.get("identity") or ""
             self.identity = identity
-            # 只有拿到明确结论才写 True/False；异常/无凭据保持"未核对"。
-            self.identity_ok = True if ok else False
-            self.state.update(vehicle_identity=identity, vehicle_identity_ok=ok)
-            if ok:
-                self.log("车辆身份核对通过：%s" % identity)
-            else:
-                self.log("车辆身份未通过：%s（%s）" % (
-                    identity or "未知", result.get("detail") or "无详情"))
+            if not result.get("ok"):
+                # 读不到（没密码/没主机密钥/SSH 不通）不等于连错车：
+                # 保持"未核对"，不阻塞下发，也不刷告警。
+                self.identity_ok = None
+                return
+            expected = self.id
+            if expected and not expected.startswith("manual:") and identity != expected:
+                self.identity_ok = False
+                self.state.update(vehicle_identity=identity, vehicle_identity_ok=False)
+                self.log("⚠ 车辆身份不符：连到的是 %s，当前档案是 %s；"
+                         "已禁止下发指令，请核对车辆与连接地址" % (identity or "未知", expected))
+                return
+            self.identity_ok = True
+            self.state.update(vehicle_identity=identity, vehicle_identity_ok=True)
+            self.log("车辆身份核对通过：%s" % identity)
 
         self._identity_thread = threading.Thread(
             target=worker, name="identity:%s" % self.id, daemon=True)

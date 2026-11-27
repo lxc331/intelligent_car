@@ -15,6 +15,7 @@ from carapp.features.gripper import GripperFeature
 from carapp.features.cruise import CruiseFeature
 from carapp.features.remote import RemoteFeature
 from carapp.main import App
+from app_support import make_session
 from carapp.model.state import CarState
 
 
@@ -367,8 +368,10 @@ class AppLifecycleTests(unittest.TestCase):
     def test_full_app_tabs_camera_sharing_and_terminal_key_isolation(self):
         cfg = copy.deepcopy(DEFAULTS)
         cfg['terminal']['auto_connect'] = False
-        with patch('carapp.main.RosBridge.start'), patch('carapp.main.RosBridge.publish', return_value=True), \
-             patch('carapp.main.CameraStream.start'), patch('carapp.features.terminal.local_login', return_value=''):
+        with patch('carapp.core.vehicle_session.RosBridge.start'), \
+             patch('carapp.core.vehicle_session.RosBridge.publish', return_value=True), \
+             patch('carapp.core.vehicle_session.CameraStream.start'), \
+             patch('carapp.features.terminal.local_login', return_value=''):
             app = App(cfg)
             app.root.withdraw()
             try:
@@ -401,15 +404,17 @@ class AppLifecycleTests(unittest.TestCase):
                 app.on_close()
 
     def test_connect_always_sends_zero_before_subscriptions(self):
-        app = App.__new__(App)
-        app._closing = False
-        app.state = CarState()
         calls = []
-        app.ctx = types.SimpleNamespace(stop_base=lambda:calls.append('zero'))
-        app.bridge = types.SimpleNamespace(subscribe=lambda *a, **k:calls.append('subscribe'))
-        app._request_nodes = lambda:None
-        app._on_ros_status(True)
-        self.assertEqual(calls, ['zero','subscribe','subscribe'])
+        session = make_session(started=False)
+        session.start()
+        bridge = session.bridge
+        original_publish, original_subscribe = bridge.publish, bridge.subscribe
+        bridge.publish = lambda topic, msg: (calls.append('zero'), original_publish(topic, msg))[1]
+        bridge.subscribe = lambda topic, throttle_ms=0, message_type=None: (
+            calls.append('subscribe'), original_subscribe(topic, throttle_ms, message_type))[1]
+        bridge.on_status(True, "ws")
+        # 三脚零速在前，两个订阅在后
+        self.assertEqual(calls, ['zero', 'zero', 'zero', 'subscribe', 'subscribe'])
 
     def test_tab_lifecycle_deactivates_previous_feature(self):
         app = App.__new__(App)

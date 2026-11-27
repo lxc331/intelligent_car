@@ -18,6 +18,7 @@ from carapp.core.camera import CameraStream
 from carapp.core.connection import diagnose, require_wifi
 from carapp.core.discovery import _looks_like_car
 from carapp.core.rosbridge import RosBridge
+from app_support import make_app, make_session
 from carapp.features.tracking_pick import TrackingPickControls
 from carapp.main import App
 from carapp.model.state import CarState
@@ -241,32 +242,43 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("192.168.150.100", report)
 
     def test_old_vehicle_callbacks_cannot_update_new_vehicle(self):
-        app = App.__new__(App)
-        app._closing, app._connection_generation = False, 2
-        events = []
-        app._session_callback(1, events.append, "old")
-        app._session_callback(2, events.append, "current")
-        self.assertEqual(events, ["current"])
+        # 重启会话后代号递增，旧会话的迟到数据不能写进新会话。
+        session = make_session()
+        first = session.generation
+        session.stop()
+        session.start()
+        second = session.generation
+        self.assertGreater(second, first)
+        session.delivery.deliver(first, '/odom', {'pose': {'pose': {
+            'position': {'x': 9., 'y': 9.}, 'orientation': {'z': 0., 'w': 1.}}}}, 1.0)
+        self.assertIsNone(session.state.get('pose'))
 
     def test_recovery_stays_on_selected_vehicle_and_keeps_timer(self):
-        app = App.__new__(App)
-        app._closing, app._connection_notice = False, None
-        app.state, app.log = CarState(), lambda text: None
+        session = make_session()
+        app = make_app(sessions=[session])
         scheduled = []
         app.root = types.SimpleNamespace(after=lambda ms, cb: scheduled.append((ms, cb)))
         app.discover_car = lambda cb: self.fail("must not automatically switch vehicle")
         app._auto_recover()
-        app.state.update(ws_connected=True, cam_connected=True)
+        session.state.update(ws_connected=True)
+        session.camera.connected = True
+        session.camera.size = (640, 480)
+        session.camera.last_frame_at = time.monotonic()
         app._auto_recover()
         self.assertEqual(len(scheduled), 2)
 
     def test_disconnect_cancels_actions_and_clears_telemetry(self):
-        app = App.__new__(App)
-        app._closing, app.state, app.log = False, CarState(), lambda text: None
-        app.state.update(ws_connected=True, battery_mv=8000, pose=(1, 2, 3), node_count=33)
+        session = make_session()
         stopped = []
-        app.features = [types.SimpleNamespace(stop_all=lambda: stopped.append(True), tracking=None)]
-        app._on_ros_status(False, "power off")
+        feature = types.SimpleNamespace(stop_all=lambda: stopped.append(True),
+                                        tracking=None, on_background_tick=lambda st: None,
+                                        on_tick=lambda st: None)
+        app = make_app(sessions=[session], features=[feature])
+        app._wire_active = lambda: None
+        session.state.update(ws_connected=True, battery_mv=8000, pose=(1, 2, 3), node_count=33)
+        app._active_was_connected = True
+        session.bridge.on_status(False, "power off")
+        app._tick()
         self.assertEqual(stopped, [True])
         self.assertIsNone(app.state.get("pose"))
         self.assertIsNone(app.state.get("battery_mv"))
