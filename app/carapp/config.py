@@ -362,15 +362,64 @@ def load_config(path=CONFIG_PATH):
     return normalize_connection_config(normalize_servo_config(apply_calibration(cfg)))
 
 
-def apply_calibration(cfg):
-    """按当前车辆档案套用逐车标定（方向/限位/动作/预设/红绿灯视角）。
+def calibration_overrides(profile_id):
+    """这台车的逐车实测覆盖项（深拷贝）；未知车辆返回空字典。
+
+    单独抽出来是为了让"每台车一份有效标定"成为可能：多车并行时不能像
+    以前那样把选中车的数值写回全局 cfg，否则两车会互相覆盖云台限位。
+    """
+    entry = CALIBRATIONS.get(profile_id or "")
+    return copy.deepcopy(entry) if isinstance(entry, dict) else {}
+
+
+def _deep_merge(base, extra):
+    """递归合并，extra 覆盖 base；列表和标量整体替换。"""
+    out = copy.deepcopy(base)
+    for key, value in (extra or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def effective_calibration(cfg, profile_id):
+    """计算某台车的有效标定，**不修改 cfg**。
+
+    合并顺序：内置默认 <- settings.json <- 逐车实测（CALIBRATIONS）。
+    已知车辆的实测项是完整的，因此不会继承别的车的数值；L4 会移除加载时
+    对全局 cfg 的改写，这里就不再依赖调用顺序。
+    """
+    merged = {
+        "servo": _deep_merge(DEFAULTS.get("servo") or {}, cfg.get("servo") or {}),
+        "traffic_light": _deep_merge(DEFAULTS.get("traffic_light") or {},
+                                     cfg.get("traffic_light") or {}),
+        "junction": _deep_merge(DEFAULTS.get("junction") or {}, cfg.get("junction") or {}),
+    }
+    overrides = calibration_overrides(profile_id)
+    for section in ("servo", "traffic_light", "junction"):
+        if isinstance(overrides.get(section), dict):
+            merged[section] = _deep_merge(merged[section], overrides[section])
+    presets = (overrides.get("servo") or {}).get("presets")
+    if isinstance(presets, dict):
+        # 与 apply_calibration 一致：预设整组替换，不是逐键叠加
+        merged["servo"]["presets"] = copy.deepcopy(presets)
+    return merged
+
+
+def apply_calibration(cfg, profile_id=None):
+    """按车辆档案套用逐车标定（方向/限位/动作/预设/红绿灯视角）。
 
     标定表是实车实测结果：不同车的云台方向或限位可能不同，用错车的数值会把
     云台顶到机械限位，所以这里覆盖 settings.json 的同名项，而不是只做默认值
     填充。未知车辆保持配置文件里的值。
+
+    多车改造后这个函数只在"单车模式/兼容旧调用"时使用；并行会话请改用
+    :func:`effective_calibration` 取每台车自己的一份，不要写回 cfg。
     """
-    profile = (cfg.get("car") or {}).get("profile_id") or ""
-    calibration = CALIBRATIONS.get(profile)
+    profile = profile_id if profile_id is not None else (
+        (cfg.get("car") or {}).get("profile_id") or "")
+    calibration = calibration_overrides(profile)
     if not calibration:
         return cfg
     servo = cfg.setdefault("servo", {})
