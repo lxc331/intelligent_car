@@ -598,6 +598,7 @@ class App:
             return
         if not window_has_focus(self.root):
             self._had_window_focus = False
+            # 只停"手动"动作：自动巡航属于后台任务，失焦时继续跑（车还在场上）。
             for feature in self.features:
                 if (getattr(feature, "stop_on_focus_loss", True)
                         and getattr(feature, "motion_active", True) and hasattr(feature, "stop_all")):

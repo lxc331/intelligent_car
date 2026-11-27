@@ -6,6 +6,27 @@ from tkinter import ttk, simpledialog
 
 from carapp.ui import theme
 from carapp.core.connection_profiles import TRANSPORT_LABELS, endpoint_for
+from carapp.core.vehicle_policy import vehicle_specs
+
+# 会话状态 -> (圆点, 颜色, 短标签)。原因太长，车辆条上只放短标签。
+STATUS_LOOK = {
+    "online": ("●", theme.OK, "在线"),
+    "connecting": ("◐", theme.WARN, "连接中"),
+    "degraded": ("⚠", theme.WARN, "受限"),
+    "stopped": ("○", theme.TEXT_DIM, "未连接"),
+}
+
+
+def short_reason(reason):
+    """把状态机的长原因压成几个字，供车辆条显示。"""
+    reason = str(reason or "")
+    if "身份" in reason:
+        return "身份不符"
+    if "画面" in reason:
+        return "画面未就绪"
+    if "ROS" in reason:
+        return "等待 ROS"
+    return "受限"
 
 
 def _chip(parent, title):
@@ -22,6 +43,19 @@ class TopBar(tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, bg=theme.PANEL, height=64)
         self.app = app
+
+        # ---- 车辆条：配置里的每台车一格，点一下把界面切到那台车 ----
+        # 这里只显示"配置中的车 + 已连接的会话"，两者按 id 合并，所以手动
+        # 地址连上的车也会出现。状态来自 registry 的快照，100ms 刷新一次。
+        self.fleet = tk.Frame(self, bg=theme.PANEL)
+        self.fleet.pack(fill="x", padx=10, pady=(6, 0))
+        tk.Label(self.fleet, text="车辆", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                 font=theme.FONT_SMALL).pack(side="left", padx=(0, 8))
+        self._pill_box = tk.Frame(self.fleet, bg=theme.PANEL)
+        self._pill_box.pack(side="left")
+        self._pills = {}            # id -> 控件组
+        self._pill_signature = None  # 车辆集合变化时才重建
+        self._fleet_error = None     # 同一错误只记一次，避免刷屏
 
         left = tk.Frame(self, bg=theme.PANEL)
         left.pack(fill="x", padx=10, pady=(6, 2))
@@ -156,6 +190,103 @@ class TopBar(tk.Frame):
         else:
             text = "有线网口：连接网线，并确保电脑有线网卡与小车处于同一网段"
         self.lbl_connection_help.config(text=text)
+
+    # ---------- 车辆条 ----------
+    def fleet_rows(self, st):
+        """配置里的车 + 已连接的会话，按 id 合并成车辆条的行。
+
+        配置里有、但当前没连的车也要显示（灰点"未连接"）：否则用户看不到
+        第二台车的存在，还以为程序只支持一台。
+        """
+        sessions = {v.get("id"): v for v in (st.get("vehicles") or [])}
+        rows = []
+        for spec in vehicle_specs(self.app.cfg):
+            rows.append({"id": spec["id"], "name": spec["name"], "spec": spec,
+                         "snapshot": sessions.pop(spec["id"], None)})
+        for vehicle_id, snap in sessions.items():
+            rows.append({"id": vehicle_id, "name": snap.get("name") or vehicle_id,
+                         "spec": None, "snapshot": snap})
+        return rows
+
+    def _sync_pills(self, st):
+        rows = self.fleet_rows(st)
+        signature = tuple((row["id"], row["name"]) for row in rows)
+        if signature != self._pill_signature:
+            # 车辆集合变了才重建控件，避免每 100ms 重建一次界面。
+            self._pill_signature = signature
+            for pill in self._pills.values():
+                pill["box"].destroy()
+            self._pills = {row["id"]: self._make_pill(row["id"]) for row in rows}
+        active_id = st.get("active_id") or ""
+        for row in rows:
+            pill = self._pills.get(row["id"])
+            if pill is not None:
+                self._paint_pill(pill, row, row["id"] == active_id)
+
+    def _make_pill(self, vehicle_id):
+        box = tk.Frame(self._pill_box, bg=theme.PANEL, cursor="hand2",
+                       highlightthickness=1, highlightbackground=theme.BORDER)
+        box.pack(side="left", padx=(0, 6))
+        name = tk.Label(box, bg=theme.PANEL, fg=theme.TEXT, font=theme.FONT_SMALL,
+                        cursor="hand2", anchor="w")
+        name.pack(fill="x", padx=8, pady=(2, 0))
+        state = tk.Label(box, bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
+                         cursor="hand2", anchor="w")
+        state.pack(fill="x", padx=8, pady=(0, 2))
+        for widget in (box, name, state):
+            widget.bind("<Button-1>",
+                        lambda _event, vid=vehicle_id: self._activate_vehicle(vid))
+        return {"box": box, "name": name, "state": state}
+
+    def _paint_pill(self, pill, row, active):
+        snap = row["snapshot"]
+        background = theme.PANEL_2 if active else theme.PANEL
+        pill["box"].config(bg=background,
+                           highlightbackground=theme.ACCENT if active else theme.BORDER)
+        pill["name"].config(text=row["name"], bg=background,
+                            fg=theme.TEXT if snap else theme.TEXT_DIM)
+        if snap is None:
+            text, color = "○ 未连接", theme.TEXT_DIM
+        else:
+            status = snap.get("status") or "stopped"
+            dot, color, label = STATUS_LOOK.get(status, STATUS_LOOK["stopped"])
+            if status == "degraded":
+                label = short_reason(snap.get("reason"))
+            mv = snap.get("battery_mv")
+            volt = ""
+            if mv:
+                value = float(mv) / 1000.0 if float(mv) > 100 else float(mv)
+                volt = " · %.2fV" % value
+            text = "%s %s%s" % (dot, label, volt)
+        pill["state"].config(text=text, fg=color, bg=background)
+
+    def _activate_vehicle(self, vehicle_id):
+        """点车辆条：把界面切到这台车。已连接只切换，未连接按配置去连。"""
+        app = self.app
+        if vehicle_id == getattr(app.registry, "active_id", ""):
+            return
+        spec = next((s for s in vehicle_specs(app.cfg) if s["id"] == vehicle_id), None)
+        session = app.registry.get(vehicle_id) if hasattr(app, "registry") else None
+        if spec is not None:
+            transport, host, ssid = spec["transport"], spec["endpoint"], spec["sta_ssid"]
+        elif session is not None:
+            # 不在配置里的会话（手动地址）：按它自己的接入方式切
+            transport, host, ssid = session.transport, session.host, session.sta_ssid
+        else:
+            return
+        if not host:
+            host = simpledialog.askstring(
+                "车辆地址", "%s\n请输入该车的%s地址：" % (
+                    (spec or {}).get("name") or vehicle_id,
+                    TRANSPORT_LABELS.get(transport, "连接")),
+                parent=self.winfo_toplevel())
+            if not host:
+                return
+        # 用车辆档案里的接入方式，不用顶部下拉框——那里停在哪一档不该决定
+        # 点这台车时连到哪个地址（这是之前"选 1 号车连到 2 号车"的根源）。
+        if not app.change_host(host, vehicle_id, transport,
+                               sta_ssid=ssid if transport == "sta" else None):
+            self.sync_selection()
 
     def _pick_car(self, name):
         """下拉选车：把该车的 host 填进地址框并立刻重连。"""
@@ -321,3 +452,12 @@ class TopBar(tk.Frame):
             self.lbl_base.config(text="%s %.2f" % (axis, value), fg=theme.WARN)
         else:
             self.lbl_base.config(text="停", fg=theme.TEXT_DIM)
+
+        # 车辆条最后刷：它只是显示层，出错不能拖垮上面这些状态灯。
+        try:
+            self._sync_pills(st)
+            self._fleet_error = None
+        except Exception as exc:
+            if str(exc) != self._fleet_error:
+                self._fleet_error = str(exc)
+                self.app.log("车辆条刷新失败：%s" % exc)
