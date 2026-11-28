@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="700" viewBox="0 0 1120 700" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif">
+  <rect width="1120" height="700" fill="#f6f8fb"/>
+  <text x="32" y="44" font-size="24" font-weight="700" fill="#16233a">车端适配：DDS 隔离与视频流</text>
+  <text x="32" y="70" font-size="13.5" fill="#5b6b85">同一个 DDS 域里两台车各跑一套同名节点，指令与图像会互相串；隔离后每台车自成一张图，客户端仍走各自的 TCP。</text>
+
+  <!-- 隔离前 -->
+  <rect x="32" y="96" width="520" height="300" rx="10" fill="#fff5f5" stroke="#f3b4b4"/>
+  <text x="52" y="124" font-size="15" font-weight="700" fill="#9b1c1c">隔离前：两车共享一个 DDS 域（故障态）</text>
+  <rect x="52" y="140" width="480" height="236" rx="8" fill="none" stroke="#e08a8a" stroke-dasharray="7 5"/>
+  <text x="64" y="160" font-size="11.5" fill="#9b1c1c">DDS 域（默认 DOMAIN 0，跨机组播/单播发现）</text>
+
+  <rect x="68" y="172" width="196" height="188" rx="8" fill="#ffffff" stroke="#e7c3c3"/>
+  <text x="80" y="194" font-size="12.5" font-weight="700" fill="#7f1d1d">1 号车</text>
+  <g font-size="10.8" fill="#5b3a3a">
+    <rect x="80" y="202" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="88" y="218">rosbridge_websocket</text>
+    <rect x="80" y="232" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="88" y="248">body_control · line_following</text>
+    <rect x="80" y="262" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="88" y="278">usb_cam · lidar</text>
+    <rect x="80" y="292" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="88" y="308">Nav2 · AMCL</text>
+    <text x="80" y="334" fill="#9b1c1c">63 个节点（30 个重名）</text>
+    <text x="80" y="350" fill="#9b1c1c">/image_raw 偶发 0 帧</text>
+  </g>
+
+  <rect x="316" y="172" width="196" height="188" rx="8" fill="#ffffff" stroke="#e7c3c3"/>
+  <text x="328" y="194" font-size="12.5" font-weight="700" fill="#7f1d1d">2 号车</text>
+  <g font-size="10.8" fill="#5b3a3a">
+    <rect x="328" y="202" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="336" y="218">rosbridge_websocket</text>
+    <rect x="328" y="232" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="336" y="248">body_control · line_following</text>
+    <rect x="328" y="262" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="336" y="278">usb_cam · lidar</text>
+    <rect x="328" y="292" width="172" height="24" rx="4" fill="#fdf2f2" stroke="#eed3d3"/><text x="336" y="308">Nav2 · AMCL</text>
+    <text x="328" y="334" fill="#9b1c1c">64 个节点（31 个重名）</text>
+    <text x="328" y="350" fill="#9b1c1c">/image_raw 偶发 0 帧</text>
+  </g>
+
+  <!-- 串车箭头 -->
+  <defs>
+    <marker id="redArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#dc2626"/>
+    </marker>
+    <marker id="tealArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0f766e"/>
+    </marker>
+    <marker id="blueArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0369a1"/>
+    </marker>
+  </defs>
+  <path d="M264 214 C288 200 296 200 316 214" stroke="#dc2626" stroke-width="2" fill="none" marker-end="url(#redArrow)"/>
+  <path d="M316 318 C296 332 288 332 264 318" stroke="#dc2626" stroke-width="2" fill="none" marker-end="url(#redArrow)"/>
+  <text x="238" y="384" font-size="11" fill="#b91c1c">cmd_vel 跨车投递 8–17 / 20 条</text>
+
+  <!-- 隔离后 -->
+  <rect x="576" y="96" width="512" height="300" rx="10" fill="#f2fbf7" stroke="#a7dcc4"/>
+  <text x="596" y="124" font-size="15" font-weight="700" fill="#065f46">隔离后：每车本机 DDS（现网）</text>
+  <text x="596" y="146" font-size="11.5" fill="#0f766e">ROS_LOCALHOST_ONLY=1 同时写在 start_node.sh 与容器 ~/.zshrc</text>
+
+  <rect x="596" y="162" width="220" height="214" rx="8" fill="#ffffff" stroke="#bfe6d3"/>
+  <text x="608" y="184" font-size="12.5" font-weight="700" fill="#065f46">1 号车 · 本机 DDS</text>
+  <g font-size="10.8" fill="#22503c">
+    <rect x="608" y="192" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="616" y="208">rosbridge_websocket</text>
+    <rect x="608" y="222" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="616" y="238">body_control · line_following</text>
+    <rect x="608" y="252" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="616" y="268">usb_cam · lidar</text>
+    <rect x="608" y="282" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="616" y="298">Nav2 · AMCL</text>
+    <text x="608" y="326" fill="#065f46">33 个节点 · 重名 0</text>
+    <text x="608" y="344" fill="#065f46">/image_raw 约 18 Hz</text>
+    <text x="608" y="362" fill="#065f46">跨车投递 0 / 20</text>
+  </g>
+
+  <rect x="848" y="162" width="220" height="214" rx="8" fill="#ffffff" stroke="#bfe6d3"/>
+  <text x="860" y="184" font-size="12.5" font-weight="700" fill="#065f46">2 号车 · 本机 DDS</text>
+  <g font-size="10.8" fill="#22503c">
+    <rect x="860" y="192" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="868" y="208">rosbridge_websocket</text>
+    <rect x="860" y="222" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="868" y="238">body_control · line_following</text>
+    <rect x="860" y="252" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="868" y="268">usb_cam · lidar</text>
+    <rect x="860" y="282" width="196" height="24" rx="4" fill="#f4fdf9" stroke="#cfeade"/><text x="868" y="298">Nav2 · AMCL</text>
+    <text x="860" y="326" fill="#065f46">33 个节点 · 重名 0</text>
+    <text x="860" y="344" fill="#065f46">/image_raw 回退后约 12 Hz</text>
+    <text x="860" y="362" fill="#065f46">跨车投递 0 / 20</text>
+  </g>
+  <rect x="596" y="384" width="472" height="0" fill="none"/>
+
+  <!-- 数据通路 -->
+  <rect x="32" y="416" width="1056" height="252" rx="10" fill="#ffffff" stroke="#d8e0ee"/>
+  <text x="52" y="444" font-size="14" font-weight="700" fill="#2b6cb0">每条连接各自的数据通路（互不共享）</text>
+
+  <!-- 通路 1 -->
+  <rect x="52" y="462" width="150" height="52" rx="7" fill="#eef4ff" stroke="#c7dafc"/>
+  <text x="66" y="484" font-size="12" font-weight="700" fill="#1f2d45">电脑 · 会话</text>
+  <text x="66" y="502" font-size="10.5" fill="#5b6b85">rosbridge client</text>
+  <path d="M202 488 L286 488" stroke="#0369a1" stroke-width="2" marker-end="url(#blueArrow)"/>
+  <text x="206" y="480" font-size="10.5" fill="#0369a1">WS :9090</text>
+  <rect x="288" y="462" width="170" height="52" rx="7" fill="#fff8f1" stroke="#f0c9a0"/>
+  <text x="302" y="484" font-size="12" font-weight="700" fill="#7c2d12">rosbridge_server</text>
+  <text x="302" y="502" font-size="10.5" fill="#8a5a00">/scan_raw /tf /map cmd_vel</text>
+  <path d="M458 488 L542 488" stroke="#0f766e" stroke-width="2" marker-end="url(#tealArrow)"/>
+  <text x="462" y="480" font-size="10.5" fill="#0f766e">本机 DDS</text>
+  <rect x="544" y="462" width="196" height="52" rx="7" fill="#fff8f1" stroke="#f0c9a0"/>
+  <text x="558" y="484" font-size="12" font-weight="700" fill="#7c2d12">底盘 / 雷达 / TF</text>
+  <text x="558" y="502" font-size="10.5" fill="#8a5a00">只服务这一台车</text>
+
+  <!-- 通路 2 -->
+  <rect x="52" y="530" width="150" height="52" rx="7" fill="#eef4ff" stroke="#c7dafc"/>
+  <text x="66" y="552" font-size="12" font-weight="700" fill="#1f2d45">电脑 · 相机</text>
+  <text x="66" y="570" font-size="10.5" fill="#5b6b85">CameraStream</text>
+  <path d="M202 556 L286 556" stroke="#0369a1" stroke-width="2" marker-end="url(#blueArrow)"/>
+  <text x="206" y="548" font-size="10.5" fill="#0369a1">HTTP :8080</text>
+  <rect x="288" y="530" width="170" height="52" rx="7" fill="#fff8f1" stroke="#f0c9a0"/>
+  <text x="302" y="552" font-size="12" font-weight="700" fill="#7c2d12">web_video_server</text>
+  <text x="302" y="570" font-size="10.5" fill="#8a5a00">MJPEG /image_raw</text>
+  <path d="M458 556 L542 556" stroke="#0f766e" stroke-width="2" marker-end="url(#tealArrow)"/>
+  <text x="462" y="548" font-size="10.5" fill="#0f766e">本机 DDS</text>
+  <rect x="544" y="530" width="196" height="52" rx="7" fill="#fff8f1" stroke="#f0c9a0"/>
+  <text x="558" y="552" font-size="12" font-weight="700" fill="#7c2d12">usb_cam</text>
+  <text x="558" y="570" font-size="10.5" fill="#8a5a00">640×480 V4L2</text>
+
+  <!-- 通路 3 -->
+  <rect x="52" y="598" width="150" height="52" rx="7" fill="#eef4ff" stroke="#c7dafc"/>
+  <text x="66" y="620" font-size="12" font-weight="700" fill="#1f2d45">电脑 · 任务</text>
+  <text x="66" y="638" font-size="10.5" fill="#5b6b85">导航/建图/终端</text>
+  <path d="M202 624 L286 624" stroke="#0369a1" stroke-width="2" marker-end="url(#blueArrow)"/>
+  <text x="206" y="616" font-size="10.5" fill="#0369a1">SSH :22</text>
+  <rect x="288" y="598" width="170" height="52" rx="7" fill="#fff8f1" stroke="#f0c9a0"/>
+  <text x="302" y="620" font-size="12" font-weight="700" fill="#7c2d12">NavigationSession</text>
+  <text x="302" y="638" font-size="10.5" fill="#8a5a00">MappingSession / SSHSession</text>
+  <path d="M458 624 L542 624" stroke="#0f766e" stroke-width="2" marker-end="url(#tealArrow)"/>
+  <text x="462" y="616" font-size="10.5" fill="#0f766e">单连接 PTY</text>
+  <rect x="544" y="598" width="196" height="52" rx="7" fill="#fff8f1" stroke="#f0c9a0"/>
+  <text x="558" y="620" font-size="12" font-weight="700" fill="#7c2d12">Nav2 / AMCL / SLAM</text>
+  <text x="558" y="638" font-size="10.5" fill="#8a5a00">车端进程，客户端只发指令</text>
+
+  <!-- 说明 -->
+  <rect x="768" y="462" width="300" height="188" rx="8" fill="#f7f9fd" stroke="#dbe3f0"/>
+  <text x="786" y="486" font-size="12.5" font-weight="700" fill="#2b6cb0">为什么隔离后画面也恢复了</text>
+  <g font-size="11" fill="#42506b">
+    <text x="786" y="510">共享域里两台车有同名节点（usb_cam、</text>
+    <text x="786" y="530">image 相关话题、Nav2 等），互相抢注/</text>
+    <text x="786" y="550">干扰，导致 /image_raw 发布异常。</text>
+    <text x="786" y="576">隔离后各车只看到自己的图：</text>
+    <text x="786" y="596">rosbridge 订阅 3 s 得 12 / 5 帧；</text>
+    <text x="786" y="616">HTTP 流 3 s 得 5.2 MB / 2.7 MB；</text>
+    <text x="786" y="636">真实 App 双车同屏 22.1 / 4.9 fps。</text>
+  </g>
+</svg>

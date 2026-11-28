@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="960" viewBox="0 0 1240 960" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif">
+  <rect width="1240" height="960" fill="#f6f8fb"/>
+  <text x="32" y="46" font-size="26" font-weight="700" fill="#16233a">多车协同架构：一个连接 = 一个运行时</text>
+  <text x="32" y="74" font-size="14" fill="#5b6b85">页面只是视图；任务、配置、帧、联锁都按 vehicle_id 归属。左侧为电脑端分层，右侧为两台车端。</text>
+
+  <!-- ============ 视图层 ============ -->
+  <rect x="32" y="96" width="760" height="112" rx="10" fill="#ffffff" stroke="#d8e0ee"/>
+  <text x="48" y="122" font-size="14" font-weight="700" fill="#2b6cb0">L5 界面层（只有一套控件，切车只换显示）</text>
+  <g font-size="12.5" fill="#1f2d45">
+    <rect x="48" y="136" width="86" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="62" y="168">远程遥控</text>
+    <rect x="142" y="136" width="92" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="154" y="160">画面墙</text><text x="154" y="178" font-size="11" fill="#5b6b85">VehicleVideo</text>
+    <rect x="242" y="136" width="86" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="252" y="160">夹取/追踪</text><text x="252" y="178" font-size="11" fill="#5b6b85">Gripper</text>
+    <rect x="336" y="136" width="86" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="352" y="168">自动巡航</text>
+    <rect x="430" y="136" width="86" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="446" y="168">沙盘导航</text>
+    <rect x="524" y="136" width="70" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="545" y="168">建图</text>
+    <rect x="602" y="136" width="70" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="623" y="168">终端</text>
+    <rect x="680" y="136" width="96" height="52" rx="6" fill="#eef4ff" stroke="#c7dafc"/><text x="700" y="168">AI 大模型</text>
+  </g>
+
+  <!-- ============ 任务层 ============ -->
+  <rect x="32" y="226" width="760" height="104" rx="10" fill="#ffffff" stroke="#d8e0ee"/>
+  <text x="48" y="252" font-size="14" font-weight="700" fill="#2b6cb0">任务层（每个页面一个 registry，一台车一个任务实例）</text>
+  <g font-size="12" fill="#1f2d45">
+    <rect x="48" y="266" width="112" height="48" rx="6" fill="#f0fbf4" stroke="#bfe6cc"/><text x="58" y="288">CruiseTask</text><text x="58" y="305" font-size="10.5" fill="#3f5a4a">runner + record</text>
+    <rect x="168" y="266" width="112" height="48" rx="6" fill="#f0fbf4" stroke="#bfe6cc"/><text x="178" y="288">GripperTask</text><text x="178" y="305" font-size="10.5" fill="#3f5a4a">动作 + tracker</text>
+    <rect x="288" y="266" width="128" height="48" rx="6" fill="#f0fbf4" stroke="#bfe6cc"/><text x="298" y="288">NavigationTask</text><text x="298" y="305" font-size="10.5" fill="#3f5a4a">地图+会话+录像</text>
+    <rect x="424" y="266" width="112" height="48" rx="6" fill="#f0fbf4" stroke="#bfe6cc"/><text x="434" y="288">AITask</text><text x="434" y="305" font-size="10.5" fill="#3f5a4a">runner + plan</text>
+    <rect x="544" y="266" width="112" height="48" rx="6" fill="#f0fbf4" stroke="#bfe6cc"/><text x="554" y="288">TerminalTask</text><text x="554" y="305" font-size="10.5" fill="#3f5a4a">SSH + 屏幕缓冲</text>
+    <rect x="664" y="266" width="112" height="48" rx="6" fill="#fff7e8" stroke="#f3d19a"/><text x="674" y="288">建图 / 遥控</text><text x="674" y="305" font-size="10.5" fill="#8a5a00">跟随焦点，刻意不分桶</text>
+  </g>
+
+  <!-- ============ 服务层 ============ -->
+  <rect x="32" y="348" width="760" height="104" rx="10" fill="#ffffff" stroke="#d8e0ee"/>
+  <text x="48" y="374" font-size="14" font-weight="700" fill="#2b6cb0">应用服务（只有一项全局，其余按车或按页面）</text>
+  <g font-size="12" fill="#1f2d45">
+    <rect x="48" y="388" width="176" height="48" rx="6" fill="#f5f0ff" stroke="#d6c8f5"/><text x="58" y="410">VehicleTaskRegistry</text><text x="58" y="427" font-size="10.5" fill="#5a4a7a">stop_current / stop_all / ids</text>
+    <rect x="232" y="388" width="168" height="48" rx="6" fill="#f5f0ff" stroke="#d6c8f5"/><text x="242" y="410">帧分发</text><text x="242" y="427" font-size="10.5" fill="#5a4a7a">按 session 的 listener</text>
+    <rect x="408" y="388" width="176" height="48" rx="6" fill="#f5f0ff" stroke="#d6c8f5"/><text x="418" y="410">红绿灯联锁</text><text x="418" y="427" font-size="10.5" fill="#5a4a7a">只拦当前联锁车</text>
+    <rect x="592" y="388" width="184" height="48" rx="6" fill="#f5f0ff" stroke="#d6c8f5"/><text x="602" y="410">save_preferences</text><text x="602" y="427" font-size="10.5" fill="#5a4a7a">读-改-写白名单</text>
+  </g>
+
+  <!-- ============ 会话层 ============ -->
+  <rect x="32" y="470" width="760" height="150" rx="10" fill="#ffffff" stroke="#d8e0ee"/>
+  <text x="48" y="496" font-size="14" font-weight="700" fill="#2b6cb0">L2 会话层：VehicleRegistry → VehicleSession × N（L1 协议层已就位）</text>
+  <rect x="48" y="510" width="336" height="96" rx="8" fill="#e8f7ff" stroke="#9fd4ee"/>
+  <text x="62" y="534" font-size="13" font-weight="700" fill="#155e75">VehicleSession（1 号车 HW-10CCA58E）</text>
+  <text x="62" y="556" font-size="11.5" fill="#21556b">bridge · camera · frames · CarState · delivery</text>
+  <text x="62" y="574" font-size="11.5" fill="#21556b">runtime.config · 帧租约 · 订阅表 · 身份/代数</text>
+  <text x="62" y="594" font-size="11" fill="#4a7285">SSH 身份、host/transport 按车独立</text>
+  <rect x="400" y="510" width="376" height="96" rx="8" fill="#e8f7ff" stroke="#9fd4ee"/>
+  <text x="414" y="534" font-size="13" font-weight="700" fill="#155e75">VehicleSession（2 号车 HW-A0857935）</text>
+  <text x="414" y="556" font-size="11.5" fill="#21556b">bridge · camera · frames · CarState · delivery</text>
+  <text x="414" y="574" font-size="11.5" fill="#21556b">runtime.config · 帧租约 · 订阅表 · 身份/代数</text>
+  <text x="414" y="594" font-size="11" fill="#4a7285">与 1 号车完全平行，互不覆盖</text>
+
+  <!-- ============ 车端 ============ -->
+  <g>
+    <rect x="820" y="96" width="388" height="524" rx="12" fill="#ffffff" stroke="#d8e0ee"/>
+    <text x="840" y="124" font-size="15" font-weight="700" fill="#7c2d12">车端（DDS 已隔离）</text>
+    <text x="840" y="146" font-size="11.5" fill="#6b7280">ROS_LOCALHOST_ONLY=1 让两台车不再共享图</text>
+
+    <!-- 车 A -->
+    <rect x="840" y="162" width="348" height="200" rx="8" fill="#fff8f1" stroke="#f0c9a0"/>
+    <text x="856" y="186" font-size="13" font-weight="700" fill="#7c2d12">1 号车 HW-10CCA58E · 192.168.167.118</text>
+    <g font-size="11.5" fill="#5a4632">
+      <rect x="856" y="198" width="316" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="868" y="218">rosbridge_websocket : 9090（WebSocket 单播）</text>
+      <rect x="856" y="234" width="316" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="868" y="254">DDS 域（本机 only）：/scan_raw · /tf · /map · cmd_vel</text>
+      <rect x="856" y="270" width="152" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="866" y="290">Nav2 / AMCL</text>
+      <rect x="1016" y="270" width="156" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="1026" y="290">usb_cam 640×480</text>
+      <rect x="856" y="306" width="152" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="866" y="326">雷达 /dev/ttyUSB0</text>
+      <rect x="1016" y="306" width="156" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="1026" y="326">底盘 / 舵机</text>
+      <text x="856" y="352" font-size="11" fill="#8a5a00">端口：22 SSH · 8080 web_video_server</text>
+    </g>
+
+    <!-- 车 B -->
+    <rect x="840" y="378" width="348" height="200" rx="8" fill="#fff8f1" stroke="#f0c9a0"/>
+    <text x="856" y="402" font-size="13" font-weight="700" fill="#7c2d12">2 号车 HW-A0857935 · 192.168.167.136</text>
+    <g font-size="11.5" fill="#5a4632">
+      <rect x="856" y="414" width="316" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="868" y="434">rosbridge_websocket : 9090（WebSocket 单播）</text>
+      <rect x="856" y="450" width="316" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="868" y="470">DDS 域（本机 only）：与 1 号车同名但不相通</text>
+      <rect x="856" y="486" width="152" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="866" y="506">Nav2 / AMCL</text>
+      <rect x="1016" y="486" width="156" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="1026" y="506">usb_cam 640×480</text>
+      <rect x="856" y="522" width="152" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="866" y="542">雷达 /dev/ttyUSB0</text>
+      <rect x="1016" y="522" width="156" height="30" rx="5" fill="#ffffff" stroke="#ecd6bd"/><text x="1026" y="542">底盘 / 舵机</text>
+      <text x="856" y="568" font-size="11" fill="#8a5a00">端口：22 SSH · 8080 web_video_server</text>
+    </g>
+  </g>
+
+  <!-- 连接总线：会话层 → 两台车 -->
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0ea5e9"/>
+    </marker>
+  </defs>
+  <g stroke="#0ea5e9" stroke-width="2" fill="none">
+    <path d="M806 262 L806 468" />
+    <path d="M806 262 L834 262" marker-end="url(#arrow)"/>
+    <path d="M806 468 L834 468" marker-end="url(#arrow)"/>
+    <path d="M792 545 L806 545" />
+  </g>
+  <text x="816" y="365" font-size="10.5" fill="#0369a1" text-anchor="middle" transform="rotate(-90 816 365)">连接：WebSocket · MJPEG · SSH</text>
+
+  <!-- ============ 底部：三条不变量 ============ -->
+  <rect x="32" y="640" width="760" height="288" rx="10" fill="#ffffff" stroke="#d8e0ee"/>
+  <text x="48" y="668" font-size="14" font-weight="700" fill="#2b6cb0">三条不变量（重构后所有代码都遵守）</text>
+  <g font-size="12" fill="#1f2d45">
+    <circle cx="60" cy="694" r="4" fill="#2b6cb0"/><text x="74" y="699">① 任何带 vehicle_id 的调用都落到那台车，与「顶栏选中谁」无关。</text>
+    <circle cx="60" cy="722" r="4" fill="#2b6cb0"/><text x="74" y="727">② ctx.cfg / ctx.state / ctx.bridge / ctx.camera 只允许用于显示，控制路径必须显式带 id。</text>
+    <circle cx="60" cy="750" r="4" fill="#2b6cb0"/><text x="74" y="755">③ 页面是视图：每个页面一个 registry，一台车一个任务实例；停止分 stop_current / stop_all。</text>
+  </g>
+
+  <text x="48" y="790" font-size="13" font-weight="700" fill="#2b6cb0">切车时发生什么（不再重建任何连接）</text>
+  <g font-size="12" fill="#1f2d45">
+    <text x="48" y="814">1. registry.set_active(B)：只改「当前被控车」指针，两台会话继续各自收帧、跑任务。</text>
+    <text x="48" y="838">2. 页面 on_tick / on_vehicle_change 调 _bind_task(taskB)：把 B 的地图、目标、缓冲贴回控件。</text>
+    <text x="48" y="862">3. 需要跟随焦点的页面（建图/遥控）由 change_host 调 stop_all()；声明了 keep_task 的页面跳过。</text>
+    <text x="48" y="886">4. 帧租约与订阅：画面墙按面板增减租约；普通切车不退订，旧车后台任务继续收 /scan_raw。</text>
+    <text x="48" y="910">5. 全局服务只剩红绿灯联锁（只作用于它自己的联锁车）与 UI 日志；其余全部按车或按页面。</text>
+  </g>
+
+  <!-- 图例 -->
+  <g font-size="11.5" fill="#5b6b85">
+    <rect x="820" y="646" width="388" height="120" rx="8" fill="#ffffff" stroke="#d8e0ee"/>
+    <text x="840" y="670" font-size="13" font-weight="700" fill="#2b6cb0">图例</text>
+    <rect x="840" y="682" width="14" height="10" fill="#eef4ff" stroke="#c7dafc"/><text x="862" y="691">视图（Tk 控件）</text>
+    <rect x="960" y="682" width="14" height="10" fill="#f0fbf4" stroke="#bfe6cc"/><text x="982" y="691">按车任务实例</text>
+    <rect x="840" y="704" width="14" height="10" fill="#f5f0ff" stroke="#d6c8f5"/><text x="862" y="713">页面级服务</text>
+    <rect x="960" y="704" width="14" height="10" fill="#e8f7ff" stroke="#9fd4ee"/><text x="982" y="713">会话运行时</text>
+    <rect x="840" y="726" width="14" height="10" fill="#fff7e8" stroke="#f3d19a"/><text x="862" y="735">刻意跟随焦点</text>
+    <rect x="960" y="726" width="14" height="10" fill="#fff8f1" stroke="#f0c9a0"/><text x="982" y="735">车端进程/设备</text>
+  </g>
+
+  <text x="820" y="800" font-size="12" font-weight="700" fill="#7c2d12">车端关键改动</text>
+  <g font-size="11.5" fill="#5a4632">
+    <text x="820" y="824">· start_node.sh 与容器 ~/.zshrc 各写一次 ROS_LOCALHOST_ONLY=1</text>
+    <text x="820" y="846">· 隔离前：两车共享 DDS 图，节点 63/64、重名 30/31，指令跨车投递 8–17/20</text>
+    <text x="820" y="868">· 隔离后：节点 33/33、重名 0，跨车投递 0/20，画面 /image_raw 恢复发布</text>
+    <text x="820" y="890">· 相机参数只回退脚本不够：V4L2 是设备持久状态，必须显式 set-ctrl 回默认</text>
+    <text x="820" y="912">· 详见「小车内代码修改的重要操作记录/」下的</text>
+    <text x="820" y="932">  《两车DDS隔离与视频流适配操作记录.md》</text>
+  </g>
+</svg>

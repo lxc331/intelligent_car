@@ -62,3 +62,7 @@ before/files_manifest.json、before/network.json与predeploy_inventory.json含�
 所有录像直接保存到电脑，原始.mjpg保留并将原始JPEG帧封装为MJPEG AVI，没有在小车上创建录像文件。
 
 [结构化记录](repair_report.json) · [配置与凭据保留核对](preservation_verification.json) · [无线端口和稳定连接核对](wireless_idle_verification.json) · [测试结果](test_results.json)
+
+## 后续：多车协同适配（2026-11-27 ~ 11-28）
+
+为适配电脑端「一车一会话」的并行控制，本车（192.168.167.118，STA/SSID `zte-lab`）在 `start_node.sh` 与容器 `~/.zshrc` 各写入一次 `ROS_LOCALHOST_ONLY=1`，把 DDS 限制在本机；隔离后节点数 63 → 33、重名节点 30 → 0，跨车 `cmd_vel` 投递 8/20 → 0/20，`/image_raw` 恢复正常发布（约 18 Hz）。相机固定曝光实验因帧率下降已全部回退，V4L2 恢复驱动默认 `auto_exposure=3`。完整改动、备份文件名、验证数据与回滚步骤见 [两车DDS隔离与视频流适配操作记录](两车DDS隔离与视频流适配操作记录.md)。
