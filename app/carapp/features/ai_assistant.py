@@ -10,6 +10,7 @@ from carapp.config import APP_DIR
 from carapp.core.ai_actions import AIActionRunner, build_system_prompt, parse_plan
 from carapp.core.ai_client import AIClient, AISettings, load_preferences, save_preferences
 from carapp.core.ai_voice import MicrophoneRecorder, start_system_dictation
+from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.ui import theme
 from carapp.ui.videoscreen import VehicleVideo
@@ -24,9 +25,42 @@ PROVIDERS = {
 STOP_WORDS = frozenset(("停止", "停车", "停下", "停止全部", "急停", "紧急停止", "取消", "stop", "stop all"))
 
 
+class AITask(VehicleTask):
+    """一台车的 AI 动作任务：执行器 + 这台车待执行的动作计划。
+
+    动作计划是用生成它那一刻的系统提示词（就是那台车的标定/型号）校验出来
+    的，所以计划必须跟车走：切车不作废另一台车的计划，也不会把一台车的计划
+    执行到另一台车上。
+    """
+
+    def __init__(self, feature, vehicle_id):
+        self.feature = feature
+        self.vehicle_id = vehicle_id
+        self.plan = None
+        self.plan_identity = None
+        self.runner = AIActionRunner(
+            feature.ctx,
+            allowed=lambda: feature._allowed(vehicle_id),
+            notify=lambda text: feature._note(text, vehicle_id))
+
+    def active(self):
+        return self.runner.motion_active
+
+    def stop(self):
+        self.runner.stop()
+        self.plan = self.plan_identity = None
+
+    def close(self):
+        self.runner.close()
+        self.plan = self.plan_identity = None
+
+
 class AIAssistantFeature(Feature):
     key = "ai"
     title = "AI 大模型接入"
+    # AI 动作启动时锁定了目标车，链路秒级；切车不再打断它。停止由
+    # 「停止全部」、离开本页、失焦与目标车掉线负责。
+    keep_task_on_vehicle_change = True
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -34,34 +68,83 @@ class AIAssistantFeature(Feature):
         self.busy = False
         self._events = queue.Queue()
         self._generation = 0
-        self._runner_epoch = 0
         self._cancel = threading.Event()
         self._permit = threading.Event()
+        # 每台车一个 AI 任务（执行器 + 该车待执行计划）；一车一实例。
+        self._ai = self.tasks("ai", lambda vid: AITask(self, vid))
+        self._identity_vid = ctx.active_vehicle_id
         self._identity = self._car_identity()
+        self._request_vehicle = None          # 正在生成计划/录音的目标车
         self._was_connected = bool(ctx.state.get("ws_connected"))
-        self._plan = None
-        self._plan_identity = None
         self._recording = self._voice_opening = False
         self._recorder = self._asr_client = None
         self._asr_model = self._asr_mode = None
         self._history = []
         self._dirty = True
         self._status = "填写 API Key 后连接测试；可发送文字，或使用系统听写。"
-        self.runner = AIActionRunner(ctx, allowed=self._allowed,
-            notify=lambda text: self._events.put((self._runner_epoch, "runner", text, None)))
 
-    def _car_identity(self):
-        car = self.task_config().get("car", {})
-        return (car.get("profile_id"), car.get("host"), car.get("transport"),
-                id(getattr(self.ctx.app, "camera", None)), id(getattr(self.ctx.app,"bridge",None)),
-                getattr(self.ctx.app,"_connection_generation",0))
-
-    def _allowed(self):
-        return not self.closed and self._permit.is_set() and not self.motion_in_use_here()
+    # ---------- 计划归属：计划属于生成它的那台车 ----------
+    @property
+    def runner(self):
+        """当前被控车的 AI 执行器（一车一个实例）。"""
+        return self._ai.get(self.ctx.active_vehicle_id).runner
 
     @property
-    def motion_active(self):
-        return self.runner.motion_active
+    def _plan(self):
+        task = self._ai.peek(self.ctx.active_vehicle_id)
+        return task.plan if task is not None else None
+
+    @_plan.setter
+    def _plan(self, value):
+        self._ai.get(self.ctx.active_vehicle_id).plan = value
+
+    @property
+    def _plan_identity(self):
+        task = self._ai.peek(self.ctx.active_vehicle_id)
+        return task.plan_identity if task is not None else None
+
+    @_plan_identity.setter
+    def _plan_identity(self, value):
+        self._ai.get(self.ctx.active_vehicle_id).plan_identity = value
+
+    def _car_identity(self, vehicle_id=None):
+        """这台车的连接/相机/标定身份；任何一项变了，为它生成的计划都作废。"""
+        ctx = self.ctx
+        vid = ctx.active_vehicle_id if vehicle_id is None else vehicle_id
+        config_for = getattr(ctx, "config_for", None)
+        car = (config_for(vid) if callable(config_for) else ctx.cfg).get("car", {})
+        camera_for = getattr(ctx, "camera_for", None)
+        camera = camera_for(vid) if callable(camera_for) else getattr(ctx.app, "camera", None)
+        bridge_for = getattr(ctx, "bridge_for", None)
+        bridge = bridge_for(vid) if callable(bridge_for) else ctx.bridge
+        return (car.get("profile_id"), car.get("host"), car.get("transport"),
+                id(camera), id(bridge),
+                getattr(ctx.app, "_connection_generation", 0))
+
+    def _allowed(self, vehicle_id=None):
+        """该车是否允许执行：页面激活，且这台车的底盘没被其它功能占用。"""
+        return (not self.closed and self._permit.is_set()
+                and not self.motion_in_use_for(vehicle_id))
+
+    def _note(self, text, vehicle_id):
+        """执行器进度：带上所属车，切车后不覆盖另一台车的状态栏。"""
+        self._events.put((None, "runner", (text, vehicle_id), None))
+
+    def _cancel_request(self):
+        """取消正在进行的 API 请求；执行器由 _drop_vehicle 单独处理。"""
+        self._cancel.set()
+        self._generation += 1
+        self.busy = False
+        self._recording = self._voice_opening = False
+        self._cancel_recording()
+
+    def _drop_vehicle(self, vehicle_id, cancel_request=False):
+        """作废这台车的待执行计划并停下它的动作；别的车不受影响。"""
+        task = self._ai.peek(vehicle_id)
+        if task is not None and (task.active() or task.plan is not None):
+            task.stop()
+        if cancel_request and self._request_vehicle == vehicle_id:
+            self._cancel_request()
 
     @staticmethod
     def _button(parent, text, command, color=None):
@@ -167,7 +250,7 @@ class AIAssistantFeature(Feature):
             variable.trace_add("write",self._configuration_changed)
 
     def _configuration_changed(self,*_args):
-        if not self.closed and (self.busy or self._recording or self.runner.motion_active or self._plan is not None):
+        if not self.closed and (self.busy or self._recording or self.motion_active or self._plan is not None):
             self.stop_all()
             self._set_status("API 配置已更改，旧请求与动作已取消，请重新发送。")
 
@@ -222,6 +305,7 @@ class AIAssistantFeature(Feature):
         self._generation += 1
         self._cancel = threading.Event()
         self.busy = True
+        self._request_vehicle = self.ctx.active_vehicle_id
         self._plan = self._plan_identity = None
         self._dirty = True
         return self._generation,self._cancel
@@ -262,19 +346,20 @@ class AIAssistantFeature(Feature):
         self._launch("plan",lambda:client.plan(text,prompt,cancel_event=cancel),execute)
 
     def execute_plan(self):
-        if self.closed or self.busy or self._plan is None:
+        task = self._ai.peek(self.ctx.active_vehicle_id)
+        if self.closed or self.busy or task is None or task.plan is None:
             self._set_status("请先生成有效动作。 ");return
-        if self._plan_identity != self._car_identity():
-            self._plan = None;self._set_status("车辆或摄像头已更换，请重新生成动作。");return
+        if task.plan_identity != self._car_identity():
+            task.plan = task.plan_identity = None
+            self._set_status("车辆或摄像头已更换，请重新生成动作。");return
         if not self._allowed():
             self._set_status("本页未激活，或其他功能正在使用小车。");return
-        self._runner_epoch = self._generation
-        try:started=self.runner.start(self._plan)
+        try:started=task.runner.start(task.plan)
         except (ValueError,TypeError) as exc:
-            self._plan=None;self._set_status("动作未启动，请重新生成："+str(exc));return
+            task.plan=None;self._set_status("动作未启动，请重新生成："+str(exc));return
         if started:
             self._set_status("AI 动作已启动；可随时点击停止全部。")
-        else:self._set_status(self.runner.phase)
+        else:self._set_status(task.runner.phase)
 
     def system_dictation(self):
         if self.closed:return
@@ -326,20 +411,34 @@ class AIAssistantFeature(Feature):
 
     def on_background_tick(self, st):
         if self.closed:return
-        identity=self._car_identity()
-        if identity != self._identity:
-            if self.busy or self._recording or self.runner.motion_active or self._plan is not None:self.stop_all()
+        vid=self.ctx.active_vehicle_id
+        identity=self._car_identity(vid)
+        if vid != self._identity_vid:
+            # 换了一台车：只换界面上下文。每台车的计划与动作留在它自己那边，
+            # 另一台车正在执行的 AI 动作继续跑完。
+            self._identity_vid,self._identity=vid,identity
+            self._was_connected=bool(st.get("ws_connected"))
+            self._dirty=True
+        elif identity != self._identity:
+            # 同一台车的连接/相机/标定换了：只作废这一台车的计划与动作。
             self._identity=identity
+            self._drop_vehicle(vid,cancel_request=True)
+            self._dirty=True
         connected=bool(st.get("ws_connected"))
         if self._was_connected and not connected:
-            self.stop_all()
+            self._drop_vehicle(vid,cancel_request=True)
         self._was_connected=connected
-        if self.runner.motion_active and not connected:self.stop_all()
+        task=self._ai.peek(vid)
+        if task is not None and task.active() and not connected:
+            self._drop_vehicle(vid,cancel_request=True)
         while True:
             try:generation,kind,data,error=self._events.get_nowait()
             except queue.Empty:break
-            if generation != self._generation:continue
-            if kind=="runner":self._set_status(data);continue
+            if generation is not None and generation != self._generation:continue
+            if kind=="runner":
+                text,target=data
+                if target == self.ctx.active_vehicle_id:self._set_status(text)
+                continue
             self.busy=False
             if error:
                 self._set_status("AI 操作失败："+error);self._append("错误",error)
@@ -350,13 +449,18 @@ class AIAssistantFeature(Feature):
             value,extra=data
             if kind=="test":self._set_status("API 已连接，可发送指令。");self._append("连接测试",value)
             elif kind=="plan":
-                try:self._plan=parse_plan(value,self.task_config())
+                target=self._request_vehicle if self._request_vehicle is not None else self.ctx.active_vehicle_id
+                try:plan=parse_plan(value,self.ctx.config_for(target))
                 except (ValueError,TypeError) as exc:
                     self._set_status("动作未执行："+str(exc));self._append("动作校验",str(exc));continue
-                self._plan_identity=self._car_identity()
-                self._append("AI",self._plan.response+"\n"+self._plan.summary)
-                self._set_status("动作已生成。" if self._plan.actions else "AI 回复完成，无可执行动作。")
-                if extra and self._plan.actions:self.execute_plan()
+                # 计划写到它所属的车，而不是「收到回复时正被选中的车」。
+                owner=self._ai.get(target)
+                owner.plan,owner.plan_identity=plan,self._car_identity(target)
+                if target != self.ctx.active_vehicle_id:
+                    continue
+                self._append("AI",plan.response+"\n"+plan.summary)
+                self._set_status("动作已生成。" if plan.actions else "AI 回复完成，无可执行动作。")
+                if extra and plan.actions:self.execute_plan()
             elif kind=="record":
                 self._voice_opening=False;self._set_status("正在录音（最长15秒）；再次点击结束并执行。")
             elif kind=="transcribe":
@@ -390,11 +494,17 @@ class AIAssistantFeature(Feature):
         if recorder:threading.Thread(target=recorder.cancel,name="ai-audio-cancel",daemon=True).start()
 
     def stop_all(self):
+        """停所有车的 AI 请求与动作（顶部「停止全部」、离开本页、关闭程序）。"""
         self._cancel.set();self._generation+=1
         self.busy=False;self._recording=self._voice_opening=False
-        self._plan=self._plan_identity=None
-        self._cancel_recording();self.runner.stop()
+        self._cancel_recording()
+        super().stop_all()
         self._set_status("AI 请求与动作已取消；新指令需重新发送。")
+
+    def stop_current(self, vehicle_id=None):
+        """只停这一台车；别的车正在执行的 AI 动作继续。"""
+        vid=vehicle_id if vehicle_id is not None else self.ctx.active_vehicle_id
+        self._drop_vehicle(vid,cancel_request=True)
 
     def on_activate(self):
         self.active=True;self._permit.set()
@@ -403,9 +513,13 @@ class AIAssistantFeature(Feature):
         self.active=False;self._permit.clear();self.stop_all()
 
     def on_vehicle_change(self):
-        self.stop_all();self._identity=self._car_identity()
+        """切车只换界面上下文：另一台车的计划与动作留在它自己那边。"""
+        self._identity_vid=self.ctx.active_vehicle_id
+        self._identity=self._car_identity()
+        self._was_connected=bool(self.ctx.state.get("ws_connected"))
+        self._dirty=True
 
     def on_close(self):
-        self.closed=True;self._permit.clear();self.stop_all();self.runner.close()
+        self.closed=True;self._permit.clear();self.stop_all();self._ai.close()
         self.api_key.set("");self.asr_key.set("")
         self.cam.on_close()

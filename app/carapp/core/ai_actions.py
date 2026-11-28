@@ -230,6 +230,23 @@ class AIActionRunner:
         return (car.get("profile_id"), car.get("host"), car.get("transport"),
                 json.dumps(self._config().get("servo", {}), sort_keys=True, allow_nan=False))
 
+    def _state_for_target(self):
+        """目标车的 CarState；假 ctx / 无会话时回退全局门面。"""
+        getter = getattr(self.ctx, "state_for", None)
+        return getter(self._target) if callable(getter) else self.ctx.state
+
+    def _bridge_for_target(self):
+        """目标车的 RosBridge；切车后不能拿新车的连接。"""
+        getter = getattr(self.ctx, "bridge_for", None)
+        return getter(self._target) if callable(getter) else self.ctx.bridge
+
+    def _camera_for_target(self):
+        """目标车的 CameraStream；无注册表的测试上下文回退到原有门面。"""
+        getter = getattr(self.ctx, "camera_for", None)
+        if callable(getter):
+            return getter(self._target)
+        return getattr(getattr(self.ctx, "app", None), "camera", None)
+
     def _check_permission(self):
         if self._closed:
             raise RuntimeError("AI 执行器已关闭")
@@ -237,15 +254,17 @@ class AIActionRunner:
             raise RuntimeError("运动许可已取消或其他功能正在使用小车")
         if not target_is_current(self.ctx, self._target):
             raise RuntimeError("控制目标已断开或掉线，本次 AI 动作已终止")
-        if not self.ctx.state.get("ws_connected") or not getattr(self.ctx.bridge, "connected", False):
+        # 连接与画面按目标车取，不看 active 门面：切到另一台车后，这一台
+        # 的动作仍然盯着自己的会话继续跑。
+        state = self._state_for_target()
+        bridge = self._bridge_for_target()
+        if not state.get("ws_connected") or not getattr(bridge, "connected", False):
             raise RuntimeError("ROS 连接中断")
-        getter = getattr(self.ctx, "bridge_for", None)
-        bridge = getter(self._target) if getter else self.ctx.bridge
         if self._bridge is not None and bridge is not self._bridge:
             raise RuntimeError("ROS 连接会话已更换")
-        if not self.ctx.state.get("cam_connected"):
+        if not state.get("cam_connected"):
             raise RuntimeError("实时画面中断")
-        camera = getattr(getattr(self.ctx, "app", None), "camera", None)
+        camera = self._camera_for_target()
         if camera is not self._camera or self._session_identity() != self._identity:
             raise RuntimeError("车辆、摄像头或标定已更换")
         if camera is not None:
@@ -267,10 +286,12 @@ class AIActionRunner:
             if not plan.actions:
                 self._phase("无可执行动作")
                 return False
-            self._identity = self._session_identity()
-            self._camera = getattr(getattr(self.ctx, "app", None), "camera", None)
-            self._bridge = self.ctx.bridge
+            # 先锁定目标车，再取它的身份/相机/连接：三者必须属于同一台车，
+            # 否则切车瞬间会拿到新车的连接当基线。
             self._target = capture_target(self.ctx)
+            self._identity = self._session_identity()
+            self._camera = self._camera_for_target()
+            self._bridge = self._bridge_for_target()
             try:
                 self._check_permission()
             except Exception as exc:

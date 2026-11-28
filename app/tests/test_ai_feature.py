@@ -281,5 +281,152 @@ class AIFeatureTests(unittest.TestCase):
             start.assert_not_called()
 
 
+class FleetContext:
+    """两台车的最小上下文：所有按车查询都返回该车自己的对象。"""
+
+    def __init__(self, ids, cfg):
+        self.ids = list(ids)
+        self.active_vehicle_id = self.ids[0]
+        self.cfg = cfg
+        self._states, self._bridges, self._cameras = {}, {}, {}
+        for vid in self.ids:
+            state = CarState()
+            state.update(ws_connected=True, cam_connected=True)
+            self._states[vid] = state
+            self._bridges[vid] = types.SimpleNamespace(connected=True, publish=lambda t, m: True)
+            self._cameras[vid] = object()
+        self.sent = []
+        self.app = types.SimpleNamespace(_connection_generation=1, features=[],
+                                         camera=self._cameras[self.ids[0]],
+                                         bridge=self._bridges[self.ids[0]])
+
+    @property
+    def state(self):
+        return self._states[self.active_vehicle_id]
+
+    @property
+    def bridge(self):
+        return self._bridges[self.active_vehicle_id]
+
+    def state_for(self, vehicle_id=None):
+        return self._states.get(vehicle_id or self.active_vehicle_id, self.state)
+
+    def bridge_for(self, vehicle_id=None):
+        return self._bridges.get(vehicle_id or self.active_vehicle_id, self.bridge)
+
+    def camera_for(self, vehicle_id=None):
+        return self._cameras.get(vehicle_id or self.active_vehicle_id)
+
+    def config_for(self, vehicle_id=None):
+        return self.cfg
+
+    def motion_target(self):
+        return self.active_vehicle_id
+
+    def target_active(self, vehicle_id):
+        return not vehicle_id or vehicle_id in self.ids
+
+    def motion_in_use(self, exclude=None, vehicle_id=None):
+        return False
+
+    def motion_interlock(self):
+        return dict(enabled=False, blocked=False)
+
+    def publish_twist(self, vx=0., wz=0., quiet=False, *, vy=0., vehicle_id=None):
+        self.sent.append((vehicle_id, "move", (vx, vy, wz)))
+        return True
+
+    def publish_servo(self, targets, duration, *, vehicle_id=None):
+        self.sent.append((vehicle_id, "servo", dict(targets)))
+        return True
+
+    def stop_base(self, vehicle_id=None):
+        self.sent.append((vehicle_id, "move", (0., 0., 0.)))
+
+    def log(self, message):
+        pass
+
+
+ID_A, ID_B = DEFAULTS["cars"][0]["id"], DEFAULTS["cars"][1]["id"]
+
+
+class AIPerVehicleTests(unittest.TestCase):
+    """AI 执行器与计划按车存放：切车不再互相打断、也不串计划。"""
+
+    def setUp(self):
+        self.ctx = FleetContext([ID_A, ID_B], copy.deepcopy(DEFAULTS))
+        self.feature = AIAssistantFeature(self.ctx)
+        self.ctx.app.features = [self.feature]
+        self.feature.on_activate()
+        self.addCleanup(self.feature.stop_all)
+
+    def plan(self, seconds=.06):
+        return parse_plan(dict(actions=[dict(type="move", vx=.06, seconds=seconds)]), self.ctx.cfg)
+
+    def switch(self, vehicle_id):
+        self.ctx.active_vehicle_id = vehicle_id
+        self.feature.on_background_tick(self.ctx.state_for(vehicle_id).snapshot())
+
+    def start_on(self, vehicle_id, seconds=.06):
+        self.ctx.active_vehicle_id = vehicle_id
+        self.feature._plan = self.plan(seconds)
+        self.feature._plan_identity = self.feature._car_identity()
+        self.feature.execute_plan()
+
+    def test_each_vehicle_owns_its_runner_and_plan(self):
+        a, b = self.feature._ai.get(ID_A), self.feature._ai.get(ID_B)
+        self.assertIsNot(a.runner, b.runner, "一车一个执行器")
+        self.start_on(ID_A)
+        self.assertIsNotNone(self.feature._plan)
+        self.switch(ID_B)
+        self.assertIsNone(self.feature._plan, "2 号车看不到 1 号车的计划")
+        self.assertIs(self.feature.runner, b.runner)
+        self.assertIsNotNone(a.plan, "1 号车的计划仍留在它自己那边")
+        self.feature.stop_all()
+
+    def test_running_action_keeps_its_vehicle_after_switch(self):
+        self.start_on(ID_A, seconds=1.)
+        self.assertTrue(self.feature.motion_active)
+        wait_until(lambda: any(item[1] == "move" and any(item[2]) for item in self.ctx.sent))
+        self.switch(ID_B)
+        self.assertTrue(self.feature._ai.get(ID_A).active(), "切到 2 号车不应打断 1 号车")
+        sent = [item for item in self.ctx.sent if item[1] == "move" and any(item[2])]
+        self.assertTrue(sent)
+        self.assertTrue(all(vid == ID_A for vid, _kind, _payload in sent),
+                        "1 号车的动作只能发给 1 号车")
+        self.feature.stop_all()
+        self.assertFalse(self.feature.motion_active)
+
+    def test_stop_current_leaves_other_vehicle_running(self):
+        self.start_on(ID_A, seconds=1.)
+        self.start_on(ID_B, seconds=1.)
+        self.assertEqual(self.feature.motion_vehicle_ids, {ID_A, ID_B})
+        self.feature.stop_current(ID_B)
+        self.assertTrue(self.feature._ai.get(ID_A).active(), "只停 2 号车")
+        self.assertFalse(self.feature._ai.get(ID_B).active())
+        self.feature.stop_all()
+        self.assertFalse(self.feature.motion_active)
+
+    def test_late_plan_is_stored_for_the_requesting_vehicle(self):
+        self.feature._request_vehicle = ID_A
+        self.feature._events.put((self.feature._generation, "plan",
+            (json.dumps(dict(actions=[dict(type="move", vx=.06, seconds=.06)],
+                             response="前进")), False), None))
+        self.switch(ID_B)
+        self.assertIsNotNone(self.feature._ai.get(ID_A).plan, "计划要留给生成它的车")
+        self.assertIsNone(self.feature._plan, "2 号车不该看到 1 号车的计划")
+
+    def test_connection_change_only_drops_that_vehicle(self):
+        a = self.feature._ai.get(ID_A)
+        a.plan = self.plan()
+        self.switch(ID_B)
+        b = self.feature._ai.get(ID_B)
+        b.plan = self.plan()
+        self.ctx._cameras[ID_B] = object()          # 2 号车换了相机
+        self.feature.on_background_tick(self.ctx.state_for(ID_B).snapshot())
+        self.assertIsNone(b.plan, "2 号车的计划应作废")
+        self.assertIsNotNone(a.plan, "1 号车的计划不受影响")
+
+
 if __name__ == '__main__':
     unittest.main()
