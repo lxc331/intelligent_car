@@ -417,6 +417,14 @@ class NavigationFeature(Feature):
         self.ready_label = tk.Label(panel, text="", anchor="w", justify="left",
                                     bg=theme.PANEL, fg=theme.WARN, font=theme.FONT_SMALL)
         self.ready_label.pack(fill="x")
+        # 状态栏是单槽，错误会被随后的 cancel/status 提示冲掉；这里单独留一条，
+        # 点击可清除，重绘/成功发车也会清。
+        self._last_error = ""
+        self.error_label = tk.Label(panel, text="", anchor="w", justify="left",
+                                    bg=theme.PANEL, fg=theme.ERR, font=theme.FONT_SMALL,
+                                    wraplength=1100, cursor="hand2")
+        self.error_label.pack(fill="x")
+        self.error_label.bind("<Button-1>", lambda _event: self._clear_error())
         # 配置初值在 build 时就填好；弹框常驻（隐藏而非销毁），输入框内容不丢。
         self.username = tk.StringVar(value=startup.get("username") or "pi")
         self.password = tk.StringVar(value=local_password())
@@ -659,6 +667,7 @@ class NavigationFeature(Feature):
 
     def _restart_auto_start(self, reason="启动流程"):
         """配置/参数变更或手动「启用导航」：服务在跑就先结束，再载入并重启。"""
+        self._clear_error()
         if self._busy():
             return self._notice("导航正在运行，请先停止再重新执行启动流程。", True)
         remote = self.session.snapshot() if self.session else {}
@@ -876,9 +885,32 @@ class NavigationFeature(Feature):
         self._refresh_edit_overlay()
         return self._notice("已取消选中。")
 
+    def _remember_error(self, text):
+        """错误单独留一条，且落盘，避免界面里一闪而过无从排查。"""
+        self._last_error = text
+        label = self.__dict__.get("error_label")
+        if label is not None and label.winfo_exists():
+            label.config(text="最近错误（点击清除）：" + text)
+        path = os.environ.get("CARAPP_LOG_FILE") or os.path.join(
+            os.path.dirname(APP_DIR), ".work", "navigation_errors.log")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+        except OSError:
+            pass
+
+    def _clear_error(self):
+        self._last_error = ""
+        label = self.__dict__.get("error_label")
+        if label is not None and label.winfo_exists():
+            label.config(text="")
+
     def _notice(self, text, error=False):
         self._status_text, self._status_error = str(text), bool(error)
-        self.ctx.log("沙盘导航：" + str(text))
+        self.ctx.log(("沙盘导航[错误]：" if error else "沙盘导航：") + str(text))
+        if error:
+            self._remember_error(str(text))
         if self._record:
             try:
                 self._record.event(str(text))
@@ -1224,6 +1256,7 @@ class NavigationFeature(Feature):
         if self._busy():
             return self._notice("导航正在运行，请先停止再重绘路线。", True)
         self._clear_route()
+        self._clear_error()
         self._notice("已清除绘制线路与规划结果，请在地图上重新绘制。")
 
     def launch_route(self):
@@ -1239,6 +1272,11 @@ class NavigationFeature(Feature):
         if blockers or self._busy():
             return self._notice("导航尚未就绪：" + "；".join(blockers or ["请停止当前导航"]), True)
         project = self.sandbox.project
+        # 发车前把关键参数记进日志，现场「一闪而过」时仍可事后定位。
+        self.ctx.log("沙盘导航：发车诊断 points=%d 首点=%s 末点=%s project=%r blockers=%r"
+                     % (len(points), tuple(round(v, 3) for v in points[0]),
+                        tuple(round(v, 3) for v in points[-1]),
+                        (project.metadata.get("id") if project else None), blockers))
         if project is None:
             return self._notice("请先导入沙盘工程，才能沿绘制路线行驶。", True)
         nav_cfg = self.task_config().get("navigation", {})
@@ -1249,6 +1287,7 @@ class NavigationFeature(Feature):
                                    project_id=project.metadata.get("id"),
                                    pass_cost=cost, verify_path=verify):
             return self._notice("导航请求未提交，服务正忙；请重试。", True)
+        self._clear_error()
         self._notice("已下发绘制路线（%d 点），车辆开始沿规划线行驶。" % len(points))
         return True
 

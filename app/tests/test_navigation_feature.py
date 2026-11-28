@@ -698,6 +698,26 @@ class NavigationStartupTests(unittest.TestCase):
             self.feature._apply_speed_change()
             restart.assert_not_called()
 
+    def test_error_stays_pinned_and_is_logged_until_cleared(self):
+        import os
+        import tempfile
+        target = os.path.join(tempfile.mkdtemp(), "nav_errors.log")
+        with patch.dict(os.environ, {"CARAPP_LOG_FILE": target}):
+            self.feature._notice("follow_path 失败：路径起点与当前定位不一致", True)
+            self.feature._notice("导航已取消；再次移动需点击开始导航。")
+        self.assertIn("路径起点与当前定位不一致", self.feature.error_label.cget("text"))
+        self.assertIn("路径起点与当前定位不一致", self.feature._last_error)
+        with open(target, encoding="utf-8") as fh:
+            self.assertIn("路径起点与当前定位不一致", fh.read())
+        self.feature._clear_error()
+        self.assertEqual(self.feature.error_label.cget("text"), "")
+
+    def test_redraw_clears_the_pinned_error(self):
+        self.feature._notice("某错误", True)
+        self.feature.redraw_path()
+        self.assertEqual(self.feature.error_label.cget("text"), "")
+        self.assertEqual(self.feature._last_error, "")
+
     def test_save_writes_only_navigation_section_and_never_the_password(self):
         import json
         import os
@@ -926,6 +946,16 @@ class NavigationDrawnRouteTests(unittest.TestCase):
             self.feature._handle_event(dict(operation="start",
                                             result=dict(running=True), error=None))
         self.assertTrue(any(args[0] == "initial_pose" for args, _ in self.session.calls))
+
+    def test_launch_logs_diagnostic_parameters(self):
+        logs = []
+        self.app.log = logs.append
+        self.draw()
+        with patch.object(self.feature, "ready_blockers", return_value=[]):
+            self.feature.sandbox.project = types.SimpleNamespace(metadata={"id": "p1"})
+            self.feature.launch_route()
+        self.assertTrue(any("发车诊断" in line and "points=" in line and "project='p1'" in line
+                            for line in logs))
 
 
 if __name__ == "__main__":
