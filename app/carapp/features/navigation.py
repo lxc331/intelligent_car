@@ -22,6 +22,7 @@ from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
 from carapp.core.motion_target import capture_target
+from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.features.sandbox_navigation import SandboxNavigation
 from carapp.ui import theme
@@ -32,24 +33,49 @@ from carapp.ui.speedpicker import SpeedPicker
 
 ROAD_SNAP = .5   # metres: click-to-node tolerance when picking road nodes
 
+# 一台车一套导航工作台：这些字段全部属于某个 NavigationTask，页面通过代理
+# 访问「当前正在操作的那台车」的副本。清单之外的属性仍挂在页面上（UI 控件、
+# 速度/用户名等输入框）。
+_NAV_FIELDS = frozenset((
+    "model", "monitor", "session", "_retired_sessions", "bundle", "goal", "engaged",
+    "_motion_target", "_was_connected", "_loads", "_load_generation", "_loading",
+    "_navigate_after_plan", "_planned_goal", "network", "network_path", "start_pose",
+    "start_node", "goal_node", "route", "_record", "_last_frame", "_last_goal_state",
+    "_reported_paths", "_stop_requested", "_map_label_text", "_status_text",
+    "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
+))
 
-class NavigationFeature(Feature):
-    key = "navigation"
-    title = "沙盘导航 + 实时展示"
-    stop_on_focus_loss = False
 
-    def __init__(self, ctx):
-        super().__init__(ctx)
+class _PanelProxy:
+    """任务对地图面板的绘制请求；只有正在显示这台车时才真正落笔。"""
+
+    def __init__(self, task):
+        self._task = task
+
+    def __getattr__(self, name):
+        def paint(*args, **kwargs):
+            return self._task.feature.paint(self._task, name, *args, **kwargs)
+        return paint
+
+
+class NavigationTask(VehicleTask):
+    """一台车的一套导航实例：地图、定位会话、路网、目标、录像、沙盘工程。
+
+    两台车的实例平行存活：各自的 Nav2/AMCL、各自的地图与目标、各自的录像。
+    切车只是让页面把另一套状态贴到界面上，不会断开、也不会互相覆盖。
+    """
+
+    def __init__(self, feature, vehicle_id):
+        self.feature = feature
+        self.vehicle_id = vehicle_id
         self.model = MapModel()
         self.monitor = LaserMonitor()
         self.session = None
         self._retired_sessions = []
         self.bundle = None
         self.goal = None
-        self.active = self.closed = self.engaged = False
-        self._identity = self._car_identity()
-        # 连接时锁定的控制目标：stop_all() 可能在切车之后由后台 tick 再次
-        # 触发，带旧目标才能给旧车补零速，而不是停到新车上。
+        self.engaged = False
+        self._identity = self._identity_of(feature, vehicle_id)
         self._motion_target = ""
         self._was_connected = False
         self._loads = queue.Queue()
@@ -62,6 +88,11 @@ class NavigationFeature(Feature):
         self.start_pose = None
         self.start_node = self.goal_node = None
         self.route = ()
+        # 视图恢复：切回这台车时把地图上这些覆盖层重新贴回去。
+        self.plan_points = []
+        self.initial_pose = None
+        self.localized = False
+        self.localization_detail = "请启动导航定位，并标定实际位置与朝向"
         self._record = None
         self._last_frame = None
         self._last_goal_state = ""
@@ -74,26 +105,259 @@ class NavigationFeature(Feature):
         self.editor = None
         self._edit_selected = None
 
+    @staticmethod
+    def _identity_of(feature, vehicle_id):
+        """构造期自己算身份：这时任务还没进注册表，不能回调页面代理。"""
+        ctx = feature.ctx
+        getter = getattr(ctx, "config_for", None)
+        cfg = getter(vehicle_id) if callable(getter) else ctx.cfg
+        car = cfg.get("car") or {}
+        return car.get("profile_id"), car.get("host"), car.get("transport")
+
+    # ---- VehicleTask 协议 ----
+    def active(self):
+        remote = self.session.snapshot() if self.session else {}
+        return bool(self._navigate_after_plan is not None
+                    or self.sandbox.motion_active
+                    or remote.get("motion_active")
+                    or any(session.snapshot().get("motion_active")
+                           for session in self._retired_sessions))
+
     @property
     def motion_active(self):
-        return bool(self._navigate_after_plan is not None or
-                    self.sandbox.motion_active or
-                    (self.session and self.session.snapshot().get("motion_active")) or
-                    any(session.snapshot().get("motion_active") for session in self._retired_sessions))
+        return self.active()
+
+    def stop(self):
+        self.feature._run(self, self.feature._stop_vehicle)
+
+    def stop_all(self):
+        """沙盘用它停本车；页面上的「停止全部」走 Feature.stop_all。"""
+        self.stop()
+
+    def close(self):
+        self.feature._run(self, self.feature._close_vehicle)
+        self.sandbox.close()
+
+    def tick(self, st):
+        self.feature._run(self, self.feature._tick_vehicle, st)
+
+    # ---- 页面/沙盘需要的按车接口 ----
+    @property
+    def ctx(self):
+        return self.feature.ctx
+
+    @property
+    def closed(self):
+        return self.feature.closed
+
+    @property
+    def page_active(self):
+        return bool(self.feature.active and self.feature.shows(self))
+
+    @property
+    def map_panel(self):
+        return _PanelProxy(self)
+
+    def config(self):
+        getter = getattr(self.ctx, "config_for", None)
+        return getter(self.vehicle_id) if callable(getter) else self.ctx.cfg
+
+    def task_config(self):
+        return self.config()
+
+    def task_state(self):
+        getter = getattr(self.ctx, "state_for", None)
+        return getter(self.vehicle_id) if callable(getter) else self.ctx.state
+
+    def task_camera(self):
+        getter = getattr(self.ctx, "camera_for", None)
+        if callable(getter):
+            return getter(self.vehicle_id)
+        return getattr(self.ctx.app, "camera", None)
+
+    def car_config(self):
+        return self.config().get("car") or {}
+
+    def motion_in_use_here(self, exclude=None):
+        query = getattr(self.ctx, "motion_in_use", None)
+        if not callable(query):
+            return False
+        try:
+            return query(exclude=exclude or self.feature, vehicle_id=self.vehicle_id)
+        except TypeError:
+            return query(exclude=exclude or self.feature)
+
+    # ---- 实时数据：在会话接收线程里执行，只碰数据容器 ----
+    def accept_scan(self, msg, received_at):
+        if not self.feature.closed:
+            self.monitor.update(msg, received_at)
+
+    def accept_tf(self, msg, received_at):
+        if self.engaged:
+            self.model.accept_tf(msg, received_at)
+
+    def accept_tf_static(self, msg, received_at):
+        if self.engaged:
+            self.model.accept_tf(msg, received_at, static=True)
+
+    def reset_realtime_ros(self):
+        self.monitor.reset()
+
+    def accept_frame(self, timestamp, payload, mode):
+        self._last_frame = timestamp, payload, mode
+
+    # ---- 沙盘工程要的页面方法（都按本车上下文执行） ----
+    def _notice(self, text, error=False):
+        self.feature._run(self, self.feature._notice, text, error)
+
+    def _ready(self):
+        return self.feature._run(self, self.feature._ready)
+
+    def _route_goal_pose(self, ids):
+        return self.feature._run(self, self.feature._route_goal_pose, ids)
+
+    def _install_map(self, bundle, model):
+        return self.feature._run(self, self.feature._install_map, bundle, model)
+
+    def _install_network(self, network, path=None):
+        return self.feature._run(self, self.feature._install_network, network, path)
+
+    def _update_edit_bar(self):
+        return self.feature._run(self, self.feature._update_edit_bar)
+
+    def finish(self):
+        return self.feature._run(self, self.feature.finish)
+
+
+class NavigationFeature(Feature):
+    key = "navigation"
+    title = "沙盘导航 + 实时展示"
+    stop_on_focus_loss = False
+    # 一个连接一套导航实例：切车只是换界面显示，另一台车的导航照常跑。
+    keep_task_on_vehicle_change = True
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.active = self.closed = False
+        # 一车一套导航实例；页面逻辑通过代理访问「正在操作的那台车」。
+        self._nav = self.tasks("navigation", lambda vid: NavigationTask(self, vid))
+        self._shown = None          # 地图面板当前贴着哪台车
+        self._operating = None      # _run() 期间正在被操作的车
+        self._frame_hooks = {}      # vehicle_id -> 按车帧回调
+
+    # ---------- 按车代理 ----------
+    def _task(self, vehicle_id=None):
+        """当前正在操作/显示的车任务；_run() 期间临时切到被操作那台。"""
+        if vehicle_id is None:
+            operating = self.__dict__.get("_operating")
+            if operating is not None:
+                return operating
+            vehicle_id = self.ctx.active_vehicle_id
+        registry = self.__dict__.get("_nav")
+        if registry is None:
+            raise AttributeError("navigation registry 未初始化")
+        return registry.get(vehicle_id)
+
+    def _run(self, task, callback, *args, **kwargs):
+        """在「这台车」的上下文里执行页面逻辑（只在界面线程使用）。"""
+        previous = self.__dict__.get("_operating")
+        self.__dict__["_operating"] = task
+        try:
+            return callback(*args, **kwargs)
+        finally:
+            self.__dict__["_operating"] = previous
+
+    def shows(self, task):
+        """地图面板此刻显示的是不是这台车。"""
+        return task is self.__dict__.get("_shown")
+
+    def paint(self, task, name, *args, **kwargs):
+        """刷新地图面板：只画正在显示那台车，别的车只更新自己的状态。"""
+        panel = self.__dict__.get("map_panel")
+        if name == "set_plan":
+            task.plan_points = list(args[0] or ()) if args else []
+        elif name == "set_initial":
+            task.initial_pose = args[0] if args else None
+        elif name == "set_localization":
+            task.localized = bool(args[0]) if args else False
+            task.localization_detail = args[1] if len(args) > 1 else ""
+        if panel is None or not self.shows(task):
+            return None
+        return getattr(panel, name)(*args, **kwargs)
+
+    def _paint(self, name, *args, **kwargs):
+        """页面逻辑里的绘制请求：落到当前操作那台车。"""
+        return self.paint(self._task(), name, *args, **kwargs)
+
+    def __getattr__(self, name):
+        if name in _NAV_FIELDS:
+            return getattr(self._task(), name)
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        if name in _NAV_FIELDS:
+            setattr(self._task(), name, value)
+            return
+        object.__setattr__(self, name, value)
+
+    @property
+    def task_vehicle_id(self):
+        """这个页面当前操作的那台车；后台 tick 期间是被 tick 的那台。"""
+        return self._task().vehicle_id
+
+    def task_config(self):
+        getter = getattr(self.ctx, "config_for", None)
+        return getter(self.task_vehicle_id) if callable(getter) else self.ctx.cfg
+
+    def task_state(self):
+        getter = getattr(self.ctx, "state_for", None)
+        return getter(self.task_vehicle_id) if callable(getter) else self.ctx.state
+
+    def task_camera(self):
+        getter = getattr(self.ctx, "camera_for", None)
+        if callable(getter):
+            return getter(self.task_vehicle_id)
+        return getattr(self.ctx.app, "camera", None)
+
+    def motion_in_use_here(self, exclude=None):
+        return self.motion_in_use_for(self.task_vehicle_id or None, exclude=exclude)
+
+    def _busy(self):
+        """当前操作那台车是否正在导航（不是「有没有任何一台车在导航」）。"""
+        return self._task().motion_active
 
     @property
     def motion_vehicle_id(self):
         """导航启动时锁定的车，供按车互斥与后台画面租约使用。"""
         return self._motion_target or None
 
-    def _car_identity(self):
-        """当前界面车的身份；必须读 active，不能读被 _motion_target 锁定那台。
+    def _bind_task(self, task):
+        """切车只换视图：把这台车的地图/路网/目标/定位状态贴回面板。"""
+        self.__dict__["_shown"] = task
+        panel = self.__dict__.get("map_panel")
+        if panel is None:
+            return
+        panel.set_model(task.model)
+        panel.set_network(task.network)
+        panel.set_goal(task.goal)
+        panel.set_route(task.route)
+        panel.set_plan(list(task.plan_points or ()))
+        panel.set_start(task.start_pose,
+                        task.start_node.id if task.start_node is not None else None)
+        panel.set_initial(task.initial_pose)
+        panel.set_selection(None)
+        panel.set_localization(task.localized, task.localization_detail)
+        if hasattr(self, "mode"):
+            panel.set_mode(self.mode.get())
+        if task.editor is not None:
+            # 未保存的手工改动不跨车保留，避免把一台车的路网存到另一台的工程。
+            task.editor = None
+            task._edit_selected = None
+        self._update_edit_bar()
 
-        旧实现用 ``self.car_config()``，而它跟着 ``_motion_target`` 走，切车后
-        身份永远不变，``on_vehicle_change`` 也就不触发，于是 SSH 一直连旧车。
-        """
-        getter = getattr(self.ctx, "car_config", None)
-        car = getter() if callable(getter) else self.car_config()
+    def _car_identity(self):
+        """当前操作那台车的身份；地址/接入方式变了就重建它自己的会话。"""
+        car = self.car_config()
         return car.get("profile_id"), car.get("host"), car.get("transport")
 
     def build(self, parent):
@@ -106,7 +370,15 @@ class NavigationFeature(Feature):
         self.map_label = tk.Label(row, text="未导入地图", bg=theme.PANEL, fg=theme.TEXT_DIM,
                                   anchor="w", font=theme.FONT_SMALL)
         self.map_label.pack(side="left", fill="x", expand=True, padx=6)
-        self.sandbox.build(panel)
+        sandbox_bar = tk.Frame(panel, bg=theme.PANEL)
+        sandbox_bar.pack(fill="x")
+        for text, command in (("导入沙盘工程", lambda: self._task().sandbox.import_project()),
+                              ("配准 / 新建工程", lambda: self._task().sandbox.open_registration())):
+            tk.Button(sandbox_bar, text=text, command=command, bg=theme.PANEL_2, fg=theme.ACCENT,
+                      relief="flat", font=theme.FONT_SMALL, padx=7, pady=4).pack(side="left", padx=3, pady=2)
+        self.sandbox_label = tk.Label(sandbox_bar, text=self.sandbox.text, bg=theme.PANEL,
+                                      fg=theme.TEXT_DIM, font=theme.FONT_SMALL, anchor="w")
+        self.sandbox_label.pack(side="left", fill="x", expand=True, padx=6)
         row = tk.Frame(panel, bg=theme.PANEL)
         row.pack(fill="x")
         self.peer = tk.Label(row, text="当前车：%s" % self.car_config()["host"],
@@ -168,11 +440,12 @@ class NavigationFeature(Feature):
         split = ttk.Panedwindow(parent, orient="horizontal")
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose)
-        self.map_panel.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
+        self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
         self.cam = VehicleVideo(split, self.ctx, panel_factory=MappingCamera)
         split.add(self.map_panel, weight=1)
         split.add(self.cam, weight=1)
-        self.ctx.add_frame_listener(self._on_frame)
+        # 建好面板就贴上当前这台车的地图与覆盖层。
+        self._bind_task(self._task())
 
     @staticmethod
     def _button(parent, text, command, color=None):
@@ -192,14 +465,14 @@ class NavigationFeature(Feature):
 
     # -- hand-built road graph ---------------------------------------------------
     def _mode_changed(self):
-        self.map_panel.set_mode(self.mode.get())
+        self._paint("set_mode", self.mode.get())
         if self.mode.get() != "network" and self.editor is not None:
             # Unsaved hand edits are dropped; the saved project stays authoritative.
             self.editor = None
             self._edit_selected = None
-            self.map_panel.set_network(self.network)
-            self.map_panel.set_selection(None)
-            self.map_panel.set_route(())
+            self._paint("set_network", self.network)
+            self._paint("set_selection", None)
+            self._paint("set_route", ())
         self._update_edit_bar()
 
     def _ensure_editor(self):
@@ -229,10 +502,10 @@ class NavigationFeature(Feature):
             self._edit_selected = None
 
     def _refresh_edit_overlay(self):
-        self.map_panel.set_network(self.editor.network())
-        self.map_panel.set_selection(self._edit_selected)
-        self.map_panel.set_route(())
-        self.map_panel.set_plan([])
+        self._paint("set_network", self.editor.network())
+        self._paint("set_selection", self._edit_selected)
+        self._paint("set_route", ())
+        self._paint("set_plan", [])
         self._update_edit_bar()
 
     def _network_click(self, x, y):
@@ -278,7 +551,7 @@ class NavigationFeature(Feature):
                             "重新载入，就能用新路网规划。")
 
     def save_edit_network(self):
-        if self.motion_active:
+        if self._busy():
             return self._notice("请先停止导航，再保存路网。", True)
         editor = self.editor
         if editor is None:
@@ -292,10 +565,10 @@ class NavigationFeature(Feature):
         self.network_path = project.path
         self.route = ()
         self.goal = self.goal_node = None
-        self.map_panel.set_network(self.network)
-        self.map_panel.set_route(())
-        self.map_panel.set_plan([])
-        self.map_panel.set_selection(None)
+        self._paint("set_network", self.network)
+        self._paint("set_route", ())
+        self._paint("set_plan", [])
+        self._paint("set_selection", None)
         self.editor = None
         self._edit_selected = None
         self._update_edit_bar()
@@ -337,11 +610,11 @@ class NavigationFeature(Feature):
                 # 记录写不进去就不再继续开车，但必须把原因留在界面上，
                 # 否则表现成“点开始导航后自己取消”，现场无从判断。
                 self._status_text, self._status_error = "导航记录写入失败，已停止导航：%s" % exc, True
-                self.stop_all()
+                self._stop_vehicle()
 
     def import_map(self, path=None):
         remote = self.session.snapshot() if self.session else {}
-        if self.motion_active or remote.get("running") or remote.get("busy"):
+        if self._busy() or remote.get("running") or remote.get("busy"):
             self._notice("请先停止导航并结束导航服务，再更换地图。", True)
             return False
         if not path:
@@ -352,6 +625,9 @@ class NavigationFeature(Feature):
         self._load_generation += 1
         generation = self._load_generation
         self._loading = True
+        # 线程里不能走按车代理（界面线程可能已经在操作另一台车），
+        # 起线程时就把这台车的队列抓出来。
+        loads = self._loads
         def work():
             try:
                 bundle = load_navigation_map(path)
@@ -361,7 +637,7 @@ class NavigationFeature(Feature):
                 result, error = (bundle, model), None
             except Exception as exc:
                 result, error = None, str(exc)
-            self._loads.put((generation, result, error))
+            loads.put((generation, result, error))
         threading.Thread(target=work, name="navigation-map-import", daemon=True).start()
         self._notice("正在读取地图…")
         return True
@@ -374,12 +650,12 @@ class NavigationFeature(Feature):
         self.start_node = self.goal_node = None
         self.route = ()
         self.model = model
-        self.map_panel.set_model(model)
-        self.map_panel.set_goal(None)
-        self.map_panel.set_plan([])
-        self.map_panel.set_initial(None)
-        self.map_panel.set_network(None)
-        self.map_panel.reset_view()
+        self._paint("set_model", model)
+        self._paint("set_goal", None)
+        self._paint("set_plan", [])
+        self._paint("set_initial", None)
+        self._paint("set_network", None)
+        self._paint("reset_view", )
         self._map_label_text = "%s | %d × %d | %.3f m/格" % (
             bundle.source_path.name, bundle.width, bundle.height, bundle.resolution)
         beside_map = find_road_network(bundle.source_path) if bundle.source_path else None
@@ -399,9 +675,9 @@ class NavigationFeature(Feature):
         self.start_pose = None
         self.start_node = self.goal_node = None
         self.route = ()
-        self.map_panel.set_network(network)
-        self.map_panel.set_route(())
-        self.map_panel.set_plan([])
+        self._paint("set_network", network)
+        self._paint("set_route", ())
+        self._paint("set_plan", [])
         if not network:
             return self._notice("已清除路网。")
         grid = getattr(self.bundle, "grid", None) if self.bundle else None
@@ -413,7 +689,7 @@ class NavigationFeature(Feature):
         self._notice(text, bool(problems))
 
     def import_road_network(self, path=None):
-        if self._loading or self.motion_active:
+        if self._loading or self._busy():
             return self._notice("请等待地图导入或停车完成，再载入路网。", True)
         if not self.bundle:
             return self._notice("请先导入地图，再导入路网。", True)
@@ -461,8 +737,8 @@ class NavigationFeature(Feature):
             return False
         if self.start_node is None or self.goal_node is None:
             self.route = ()
-            self.map_panel.set_route(())
-            self.map_panel.set_plan([])
+            self._paint("set_route", ())
+            self._paint("set_plan", [])
             self._planned_goal = None
             if self.start_node is not None:
                 self._notice("起点：节点 %d；再点一个目标节点即可推演路径。" % self.start_node.id)
@@ -474,24 +750,24 @@ class NavigationFeature(Feature):
             points = self.network.dense_path(ids)
         except ValueError as exc:
             self.route = ()
-            self.map_panel.set_route(())
-            self.map_panel.set_plan([])
+            self._paint("set_route", ())
+            self._paint("set_plan", [])
             self._notice("路网推演失败：%s" % exc, True)
             return False
         self.route = ids
         self.goal = self._route_goal_pose(ids)
         self.goal_node = self.network.node(ids[-1])
         self._planned_goal = None
-        self.map_panel.set_goal(self.goal)
-        self.map_panel.set_route(ids)
-        self.map_panel.set_plan(points)
+        self._paint("set_goal", self.goal)
+        self._paint("set_route", ids)
+        self._paint("set_plan", points)
         self._notice("路网路径：%s；%.2f m / %d 个插值点。%s" % (
             " → ".join(str(node_id) for node_id in ids), self.network.path_length(ids), len(points),
             "旧路网仅作预览；实车沿道路行驶请先配准并导入沙盘工程。"))
         return True
 
     def connect(self):
-        if self._loading or self.motion_active or self.motion_in_use_here():
+        if self._loading or self._busy() or self.motion_in_use_here():
             self._notice("请等待地图导入或停车完成，并停止其他运动后再连接。", True)
             return
         self.disconnect()
@@ -516,10 +792,10 @@ class NavigationFeature(Feature):
     def _reset_pose(self):
         self.model.reset(keep_map=True)
         if hasattr(self, "map_panel"):
-            self.map_panel.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
+            self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
 
     def disconnect(self):
-        self.stop_all()
+        self._stop_vehicle()
         if self.session:
             retired = self.session
             # 旧会话不能只关连接：Nav2 目标仍在车端跑，必须显式撤销并停车，
@@ -533,7 +809,7 @@ class NavigationFeature(Feature):
         self._last_frame = None
         self._reset_pose()
         self.monitor.reset()
-        if not self.motion_active:
+        if not self._busy():
             self._finish_record()
 
     def start(self):
@@ -543,7 +819,7 @@ class NavigationFeature(Feature):
             return self._notice("请先导入地图。", True)
         if not remote.get("connected") or not st.get("ws_connected"):
             return self._notice("请先连接 ROS 和导航服务。", True)
-        if remote.get("running") or self.motion_active or self.motion_in_use_here():
+        if remote.get("running") or self._busy() or self.motion_in_use_here():
             return self._notice("请先停止其他运动；导航服务已启动时请先结束服务。", True)
         if not st.get("cam_connected"):
             return self._notice("请等待实时画面恢复，以便直接在电脑记录导航。", True)
@@ -566,7 +842,8 @@ class NavigationFeature(Feature):
             self._notice(str(exc), True)
 
     def finish(self):
-        target = self._motion_target
+        # 没连过导航服务时也按这台车发零速，绝不能落到当前选中的另一台车。
+        target = self._motion_target or self.task_vehicle_id
         self.engaged = False
         self._navigate_after_plan = None
         if self.session:
@@ -576,7 +853,7 @@ class NavigationFeature(Feature):
         self._notice("已请求结束导航服务，等待车端确认停止。")
 
     def select_pose(self, mode, x, y, yaw):
-        if self.motion_active:
+        if self._busy():
             return self._notice("请先停止当前导航，再修改目标或定位。", True)
         if mode == "network":
             return self._network_click(float(x), float(y))
@@ -589,7 +866,7 @@ class NavigationFeature(Feature):
                 return
             pose = (float(node.x), float(node.y), 0. if node.yaw is None else float(node.yaw))
             self.start_pose, self.start_node = pose, node
-            self.map_panel.set_start(pose, node.id)
+            self._paint("set_start", pose, node.id)
             self._preview_route()
             return
         if mode == "initial":
@@ -598,8 +875,8 @@ class NavigationFeature(Feature):
                 return self._notice("先启动导航定位，并停止其他运动，再标定当前位置。", True)
             if self.session.submit("initial_pose", *pose):
                 self._reset_pose()
-                self.map_panel.set_initial(pose)
-                self.map_panel.set_plan([])
+                self._paint("set_initial", pose)
+                self._paint("set_plan", [])
                 self._notice("已发送当前位置和朝向，等待雷达定位确认。")
         else:
             if self.network is not None:
@@ -608,7 +885,7 @@ class NavigationFeature(Feature):
                     return
                 self.goal_node = node
                 if self.start_node is None:
-                    self.map_panel.set_goal((node.x, node.y,
+                    self._paint("set_goal", (node.x, node.y,
                                              0. if node.yaw is None else float(node.yaw)))
                     if self.sandbox.project:
                         self.sandbox.plan()
@@ -616,14 +893,14 @@ class NavigationFeature(Feature):
                     self._notice("目标：节点 %d；再点一个标记起点节点即可推演路网路径。" % node.id)
                     return
                 self.route = ()
-                self.map_panel.set_plan([])
+                self._paint("set_plan", [])
                 self._preview_route()
                 return
             self.goal_node = None
             self.goal = pose
             self._planned_goal = None
-            self.map_panel.set_goal(pose)
-            self.map_panel.set_plan([])
+            self._paint("set_goal", pose)
+            self._paint("set_plan", [])
             self._notice("目标：%.2f, %.2f m / %.0f°；可预览路径或点击开始导航。" %
                          (pose[0], pose[1], math.degrees(pose[2])))
             if self._ready():
@@ -664,7 +941,7 @@ class NavigationFeature(Feature):
     def plan(self):
         if self.sandbox.project is not None:
             return self.sandbox.plan(preview_start=self.start_pose)
-        if not self.goal or not self._ready() or self.motion_active:
+        if not self.goal or not self._ready() or self._busy():
             self._notice("规划未就绪：请先导入地图、启动服务、确认定位并标记空闲目标。", True)
             return False
         if self.route:
@@ -686,26 +963,39 @@ class NavigationFeature(Feature):
         self._navigate_after_plan = self.goal
         return True
 
-    def stop_all(self):
+    def _stop_vehicle(self):
+        """只停「当前操作那台车」的导航；别的车的导航继续。"""
         self.sandbox.stop()
         self._navigate_after_plan = None
         self._stop_requested = True
         if self.session:
             self.session.request_cancel()
-        self.ctx.stop_base(self._motion_target)
+        self.ctx.stop_base(self._motion_target or self.task_vehicle_id)
+
+    def stop_all(self):
+        """停所有车的导航（顶部「停止全部」、关闭程序）。"""
+        super().stop_all()
 
     def ros_subscriptions(self):
         return {"/tf": 100, "/tf_static": 0, "/scan_raw": 100}
 
-    def realtime_ros_handlers(self):
-        return {"/scan_raw": self._accept_scan}
+    def realtime_ros_handlers_for(self, vehicle_id):
+        """每台车自己的实时回调：雷达与 TF 都必须进各自的实例。"""
+        task = self.__dict__["_nav"].get(vehicle_id)
+        return {"/scan_raw": task.accept_scan,
+                "/tf": task.accept_tf,
+                "/tf_static": task.accept_tf_static}
 
-    def _accept_scan(self, msg, received_at):
-        if not self.closed:
-            self.monitor.update(msg, received_at)
+    def reset_realtime_ros_for(self, vehicle_id):
+        task = self.__dict__["_nav"].get(vehicle_id)
+        return task.reset_realtime_ros
+
+    def realtime_ros_handlers(self):
+        # active 会话已由 realtime_ros_handlers_for 覆盖，避免同一帧处理两次。
+        return {}
 
     def reset_realtime_ros(self):
-        self.monitor.reset()
+        return None
 
     def on_ros_message(self, topic, msg, received_at):
         if self.closed or not self.engaged:
@@ -722,20 +1012,25 @@ class NavigationFeature(Feature):
         self.active = False
 
     def on_vehicle_change(self):
-        self.disconnect()
-        self.goal = None
-        self.map_panel.set_goal(None)
-        self.map_panel.set_plan([])
-        self.map_panel.set_initial(None)
-        self._identity = self._car_identity()
+        """切车只换界面：另一台车的导航实例继续跑，不在这里断开。"""
+        self._bind_task(self._task())
 
     def on_background_tick(self, st):
+        """每台车按自己的状态各 tick 一次；界面只显示当前那台。"""
+        if self.closed:
+            return
+        self._ensure_frames()
+        for _vid, task in list(self.__dict__["_nav"].items()):
+            task.tick(self.ctx.state_for(task.vehicle_id).snapshot())
+
+    def _tick_vehicle(self, st):
+        """一台车的导航心跳：只在 _run() 的上下文里执行。"""
         if self.closed:
             return
         self._retired_sessions = [session for session in self._retired_sessions
                                   if session.snapshot().get("busy") or session.snapshot().get("motion_active")]
         if self._identity != self._car_identity():
-            self.on_vehicle_change()
+            self._vehicle_replaced()
         connected = bool(st.get("ws_connected"))
         if self._was_connected and not connected:
             self.disconnect()
@@ -761,23 +1056,38 @@ class NavigationFeature(Feature):
             self.finish()
             self._finish_record()
             self._notice("摄像头连接已更换，已结束本次导航；请等待新画面后重新启动定位。", True)
-        if self.motion_active and not self._stop_requested and not self._ready():
-            self.stop_all()
+        if self._busy() and not self._stop_requested and not self._ready():
+            self._stop_vehicle()
             self._notice("定位、雷达、画面或运动许可失效，已请求取消导航。", True)
         remote = self.session.snapshot() if self.session else {}
-        status = dict(navigation_running=self.motion_active,
+        status = dict(navigation_running=self._busy(),
                       navigation_status=remote.get("goal_state", "未启动") if self.engaged else "未启动")
         st.update(status)
         self.task_state().update(**status)
         if self._record and (not self.engaged and not remote.get("busy") and not remote.get("running")):
             self._finish_record()
 
+    def _vehicle_replaced(self):
+        """这台车的地址/接入方式变了：只结束它自己的导航会话。"""
+        self._identity = self._car_identity()
+        self.disconnect()
+        self.goal = None
+        self._paint("set_goal", None)
+        self._paint("set_plan", [])
+        self._paint("set_initial", None)
+        self._notice("车辆连接已更换，这台车的导航已断开；请重新连接。", True)
+
+    def _close_vehicle(self):
+        """关闭一台车的导航：撤销车端目标并收尾录像。"""
+        self.disconnect()
+        self._finish_record()
+
     def _show_ready_hint(self):
         """Explain why the start button is grey, so the page never fails silently."""
         label = getattr(self, "ready_label", None)
         if label is None:
             return
-        if self.motion_active:
+        if self._busy():
             text = ""
         elif self.goal is None:
             text = "开始导航不可用：先在路网上标记一个目标。"
@@ -797,12 +1107,12 @@ class NavigationFeature(Feature):
                 # session: the user only needs to click again once AMCL is up.
                 self._notice("标定位置未提交：%s；请稍候再点一次“标定当前位置 / 朝向”。" % error, True)
                 return
-            self.stop_all()
+            self._stop_vehicle()
             self._notice("%s 失败：%s" % (op, error), True)
             if op in ("start", "connect", "status"):
                 self.engaged = False
                 self.model.clear_map_pose()
-                self.map_panel.set_localization(False, "定位服务未启动或连接失效，请查看上方状态")
+                self._paint("set_localization", False, "定位服务未启动或连接失效，请查看上方状态")
             return
         if self._record:
             paths = result.get("temporary_paths") or result.get("remote_files") or []
@@ -814,7 +1124,7 @@ class NavigationFeature(Feature):
                     for path in paths:
                         self.ctx.log("车端导航临时文件：" + path)
                 except OSError:
-                    self.stop_all()
+                    self._stop_vehicle()
         if op == "start":
             self.engaged = bool(result.get("running"))
             self._stop_requested = False
@@ -826,7 +1136,7 @@ class NavigationFeature(Feature):
             if target is None or tuple(target) != self.goal:
                 return
             path = result.get("path", [])
-            self.map_panel.set_plan(path)
+            self._paint("set_plan", path)
             self._planned_goal = self.goal if path else None
             pending, self._navigate_after_plan = self._navigate_after_plan, None
             self._notice("路径已规划，长度约 %.2f m。" % float(result.get("length", 0)))
@@ -848,13 +1158,13 @@ class NavigationFeature(Feature):
             self._notice("导航服务已停止；需手动重新启动定位。", True)
         if result.get("connected") is False:
             self.engaged = False
-            self.stop_all()
+            self._stop_vehicle()
         if op in ("start", "status", "initial_pose", "stop"):
             self._accept_navigation_pose(event)
         if op == "status":
             self.sandbox.on_status(result)
-        if "path" in result and op == "status" and (self.motion_active or self._planned_goal == self.goal):
-            self.map_panel.set_plan(result["path"])
+        if "path" in result and op == "status" and (self._busy() or self._planned_goal == self.goal):
+            self._paint("set_plan", result["path"])
         phase = result.get("goal_state")
         if phase and phase != self._last_goal_state:
             self._last_goal_state = phase
@@ -887,30 +1197,46 @@ class NavigationFeature(Feature):
         except (TypeError, ValueError, OverflowError):
             accepted = False
         if accepted:
-            self.map_panel.set_localization(True)
+            self._paint("set_localization", True)
         else:
             self.model.clear_map_pose()
             detail = "请启动导航定位，并标定实际位置与朝向" if not self.engaged else "等待雷达确认定位；标定点不是实时位置"
-            self.map_panel.set_localization(False, detail)
+            self._paint("set_localization", False, detail)
 
     def on_tick(self, st):
         if self.closed:
             return
+        task = self._task()
+        if not self.shows(task):
+            self._bind_task(task)
         width = max(300, self.parent.winfo_width() - 30)
         self.hint.config(wraplength=width)
         self.status.config(text=self._status_text, fg=theme.ERR if self._status_error else theme.ACCENT,
                            wraplength=width)
         self.map_label.config(text=self._map_label_text)
-        self.peer.config(text="当前车：%s" % self.car_config()["host"])
-        self.sandbox.on_tick()
-        self.btn_import.config(state="disabled" if self._loading or self.engaged or self.motion_active else "normal")
-        self.btn_navigate.config(state="normal" if self.goal and self._ready() and not self.motion_active else "disabled")
+        self.peer.config(text="当前车：%s" % self.car_config().get("host", ""))
+        if hasattr(self, "sandbox_label"):
+            self.sandbox_label.config(text=self.sandbox.text)
+        self.btn_import.config(state="disabled" if self._loading or self.engaged or self._busy() else "normal")
+        self.btn_navigate.config(state="normal" if self.goal and self._ready() and not self._busy() else "disabled")
         self._show_ready_hint()
         self.map_panel.on_tick(st)
         self.cam.on_tick(st)
 
-    def _on_frame(self, timestamp, payload, mode):
-        self._last_frame = timestamp, payload, mode
+    def _ensure_frames(self):
+        """每台车一条按车帧通道；导航录像的关键帧必须来自它自己那台车。"""
+        app = getattr(self.ctx, "app", None)
+        registry = getattr(app, "registry", None)
+        adder = getattr(app, "add_session_frame_listener", None)
+        if registry is None or not callable(adder):
+            return
+        for session in registry.all():
+            if session.id in self._frame_hooks:
+                continue
+            task = self.__dict__["_nav"].get(session.id)
+            cb = task.accept_frame
+            adder(session.id, cb)
+            self._frame_hooks[session.id] = cb
 
     def _start_record(self):
         self._finish_record()
@@ -925,7 +1251,7 @@ class NavigationFeature(Feature):
             try:
                 self._record.frame(label, self._last_frame)
             except OSError:
-                self.stop_all()
+                self._stop_vehicle()
 
     def _finish_record(self):
         record, self._record = self._record, None
@@ -942,9 +1268,13 @@ class NavigationFeature(Feature):
 
     def on_close(self):
         self.closed = True
-        self.sandbox.close()
-        self._load_generation += 1
-        self.disconnect()
-        self._finish_record()
+        app = getattr(self.ctx, "app", None)
+        remover = getattr(app, "remove_session_frame_listener", None)
+        if callable(remover):
+            for vehicle_id, callback in list(self._frame_hooks.items()):
+                remover(vehicle_id, callback)
+        self._frame_hooks.clear()
+        for _vid, task in list(self.__dict__["_nav"].items()):
+            task.close()
         self.map_panel.on_close()
         self.cam.on_close()

@@ -296,14 +296,24 @@ class TrackingPickControls:
 
 修完之后：切走被控车，追踪任务继续用**自己那台车**的帧跑完，既不会停，也不会走错画面。
 
-### 5.2 导航的 UI（切车后显示哪台车的地图）
+### 5.2 导航：两台车各跑一套实例，切车只换界面
 
-`NavigationTask` 持有自己的 `MapModel` / `goal` / `record` / `sandbox`；页面在 `on_tick` 里只画 `tasks.get(active).snapshot()`。
+没有「旧车/新车」，也没有「后台车」：每台连接各有一套 `NavigationTask`
+（`MapModel` / `NavigationSession` / 路网 / `goal` / `record` / `sandbox`），
+平行存活。
 
-- 切车：UI 切到新车任务（可能是空地图），**其它车的任务不 disconnect**；
-- 顶栏/状态条显示「1 号车导航中」；
-- `stop_current` 只停 UI 当前车，`stop_all` 停全部；
-- 这是 2.2b 的内容，和本次 registry 一起做才完整。
+- 切车：`on_tick` 把 `tasks.get(active)` 的地图、路网、目标、定位状态重新贴到
+  面板上（`_bind_task`）；**不 disconnect 另一台**，它的 Nav2 目标照常在车端执行。
+- 页面放不下两台车的信息就不显示另一台——不额外加顶栏提示。
+- 每台车自己的 `/tf`、`/tf_static`、`/scan_raw` 实时回调 + 功能订阅，后台车的
+  定位、雷达与自动重规划才成立（`realtime_ros_handlers_for` /
+  `_apply_feature_subscriptions` 逐会话）。
+- 导航录像的关键帧也走按车帧通道，不会把当前车的画面写进另一台的记录。
+- `stop_current`（页面「停止导航」）只停界面这台，`stop_all`（顶部「停止全部」、
+  关闭程序）停全部。
+
+> 已实现（提交 `navigation per-vehicle`）。`_NAV_FIELDS` 代理让页面逻辑保持原样，
+> 只在 `_run(task)` 期间把 `self.model/session/goal/...` 解析到被操作那台车。
 
 ---
 

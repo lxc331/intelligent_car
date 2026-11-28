@@ -96,6 +96,8 @@ class App:
         # 已给活跃会话注册过功能订阅/实时回调的标记：(id, generation)
         self._wired_key = None
         self._subscribed_key = None
+        # 每台会话各自的功能订阅标记：后台车也要有自己的 /tf、/scan_raw。
+        self._subscribed_keys = {}
         self._active_was_connected = False
         # Tk 回调里的异常默认只打到控制台；run.bat 窗口被挡住时看起来就是
         # “点了没反应”。统一转进日志面板，现场才能看到原因。
@@ -380,6 +382,13 @@ class App:
             return
         self._post(self._on_ros_message, topic, msg, received_at)
 
+    def _subscribed_keys_marker(self):
+        """每台会话的功能订阅标记；App.__new__ 骨架也要能跑 tick。"""
+        keys = getattr(self, "_subscribed_keys", None)
+        if keys is None:
+            keys = self._subscribed_keys = {}
+        return keys
+
     def _wire_active(self):
         """把所有会话的实时回调绑定到各自的数据容器。
 
@@ -592,6 +601,7 @@ class App:
         # 不闪「雷达不可用」。真正断线仍由 set_connected(False) 清空。
         self._wired_key = None
         self._subscribed_key = None
+        self._subscribed_keys_marker().clear()
         self._wire_active()
         self._sync_active_config(session)
         self._connection_notice = None
@@ -721,15 +731,26 @@ class App:
                 cam_fps=camera.fps() if fresh else 0,
                 cam_size=camera.size if fresh else None)
 
-        # 3) 当前车的实时回调与功能订阅（切车或重连后各做一次）
+        # 3) 每台车的功能订阅：一个连接一套订阅，后台车的导航/雷达才能继续。
+        #    实时回调由 _wire_active() 按会话绑定，这里只补话题订阅。
         self._wire_active()
+        subscribed = self._subscribed_keys_marker()
+        for session in self.registry.all():
+            if not session.connected:
+                subscribed.pop(session.id, None)
+                continue
+            key = (session.id, session.generation)
+            if key == subscribed.get(session.id):
+                continue
+            subscribed[session.id] = key
+            self._apply_feature_subscriptions(session)
         if active is not None:
             key = (active.id, active.generation)
-            if active.connected and key != self._subscribed_key:
-                self._subscribed_key = key
-                self._apply_feature_subscriptions(active)
-                self._request_nodes()
-            elif not active.connected:
+            if active.connected:
+                if key != self._subscribed_key:
+                    self._subscribed_key = key
+                    self._request_nodes()
+            else:
                 self._subscribed_key = None
             if not active.connected and self._active_was_connected:
                 for feature in self.features:

@@ -376,20 +376,12 @@ class NavigationPerVehicleTests(unittest.TestCase):
     @staticmethod
     def make_feature(app):
         from carapp.features.navigation import NavigationFeature
-        feature = NavigationFeature.__new__(NavigationFeature)
-        feature.ctx = app.ctx
-        feature._motion_target = ID_A
-        feature._retired_sessions = []
-        feature.engaged = False
-        feature._last_frame = None
-        feature._record = None
-        feature._navigate_after_plan = None
-        feature._status_text = ""
-        feature._status_error = False
-        feature.monitor = LaserMonitor()
-        feature._reset_pose = lambda: None
-        feature.sandbox = Mock(motion_active=False)
-        feature.stop_all = Mock()
+        feature = NavigationFeature(app.ctx)
+        task = feature._task(ID_A)
+        task._motion_target = ID_A
+        task.monitor = LaserMonitor()
+        task._reset_pose = lambda: None
+        task.sandbox = Mock(motion_active=False)
         return feature
 
     def test_identity_follows_active_vehicle_not_motion_target(self):
@@ -407,7 +399,8 @@ class NavigationPerVehicleTests(unittest.TestCase):
         session = Mock()
         feature.session = session
         feature.disconnect()
-        session.request_cancel.assert_called_once_with(stop=True)
+        # 先停本车运动，再显式撤销旧 Nav2 目标（否则从本页再也停不掉旧车）。
+        session.request_cancel.assert_any_call(stop=True)
         session.close_async.assert_called_once()
         self.assertIn(session, feature._retired_sessions)
         self.assertEqual(feature._motion_target, "")

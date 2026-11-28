@@ -14,6 +14,8 @@ from carapp.features.base import AppContext
 from carapp.features.navigation import NavigationFeature
 from carapp.model.state import CarState
 
+ID_A, ID_B = DEFAULTS["cars"][0]["id"], DEFAULTS["cars"][1]["id"]
+
 
 class Session:
     def __init__(self):
@@ -248,12 +250,14 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertIsNotNone(model.snapshot()["grid"])
 
     def test_scan_has_only_realtime_data_route_and_resets_on_session_change(self):
-        self.assertIn("/scan_raw", self.feature.realtime_ros_handlers())
+        vehicle_id = self.feature.ctx.active_vehicle_id
+        handlers = self.feature.realtime_ros_handlers_for(vehicle_id)
+        self.assertIn("/scan_raw", handlers)
         self.feature.monitor.update = Mock()
-        self.feature.realtime_ros_handlers()["/scan_raw"]({"ranges": []}, 12.)
+        handlers["/scan_raw"]({"ranges": []}, 12.)
         self.feature.monitor.update.assert_called_once_with({"ranges": []}, 12.)
         self.feature.monitor.reset = Mock()
-        self.feature.reset_realtime_ros()
+        self.feature.reset_realtime_ros_for(vehicle_id)()
         self.feature.monitor.reset.assert_called_once_with()
 
     def test_disconnected_session_keeps_motion_ownership_until_async_stop_finishes(self):
@@ -334,6 +338,122 @@ class NavigationFeatureTests(unittest.TestCase):
         path = Path(directory) / "road_network.yaml"
         path.write_text(document, encoding="utf-8")
         return path
+
+
+class FleetSession:
+    """一台车的最小会话：状态、相机、配置视图。"""
+
+    def __init__(self, vehicle_id, cfg):
+        self.id = vehicle_id
+        self.state = CarState()
+        self.state.update(ws_connected=True, cam_connected=True)
+        self.camera = types.SimpleNamespace(recording=True)
+        self.config = cfg
+        self.bridge = types.SimpleNamespace(connected=True,
+                                            publish=lambda topic, message: True)
+
+    def stop_base(self):
+        pass
+
+
+class FleetRegistry:
+    def __init__(self, sessions):
+        self._sessions = {session.id: session for session in sessions}
+        self.active_id = sessions[0].id
+
+    @property
+    def active(self):
+        return self._sessions.get(self.active_id)
+
+    def get(self, vehicle_id):
+        return self._sessions.get(vehicle_id)
+
+    def all(self):
+        return list(self._sessions.values())
+
+
+class NavigationPerVehicleTests(unittest.TestCase):
+    """两车两套导航实例：切车只换界面，另一台的会话与目标不受影响。"""
+
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        cfg = copy.deepcopy(DEFAULTS)
+        self.ctx = AppContext(types.SimpleNamespace(
+            cfg=cfg, root=self.root, features=[], frame_listeners=[],
+            camera=object(), state=CarState(),
+            bridge=types.SimpleNamespace(connected=True, publish=lambda topic, message: True),
+            log=lambda message: None, _connection_generation=1,
+            add_session_frame_listener=lambda vehicle_id, cb: None,
+            remove_session_frame_listener=lambda vehicle_id, cb: None))
+        self.sessions = {vid: FleetSession(vid, cfg) for vid in (ID_A, ID_B)}
+        self.registry = FleetRegistry([self.sessions[ID_A], self.sessions[ID_B]])
+        self.ctx.app.registry = self.registry
+        self.feature = NavigationFeature(self.ctx)
+        with patch("carapp.features.navigation.VehicleVideo", Preview), \
+                patch("carapp.features.navigation.local_password", return_value=""):
+            self.feature.build(self.root)
+        self.ctx.app.features = [self.feature]
+        self.addCleanup(self._close)
+
+    def _close(self):
+        self.feature.on_close()
+        self.root.destroy()
+
+    def switch(self, vehicle_id):
+        self.registry.active_id = vehicle_id
+        self.feature.on_background_tick(self.sessions[vehicle_id].state.snapshot())
+        self.feature.on_tick(self.sessions[vehicle_id].state.snapshot())
+
+    def attach(self, vehicle_id):
+        session = Session()
+        session.state["motion_active"] = True
+        task = self.feature._task(vehicle_id)
+        task.session = session
+        task.engaged = True
+        task.monitor.snapshot = Mock(return_value=dict(error="", received_at=time.monotonic()))
+        task._record = types.SimpleNamespace(camera=task.task_camera(), event=Mock(),
+                                            frame=Mock(), finish=Mock())
+        return task, session
+
+    def test_each_vehicle_gets_its_own_instance(self):
+        a = self.feature._task(ID_A)
+        b = self.feature._task(ID_B)
+        self.assertIsNot(a, b)
+        self.assertIsNot(a.model, b.model)
+        self.assertIsNot(a.sandbox, b.sandbox)
+        a.goal = (.5, .5, 0.)
+        self.assertIsNone(b.goal, "目标不能跟着切车跑")
+
+    def test_switching_vehicle_only_swaps_the_view(self):
+        a = self.feature._task(ID_A)
+        a.goal = (.5, .6, .1)
+        b = self.feature._task(ID_B)
+        self.switch(ID_B)
+        self.assertIsNone(self.feature.goal)
+        self.assertIs(self.feature.model, b.model)
+        self.assertIs(self.feature.map_panel.model, b.model)
+        self.switch(ID_A)
+        self.assertEqual(self.feature.goal, a.goal)
+        self.assertIs(self.feature.map_panel.model, a.model)
+
+    def test_stopping_one_vehicle_leaves_the_other_navigating(self):
+        a, session_a = self.attach(ID_A)
+        b, session_b = self.attach(ID_B)
+        self.switch(ID_B)
+        b.stop()
+        self.assertTrue(session_b.cancels)
+        self.assertEqual(session_a.cancels, [], "只停 2 号车，1 号车继续导航")
+        self.feature.stop_all()
+        self.assertTrue(session_a.cancels, "停止全部要停到每一台")
+        self.assertTrue(session_b.cancels)
+
+    def test_background_tick_keeps_the_other_vehicle_connected(self):
+        a, session_a = self.attach(ID_A)
+        self.switch(ID_B)
+        self.feature.on_background_tick(self.sessions[ID_B].state.snapshot())
+        self.assertFalse(session_a.closed, "切车不能断开 1 号车的导航会话")
+        self.assertIs(self.feature._task(ID_A).session, session_a)
 
 
 if __name__ == "__main__":

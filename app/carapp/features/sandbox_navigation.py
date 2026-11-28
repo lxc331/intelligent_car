@@ -23,6 +23,10 @@ class SandboxNavigation:
         self._launch=False;self._running=False;self._blocked=set();self._retries=0
         self._resend_at=-1e9;self._resend_count=0;self._resend_told=False
         cfg=getattr(getattr(feature,'ctx',None),'cfg',None)
+        getter=getattr(feature,'task_config',None)
+        if callable(getter):
+            # 逐车阈值（窄道/避障）必须用这台车自己的标定，不能用全局默认。
+            cfg=getter() or cfg
         self.policy=AvoidancePolicy(AvoidanceSettings.from_config(avoid_settings(cfg)))
         self.text='沙盘道路模式：先配准并保存工程；旧路网仅作离线推演。'
 
@@ -34,14 +38,6 @@ class SandboxNavigation:
     @property
     def motion_active(self):return self._launch or self._running
 
-    def build(self,parent):
-        bar=tk.Frame(parent,bg=theme.PANEL);bar.pack(fill='x')
-        for text,command in [('导入沙盘工程',self.import_project),('配准 / 新建工程',self.open_registration)]:
-            tk.Button(bar,text=text,command=command,bg=theme.PANEL_2,fg=theme.ACCENT,relief='flat',
-                font=theme.FONT_SMALL,padx=7,pady=4).pack(side='left',padx=3,pady=2)
-        self.label=tk.Label(bar,text=self.text,bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL,anchor='w')
-        self.label.pack(side='left',fill='x',expand=True,padx=6)
-
     def can_change(self):
         f=self.feature;remote=f.session.snapshot() if f.session else {}
         return not f.closed and not f.motion_active and not remote.get('running') and not remote.get('busy')
@@ -50,7 +46,7 @@ class SandboxNavigation:
         if not self.can_change():return self.feature._notice('请先结束导航服务再配准工程。',True)
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
         source=getattr(self.feature.bundle,'source_path',None)
-        self.dialog=SandboxRegistration(self.feature.ctx.root,self.install,source,self.can_change,lambda:self.feature.active)
+        self.dialog=SandboxRegistration(self.feature.ctx.root,self.install,source,self.can_change,lambda:getattr(self.feature,'page_active',True))
 
     def import_project(self,path=None):
         if not self.can_change():return self.feature._notice('请先结束导航服务再导入工程。',True)
@@ -238,8 +234,6 @@ class SandboxNavigation:
                 else:
                     if self.policy.state=='rerouting':self.policy.rerouted(False,time.monotonic())
                     f._notice('路径未提交，请等待停车/服务操作完成后重试。',True)
-
-    def on_tick(self):self.label.config(text=self.text)
 
     def close(self):
         self.stop()
