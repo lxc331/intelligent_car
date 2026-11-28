@@ -12,10 +12,45 @@ from carapp.config import save_preferences
 from carapp.core.cruise import CruisePolicy, CruiseRunner, CruiseSettings
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vendor_lidar import split_scan
+from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.ui import theme
 from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.speedpicker import SpeedPicker
+
+
+class CruiseTask(VehicleTask):
+    """一台车的巡航任务：独立 runner + 录像状态。"""
+
+    def __init__(self, feature, vehicle_id):
+        self.feature = feature
+        self.ctx = feature.ctx
+        self.vehicle_id = vehicle_id
+        self.runner = CruiseRunner(
+            self.ctx, feature.monitor,
+            lambda text: feature._notify(vehicle_id, text),
+            monitor_for=feature.monitor_for)
+        # 录像、事件、关键帧按车分开，两台车同时巡航不会互相覆盖。
+        self.record = dict(dir=None, camera=None, settings=None, owns=False,
+                           events=[], pending=[])
+        cfg = self.ctx.cfg.get("cruise", {})
+        try:
+            self.runner.configure(CruiseSettings(
+                detection_distance=float(cfg.get("detection_distance", .60)),
+                speed=float(cfg.get("speed", .06)),
+                mode=cfg.get("mode", "avoid"),
+                scan_angle=float(cfg.get("scan_angle", 90.)),
+                lidar_type=cfg.get("lidar_type", "standard")))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            pass
+
+    def active(self):
+        return self.runner.running or bool(
+            self.runner.thread and self.runner.thread.is_alive())
+
+    def stop(self):
+        self.runner.stop()
+        self.feature._finish_record(self.vehicle_id)
 
 
 class CruiseFeature(Feature):
@@ -36,11 +71,9 @@ class CruiseFeature(Feature):
         self.active = False
         self.monitor = LaserMonitor()          # 界面显示：当前 active 车的雷达
         self._monitors = {}                    # 后台任务：按会话各自的雷达
-        # 每台车一个巡航器 + 一份录像状态。旧实现只有一个 runner：1 号车在跑
-        # 时切到 2 号车，2 号车的「启动巡航」会被这个 runner.running 静默挡住，
-        # 「停止巡航」也只停 1 号车。分桶后各车独立启停、互不覆盖。
-        self._runners = {}
-        self._records = {}
+        # 一个连接一个 CruiseTask（见 CruiseTask）：1 号车在跑时切到 2 号车，
+        # 2 号车仍能独立启动/停止，互不覆盖。
+        self._cruise = self.tasks("cruise", lambda vid: CruiseTask(self, vid))
         self.record_lock = threading.RLock()
 
     # ---------- 按车的巡航器与录像状态 ----------
@@ -50,37 +83,12 @@ class CruiseFeature(Feature):
         return self.runner_for(self.ctx.active_vehicle_id)
 
     def runner_for(self, vehicle_id):
-        """按车取巡航器；首次使用时按配置创建，之后一直复用。"""
-        vid = vehicle_id or self.ctx.active_vehicle_id or ""
-        runner = self._runners.get(vid)
-        if runner is not None:
-            return runner
-        runner = CruiseRunner(
-            self.ctx, self.monitor,
-            lambda text, target=vid: self._notify(target, text),
-            monitor_for=self.monitor_for)
-        cfg = self.ctx.cfg.get("cruise", {})
-        try:
-            runner.configure(CruiseSettings(
-                detection_distance=float(cfg.get("detection_distance", .60)),
-                speed=float(cfg.get("speed", .06)),
-                mode=cfg.get("mode", "avoid"),
-                scan_angle=float(cfg.get("scan_angle", 90.)),
-                lidar_type=cfg.get("lidar_type", "standard")))
-        except (ValueError, TypeError, KeyError, AttributeError):
-            pass
-        self._runners[vid] = runner
-        return runner
+        """按车取巡航器；首次使用时由 registry 创建，之后一直复用。"""
+        return self._cruise.get(vehicle_id).runner
 
     def _record_for(self, vehicle_id):
-        """按车取录像状态；没有就开始一份空的。"""
-        vid = vehicle_id or self.ctx.active_vehicle_id or ""
-        record = self._records.get(vid)
-        if record is None:
-            record = dict(dir=None, camera=None, settings=None, owns=False,
-                          events=[], pending=[])
-            self._records[vid] = record
-        return record
+        """按车取录像状态。"""
+        return self._cruise.get(vehicle_id).record
 
     def monitor_for(self, vehicle_id):
         """返回该会话专属的 LaserMonitor；切车后旧任务仍读自己那份。"""
@@ -93,12 +101,6 @@ class CruiseFeature(Feature):
         return {"/scan_raw": self.monitor_for(vehicle_id).update}
 
     @property
-    def motion_vehicle_ids(self):
-        """所有正在巡航的车；同一页面可以同时跑多台车。"""
-        return {vid for vid, runner in list(self._runners.items())
-                if runner.running or (runner.thread and runner.thread.is_alive())}
-
-    @property
     def motion_vehicle_id(self):
         """兼容单值查询：优先当前车，否则任意一台在跑的。"""
         ids = self.motion_vehicle_ids
@@ -106,10 +108,6 @@ class CruiseFeature(Feature):
             return None
         active = self.ctx.active_vehicle_id
         return active if active in ids else next(iter(ids))
-
-    @property
-    def motion_active(self):
-        return bool(self.motion_vehicle_ids)
 
     @property
     def _busy(self):
@@ -302,11 +300,13 @@ class CruiseFeature(Feature):
 
     def _notify(self, vehicle_id, text):
         vid = vehicle_id or self.ctx.active_vehicle_id
-        runner = self._runners.get(vid)
-        prefix = "[%s] " % vid if len(self._runners) > 1 else ""
+        task = self._cruise.peek(vid)
+        runner = task.runner if task is not None else None
+        prefix = "[%s] " % vid if len(self._cruise.ids()) > 1 else ""
         self.ctx.log("自动巡航：" + prefix + text)
         with self.record_lock:
-            record = self._records.get(vid)
+            task = self._cruise.peek(vid)
+            record = task.record if task is not None else None
             if not record or not record["dir"] or runner is None:
                 return
             scan = runner.policy.last_scan or self.monitor_for(vid).snapshot()
@@ -329,7 +329,8 @@ class CruiseFeature(Feature):
     def _flush_frames(self, vehicle_id=None):
         vid = vehicle_id or self.ctx.active_vehicle_id
         with self.record_lock:
-            record = self._records.get(vid)
+            task = self._cruise.peek(vid)
+            record = task.record if task is not None else None
             if not record or not record["dir"]:
                 return
             pending, record["pending"] = record["pending"], []
@@ -345,14 +346,15 @@ class CruiseFeature(Feature):
     def _finish_record(self, vehicle_id=None):
         vid = vehicle_id or self.ctx.active_vehicle_id
         with self.record_lock:
-            record = self._records.get(vid)
+            task = self._cruise.peek(vid)
+            record = task.record if task is not None else None
             if not record or not record["dir"]:
                 return
             self._flush_frames(vid)
             if record["owns"] and record["camera"]:
                 record["camera"].stop_record()
             path = record["dir"]
-            runner = self._runners.get(vid)
+            runner = task.runner if task is not None else None
             settings = record["settings"] or asdict((runner or self.runner).settings)
             report = dict(host=self.ctx.car_config(vid).get("host", ""), settings=settings,
                           algorithm="vendor_lidar_controller", mode=settings["mode"],
@@ -368,20 +370,6 @@ class CruiseFeature(Feature):
                 record.update(dir=None, camera=None, settings=None, owns=False)
             self.ctx.log("巡航录像及关键帧已保存到电脑："+path)
 
-    def stop_current(self, vehicle_id=None):
-        """只停指定/当前车的巡航；其它车的巡航继续跑。"""
-        vid = vehicle_id or self.ctx.active_vehicle_id
-        runner = self._runners.get(vid)
-        if runner is not None:
-            runner.stop()
-        self._finish_record(vid)
-
-    def stop_all(self):
-        """停所有车的巡航；顶部「停止全部」与关闭程序时使用。"""
-        for vid, runner in list(self._runners.items()):
-            runner.stop()
-            self._finish_record(vid)
-
     def on_activate(self):
         self.active = True
 
@@ -394,15 +382,15 @@ class CruiseFeature(Feature):
         self.monitor.reset()
 
     def on_background_tick(self, st):
-        self.runner          # 确保当前车有巡航器（切到新车的第一次 tick）
-        for vid, runner in list(self._runners.items()):
-            running = runner.running or bool(runner.thread and runner.thread.is_alive())
+        self.runner          # 确保当前车有任务（切到新车的第一次 tick）
+        for vid, task in self._cruise.items():
+            running = task.active()
             status = dict(cruise_running=running,
-                          cruise_waiting=running and runner.policy.waiting_for_scan)
+                          cruise_waiting=running and task.runner.policy.waiting_for_scan)
             self.ctx.state_for(vid).update(**status)
             if vid == self.ctx.active_vehicle_id:
                 st.update(status)
-            record = self._records.get(vid)
+            record = task.record
             if record and record["dir"]:
                 self._flush_frames(vid)
                 if not running:

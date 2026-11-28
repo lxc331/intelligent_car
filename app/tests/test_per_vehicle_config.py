@@ -15,7 +15,7 @@ from carapp.config import CALIBRATIONS, DEFAULTS, effective_config
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vehicle_registry import VehicleRegistry
 from carapp.features.base import Feature
-from carapp.features.cruise import CruiseFeature
+from carapp.features.cruise import CruiseFeature, CruiseTask
 from carapp.features.gripper import GripperFeature
 from carapp.features.tracking_pick import TrackingPickControls
 from app_support import make_app, make_session
@@ -244,8 +244,9 @@ class CruisePerVehicleTests(unittest.TestCase):
         feature.active = True
         feature.monitor = LaserMonitor()
         feature._monitors = {}
-        feature._runners = {}
-        feature._records = {}
+        feature._task_registries = {}
+        feature._cruise = feature.tasks(
+            "cruise", lambda vid: CruiseTask(feature, vid))
         feature.record_lock = threading.RLock()
         return feature
 

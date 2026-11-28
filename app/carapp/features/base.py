@@ -13,6 +13,7 @@ import os
 import math
 
 from carapp.config import APP_DIR, validate_servo_targets
+from carapp.core.vehicle_tasks import VehicleTaskRegistry
 
 
 class AppContext:
@@ -331,11 +332,44 @@ class Feature:
 
     def __init__(self, ctx: AppContext):
         self.ctx = ctx
+        # key -> VehicleTaskRegistry；页面用 tasks() 声明，一个连接一个任务实例。
+        self._task_registries = {}
+
+    def tasks(self, key, factory):
+        """声明本页面的任务容器；同一 key 只建一个 registry。
+
+        ``factory(vehicle_id)`` 返回该车的任务实例（``active()`` / ``stop()``）。
+        """
+        registry = self._task_registries.get(key)
+        if registry is None:
+            registry = VehicleTaskRegistry(factory, key=key)
+            self._task_registries[key] = registry
+        return registry
+
+    @property
+    def motion_vehicle_ids(self):
+        """所有 registry 里正在占用的车；子类可覆盖。"""
+        ids = set()
+        for registry in self._task_registries.values():
+            ids |= registry.ids(active_only=True)
+        return ids
 
     @property
     def motion_active(self):
-        """持续运动功能覆写此查询；页面之间不读取对方的线程或内部标志。"""
-        return False
+        """持续运动功能覆写此查询；默认看 registry 里有没有 active 的任务。"""
+        return bool(self.motion_vehicle_ids)
+
+    def stop_current(self, vehicle_id=None):
+        """只停当前被控车（或指定车）的任务。"""
+        vid = (vehicle_id if vehicle_id is not None
+               else getattr(self.ctx, "active_vehicle_id", None))
+        for registry in self._task_registries.values():
+            registry.stop(vid)
+
+    def stop_all(self):
+        """停所有车的任务；顶部「停止全部」与关闭程序时使用。"""
+        for registry in self._task_registries.values():
+            registry.stop_all()
 
     @property
     def task_vehicle_id(self):
