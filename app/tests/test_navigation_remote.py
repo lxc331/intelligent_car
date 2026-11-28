@@ -311,6 +311,54 @@ class NavigationRemoteTests(unittest.TestCase):
         self.assertEqual(intent['expires'],107.)
 
 
+class MotionLeaseClockTests(unittest.TestCase):
+    """现场「控制心跳中断约 1.4 秒」的回归：租约不能被 SSH 回程削短。"""
+
+    def test_prepare_round_trip_does_not_shorten_the_two_second_lease(self):
+        import carapp.core.navigation_remote as module
+        clock = {'t': 10.}
+        skew, oneway, back = 100., .1, .5   # 车端时钟差 / 单程 / prepare 回程
+
+        class Skewed(FakeRemote):
+            def _remote(self, operation, **values):
+                if operation == 'prepare':
+                    server = clock['t'] + oneway + skew
+                    clock['t'] += oneway + back   # PC 收到响应时已过了 RTT
+                    return dict(server_monotonic=server)
+                return super()._remote(operation, **values)
+
+        remote = Skewed()
+        remote._clock_offset = None
+        fake_time = types.SimpleNamespace(monotonic=lambda: clock['t'], sleep=time.sleep)
+        with patch.object(module, 'time', fake_time):
+            remote.start(MAP)
+            pc_now = clock['t']
+            expires = remote._intent()['expires']
+        car_recv = pc_now + skew + oneway
+        # navigation_remote_scripts.lease(): expires=min(now+2., p['expires'])
+        effective = min(car_recv + 2., expires) - car_recv
+        self.assertGreaterEqual(effective, 1.9,
+                                'prepare 回程不能把车端的 2 秒租约削成 2-RTT')
+
+    def test_idle_heartbeat_slows_down_but_still_revokes(self):
+        remote = FakeRemote()
+        remote._lease_exists = True
+        remote._motion_allowed = True
+        self.assertEqual(remote._heartbeat_interval(), .3)
+        remote._motion_allowed = False
+        self.assertEqual(remote._heartbeat_interval(), 1.,
+                         '一台车跑完后不该继续每秒三次 docker exec')
+        self.assertTrue(remote._heartbeat_round())
+        beats = [values for operation, values in remote.operations
+                 if operation == 'heartbeat']
+        self.assertEqual(len(beats), 1)
+        self.assertFalse(beats[0]['allow'], '未授权时仍要把撤销送到车端')
+        self.assertLessEqual(beats[0]['timeout'], 1.2,
+                             '单次心跳卡顿必须明显短于 2 秒租约')
+        remote._heartbeat_misses = 1
+        self.assertEqual(remote._heartbeat_interval(), .1)
+
+
 class RuntimeBoundaryTests(unittest.TestCase):
     def runtime(self):
         runtime = NavigationRuntime.__new__(NavigationRuntime)

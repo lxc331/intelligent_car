@@ -151,6 +151,18 @@ class NavigationRemote(MappingRemote):
             self._motion_allowed = False
             return self._intent_epoch
 
+    def _heartbeat_interval(self):
+        """授权中每 0.3 s 续租；目标结束/尚未授权时降到 1 s。
+
+        撤销许可仍要靠心跳把 ``allow=False`` 送到车端，所以不能停发；但一台车
+        跑完全程后继续每秒三次 ``docker exec`` 纯属浪费，会拖慢另一台车启动
+        Nav2 时的 SSH 与它自己的心跳。连续失败时立刻 0.1 s 重试补租。
+        """
+        if getattr(self, '_heartbeat_misses', 0):
+            return .1
+        with self._intent_lock:
+            return .3 if self._motion_allowed else 1.
+
     def _heartbeat_round(self):
         """Renew the motion lease once; tolerate short Wi-Fi hiccups.
 
@@ -159,7 +171,9 @@ class NavigationRemote(MappingRemote):
         the car latches motion off by itself.
         """
         try:
-            self._remote('heartbeat',timeout=1.5,**self._intent())
+            # 单次卡顿要明显短于 2 s 租约，失败后 0.1 s 就能补租；1.5 s 的
+            # 旧值一次就吃掉大半租约，车端会报「控制心跳中断约 1.4 秒」。
+            self._remote('heartbeat',timeout=1.2,**self._intent())
             self._heartbeat_misses = 0
             return True
         except Exception:
@@ -176,7 +190,7 @@ class NavigationRemote(MappingRemote):
         if self._heartbeat_thread and self._heartbeat_thread.is_alive():
             return
         def run():
-            while not self._heartbeat_done.wait(.1 if getattr(self,'_heartbeat_misses',0) else .3):
+            while not self._heartbeat_done.wait(self._heartbeat_interval()):
                 if not self._lease_exists:
                     continue
                 self._heartbeat_round()
@@ -208,13 +222,19 @@ class NavigationRemote(MappingRemote):
             self._disallow()
             # A remote instance represents one stack lifetime. Reconnect/create
             # a new instance after stop instead of reusing an uploaded map.
-            prepared = self._remote('prepare',**self._intent())
-            # The response timestamp is earlier than local receipt. This is a
-            # conservative lower bound on the server clock offset: delayed SSH
-            # heartbeats expire at issue time, not two seconds after arrival.
+            intent = self._intent()
+            # 对齐车端 monotonic 必须用「发出 prepare 之前」的 PC 时刻。原实现
+            # 减去的是「收到响应」的时刻，SSH 回程延迟被当成时钟偏差，之后每次
+            # 心跳的 expires 都偏早 RTT；车端 lease() 的 min(now+2, expires)
+            # 于是把 2 s 租约削成 2-RTT。第二台车启动 Nav2 时车端忙、回程更大，
+            # 实测只剩 1.4 s，一次心跳抖动就报「控制心跳中断」。
+            # 用发出时刻算仍保留「延迟到达的心跳按发出时刻过期」的保护：心跳
+            # 晚到 3 s 时 expires 早已小于车端 now，车端不会重新授予 2 s 租约。
+            sent_at = time.monotonic()
+            prepared = self._remote('prepare',**intent)
             if 'server_monotonic' not in prepared:
                 raise NavigationRemoteError('车端未返回导航租约时钟')
-            self._clock_offset = float(prepared['server_monotonic'])-time.monotonic()
+            self._clock_offset = float(prepared['server_monotonic'])-sent_at
             self._prepared = True
             self._lease_exists = True
             self._start_heartbeat()
