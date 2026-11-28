@@ -957,6 +957,31 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertTrue(any("发车诊断" in line and "points=" in line and "project='p1'" in line
                             for line in logs))
 
+    def test_launch_connects_route_to_current_pose(self):
+        """车端 _check_road 要求首点与当前定位 ≤6 cm：偏移时自动加接入段。"""
+        self.draw()
+        pose = (self.feature.start_pose[0] + .30,
+                self.feature.start_pose[1] + .10,
+                self.feature.start_pose[2] + .4)
+        with patch.object(self.feature.model, "snapshot",
+                          return_value=dict(pose=pose, pose_stale=False)):
+            points, note = self.feature._launch_points(self.feature.fitted_path)
+        self.assertIn("接入", note)
+        for actual, expected in zip(points[0], pose):
+            self.assertAlmostEqual(actual, expected, places=6)
+        self.assertTrue(all(math.dist(a[:2], b[:2]) <= .15
+                            for a, b in zip(points, points[1:])))
+        self.assertTupleEqual(points[-1], self.feature.fitted_path[-1])
+
+    def test_launch_keeps_route_when_pose_already_matches(self):
+        self.draw()
+        with patch.object(self.feature.model, "snapshot",
+                          return_value=dict(pose=self.feature.start_pose,
+                                           pose_stale=False)):
+            points, note = self.feature._launch_points(self.feature.fitted_path)
+        self.assertIn("已对齐", note)
+        self.assertEqual(points, self.feature.fitted_path)
+
 
 if __name__ == "__main__":
     unittest.main()

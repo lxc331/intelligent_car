@@ -17,7 +17,7 @@ from carapp.core.drawn_route import (clean_stroke, fit_stroke, snap_stroke,
                                      stroke_length, validate_stroke)
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.map_data import MapModel
-from carapp.core.navigation_path import checked_path
+from carapp.core.navigation_path import checked_path, interpolate
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.navigation_map import load_navigation_map, valid_target
 from carapp.core.navigation_record import NavigationRecord
@@ -1259,6 +1259,38 @@ class NavigationFeature(Feature):
         self._clear_error()
         self._notice("已清除绘制线路与规划结果，请在地图上重新绘制。")
 
+    def _launch_points(self, points):
+        """把规划线接入车端当前定位，满足 _check_road 的首点校验。
+
+        车端 RoadRuntime._check_road 要求 path[0] 与当前位姿 ≤ 6 cm、朝向差
+        ≤ 1.4 rad。贴路网首节点会吸附到路网（最多偏 0.35 m），AMCL 收敛后
+        也会偏离绘制起点；直接下发必然报「路径起点与当前定位不一致」。
+        """
+        snapshot = self.model.snapshot()
+        pose = snapshot.get("pose")
+        current = None
+        if pose and not snapshot.get("pose_stale") and len(pose) >= 3 \
+                and all(math.isfinite(v) for v in pose[:3]):
+            current = (float(pose[0]), float(pose[1]), float(pose[2]))
+        elif self.start_pose:
+            current = self.start_pose
+        if current is None:
+            return points, "无可用当前定位，按原规划线"
+        gap = math.dist(current[:2], points[0][:2])
+        heading = math.atan2(math.sin(current[2] - points[0][2]),
+                             math.cos(current[2] - points[0][2]))
+        if gap <= .02 and abs(heading) <= .05:
+            return points, "首点已对齐当前定位"
+        # 接入段首点严格等于当前位姿（含朝向），再按 2.5 cm 插值接到规划线。
+        connector = interpolate((current, (points[0][0], points[0][1], current[2])),
+                                step=.025)
+        merged = tuple(connector[:-1]) + tuple(points)
+        note = "已从当前定位接入 %.2f m（朝向差 %.0f°）" % (gap, math.degrees(abs(heading)))
+        try:
+            return checked_path(merged), note
+        except ValueError:
+            return points, "接入段校验失败，按原规划线"
+
     def launch_route(self):
         """「▶ 开始导航」：优先用贴路网规划线，无路网时退回曲线拟合线。"""
         points = self.snapped_path or self.fitted_path
@@ -1271,12 +1303,14 @@ class NavigationFeature(Feature):
         blockers = self.ready_blockers()
         if blockers or self._busy():
             return self._notice("导航尚未就绪：" + "；".join(blockers or ["请停止当前导航"]), True)
+        points, connect_note = self._launch_points(points)
         project = self.sandbox.project
         # 发车前把关键参数记进日志，现场「一闪而过」时仍可事后定位。
-        self.ctx.log("沙盘导航：发车诊断 points=%d 首点=%s 末点=%s project=%r blockers=%r"
+        self.ctx.log("沙盘导航：发车诊断 points=%d 首点=%s 末点=%s project=%r blockers=%r 接入=%s"
                      % (len(points), tuple(round(v, 3) for v in points[0]),
                         tuple(round(v, 3) for v in points[-1]),
-                        (project.metadata.get("id") if project else None), blockers))
+                        (project.metadata.get("id") if project else None),
+                        blockers, connect_note))
         if project is None:
             return self._notice("请先导入沙盘工程，才能沿绘制路线行驶。", True)
         nav_cfg = self.task_config().get("navigation", {})
