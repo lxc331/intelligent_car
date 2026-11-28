@@ -528,5 +528,148 @@ class NavigationBackgroundLeaseTests(unittest.TestCase):
                            '真正的画面故障仍必须撤销租约，安全语义不能被放宽')
 
 
+class NavigationStartupTests(unittest.TestCase):
+    """「修改配置」弹框、启动配置落盘与首次打开页面的自动链路。"""
+
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.state = CarState()
+        self.state.update(ws_connected=True, cam_connected=True)
+        self.app = types.SimpleNamespace(
+            cfg=copy.deepcopy(DEFAULTS), state=self.state, root=self.root,
+            features=[], frame_listeners=[], log=lambda *_: None,
+            camera=types.SimpleNamespace(recording=True, record_path="offline"),
+            bridge=types.SimpleNamespace(publish=lambda topic, msg: True))
+        self.feature = NavigationFeature(AppContext(self.app))
+        with patch("carapp.features.navigation.VehicleVideo", Preview), \
+                patch("carapp.features.navigation.local_password", return_value=""):
+            self.feature.build(self.root)
+        self.app.features = [self.feature]
+        self.addCleanup(self._close)
+
+    def _close(self):
+        self.feature.on_close()
+        self.root.destroy()
+
+    @staticmethod
+    def _buttons(widget):
+        out = []
+        for child in widget.winfo_children():
+            if isinstance(child, tk.Button):
+                out.append(child.cget("text"))
+            out.extend(NavigationStartupTests._buttons(child))
+        return out
+
+    def test_default_config_is_fixed_and_present_on_disk(self):
+        import os
+        from carapp.config import APP_DIR
+        startup = DEFAULTS["navigation"]["startup"]
+        self.assertEqual(startup["project_path"], "savedMap/sandbox_track_20261102/sandbox.json")
+        self.assertTrue(os.path.exists(os.path.join(APP_DIR, startup["project_path"])))
+        self.assertEqual(self.feature.project_path.get(), startup["project_path"])
+        self.assertEqual(self.feature.username.get(), "pi")
+        self.assertEqual(self.feature.map_path.get(), "")
+
+    def test_low_frequency_buttons_are_hidden_in_the_dialog(self):
+        dialog = self.feature.config_dialog
+        self.assertEqual(dialog.state(), "withdrawn")
+        self.assertEqual(str(self.feature.btn_import.winfo_toplevel()), str(dialog))
+        titles = self._buttons(self.feature.main_panel)
+        self.assertIn("修改配置", titles)
+        for hidden in ("导入地图（YAML）", "导入沙盘工程", "配准 / 新建工程",
+                       "连接 / 检查", "启动导航定位", "导入路网（YAML）", "路网标注器…"):
+            self.assertNotIn(hidden, titles)
+        # 测试根窗口本身是 withdraw 的，Toplevel 的 wm state 会跟着父窗口，
+        # 所以用调用断言验证打开/关闭，不依赖 Tk 的窗口可见状态。
+        with patch.object(dialog, "deiconify") as show, \
+                patch.object(dialog, "lift") as lift:
+            self.feature._open_config_dialog()
+            show.assert_called_once()
+            lift.assert_called_once()
+        with patch.object(dialog, "withdraw") as hide:
+            self.feature._close_config_dialog()
+            hide.assert_called_once()
+        self.feature.project_path.set("changed.json")
+        self.feature._open_config_dialog()
+        self.assertEqual(self.feature.project_path.get(), "changed.json",
+                         '弹框隐藏而非销毁，配置输入不该丢')
+
+    def test_save_writes_only_navigation_section_and_never_the_password(self):
+        import json
+        import os
+        import tempfile
+        target = os.path.join(tempfile.mkdtemp(), "settings.json")
+        with open(target, "w", encoding="utf-8") as fh:
+            json.dump({"car": {"host": "keep-me"}, "cruise": {"speed": .35}}, fh)
+        self.feature.project_path.set("custom/sandbox.json")
+        self.feature.username.set("ubuntu")
+        self.feature.auto_start_enabled.set(False)
+        with patch("carapp.config.CONFIG_PATH", target):
+            self.feature._save_startup_config(silent=True)
+        with open(target, encoding="utf-8") as fh:
+            written = json.load(fh)
+        self.assertEqual(written["car"]["host"], "keep-me")
+        self.assertEqual(written["cruise"]["speed"], .35)
+        startup = written["navigation"]["startup"]
+        self.assertEqual(startup["project_path"], "custom/sandbox.json")
+        self.assertEqual(startup["username"], "ubuntu")
+        self.assertFalse(startup["enabled"])
+        self.assertNotIn("password", json.dumps(written))
+
+    def test_auto_start_arms_once_and_respects_the_switch(self):
+        self.assertEqual(self.feature._auto["stage"], "idle")
+        self.feature.on_activate()
+        self.assertEqual(self.feature._auto["stage"], "load")
+        self.feature._auto["stage"] = "done"
+        self.feature.on_activate()
+        self.assertEqual(self.feature._auto["stage"], "done", '自动流程每轮启动只跑一次')
+        self.feature._auto["stage"] = "idle"
+        self.feature.auto_start_enabled.set(False)
+        self.feature.on_activate()
+        self.assertEqual(self.feature._auto["stage"], "idle")
+
+    def test_auto_chain_loads_project_then_connects_then_starts(self):
+        self.feature.bundle = types.SimpleNamespace()
+        self.feature.session = Session()
+        with patch.object(self.feature.sandbox, "import_project") as load, \
+                patch.object(self.feature, "connect") as connect, \
+                patch.object(self.feature, "start") as start:
+            self.feature._auto = dict(stage="load",
+                                      vehicle_id=self.feature.ctx.active_vehicle_id,
+                                      since=time.monotonic())
+            self.feature._auto_start_step()
+            load.assert_called_once()
+            self.assertIn("sandbox_track_20261102", load.call_args.args[0])
+            self.assertEqual(self.feature._auto["stage"], "wait_load")
+            self.feature._auto_start_step()
+            connect.assert_called_once()
+            self.assertEqual(self.feature._auto["stage"], "wait_connect")
+            self.feature._auto_start_step()
+            start.assert_called_once()
+            self.assertEqual(self.feature._auto["stage"], "done")
+
+    def test_missing_project_fails_without_connecting(self):
+        self.feature.ctx.cfg["navigation"]["startup"]["project_path"] = "no/such/sandbox.json"
+        with patch.object(self.feature, "connect") as connect:
+            self.feature._auto = dict(stage="load",
+                                      vehicle_id=self.feature.ctx.active_vehicle_id,
+                                      since=time.monotonic())
+            self.feature._auto_start_step()
+        self.assertEqual(self.feature._auto["stage"], "failed")
+        connect.assert_not_called()
+
+    def test_resolve_path_is_relative_to_app_dir(self):
+        import os
+        from carapp.config import APP_DIR
+        self.assertEqual(self.feature._resolve_path(""), "")
+        resolved = self.feature._resolve_path("savedMap/sandbox_track_20261102/sandbox.json")
+        self.assertEqual(resolved, os.path.join(APP_DIR, "savedMap",
+                                                "sandbox_track_20261102", "sandbox.json"))
+        self.assertTrue(os.path.exists(resolved))
+        absolute = os.path.abspath("x.json")
+        self.assertEqual(self.feature._resolve_path(absolute), absolute)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -185,6 +185,16 @@ DEFAULTS = {
         "avoid_give_up_seconds": 0.,
         # 新路线首段与当前车头最大夹角，超过就是"要求掉头"，直接判无路
         "avoid_max_turn_degrees": 75.,
+        # 启动配置：首次打开导航页时固定加载这套工程并自动连接/启动定位。
+        # 工程自带地图与路网（SandboxNavigation.install 会一并装入），
+        # map_path 留空即用工程自带地图；只有两者不在同一目录时才另填。
+        # 密码不落盘：仍由 core.credentials.local_password() 从本地文件读取。
+        "startup": {
+            "enabled": True,
+            "project_path": "savedMap/sandbox_track_20261102/sandbox.json",
+            "map_path": "",
+            "username": "pi",
+        },
     },
     "vision": {
         # 相对路径以 app/ 为基准；官方 yolov8n/s/m/l/x 权重缺失时会自动下载到
