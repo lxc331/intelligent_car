@@ -7,6 +7,7 @@
 """
 import copy
 import threading
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,8 @@ from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vehicle_registry import VehicleRegistry
 from carapp.features.base import Feature
 from carapp.features.cruise import CruiseFeature
+from carapp.features.gripper import GripperFeature
+from carapp.features.tracking_pick import TrackingPickControls
 from app_support import make_app, make_session
 
 HOST_A, HOST_B = "192.168.167.118", "192.168.167.136"
@@ -300,6 +303,57 @@ class CruisePerVehicleTests(unittest.TestCase):
         app.stop_all_motion()
         self.assertFalse(runner_a.running, "顶部停止全部必须停掉 1 号车")
         self.assertFalse(runner_b.running, "顶部停止全部必须停掉 2 号车")
+
+
+class GripperPerVehicleTests(unittest.TestCase):
+    """夹取/追踪也按车：1 号车在动作时，2 号车能独立操作、独立停止。"""
+
+    @staticmethod
+    def make_feature(app):
+        feature = GripperFeature.__new__(GripperFeature)
+        feature.ctx = app.ctx
+        feature._tasks = {}
+        feature.tracking = None
+        return feature
+
+    def test_each_vehicle_has_its_own_action_state(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        app.features = [feature]
+        task_a = feature._task_for(ID_A)
+        task_b = feature._task_for(ID_B)
+        self.assertIsNot(task_a, task_b, "每台车必须有独立的动作状态")
+        task_a.busy, task_a.target = True, ID_A
+        app.registry.set_active(ID_B)
+        self.assertFalse(feature._busy, "2 号车不该被 1 号车的动作挡住")
+        self.assertEqual(feature.motion_vehicle_ids, {ID_A})
+        self.assertEqual(set(app._stream_targets()), {ID_A, ID_B},
+                         "后台动作车的画面租约要保留")
+
+    def test_stop_current_only_stops_selected_vehicle(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        app.features = [feature]
+        task_a = feature._task_for(ID_A)
+        task_a.busy, task_a.target = True, ID_A
+        task_b = feature._task_for(ID_B)
+        task_b.busy, task_b.target = True, ID_B
+        app.registry.set_active(ID_B)
+        feature.stop_current()
+        self.assertTrue(task_b.abort, "停止应中止 2 号车")
+        self.assertEqual(task_b.target, "")
+        self.assertTrue(task_a.busy, "1 号车动作必须继续")
+        self.assertFalse(task_a.abort)
+
+
+class TrackingPerVehicleTests(unittest.TestCase):
+    def test_cancel_only_cancels_selected_vehicle(self):
+        controls = TrackingPickControls.__new__(TrackingPickControls)
+        controls.owner = types.SimpleNamespace(task_vehicle_id=ID_B)
+        controls._runners = {ID_A: Mock(), ID_B: Mock()}
+        controls.cancel(ID_B)
+        controls._runners[ID_B].cancel.assert_called_once()
+        controls._runners[ID_A].cancel.assert_not_called()
 
 
 if __name__ == '__main__':

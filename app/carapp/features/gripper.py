@@ -16,6 +16,7 @@
 import threading
 import time
 import tkinter as tk
+import types
 
 from carapp.config import save_preferences
 from carapp.core.motion_target import capture_target, target_is_current
@@ -36,26 +37,86 @@ class GripperFeature(Feature):
         super().__init__(ctx)
         self.sliders = {}
         self.var_labels = {}
-        self._busy = False          # 舵机动作 / 序列占用中
-        self._abort = False         # 序列中断标志
-        self._jog_evt = None        # 当前点动线程停止事件
-        self._jog_dir = None
-        self._motion_thread = None
-        # 当前运动线程锁定的控制目标；切车后 stop 走旧会话补零速。
-        self._motion_target = ""
+        # 每台车一份动作状态：busy / abort / jog_evt / thread / target。
+        # 旧实现是页面级单例：1 号车在执行动作时切到 2 号车，2 号车的手动
+        # 移动会被 _busy 挡住，「中止」也只停 1 号车。
+        self._tasks = {}
         self.tracking = None
         self._layout_timer = None
         self._layout_closed = False
         self.custom_speed = None
 
+    # ---------- 按车的动作状态 ----------
+    def _task_for(self, vehicle_id=None):
+        tasks = getattr(self, "_tasks", None)
+        if tasks is None:
+            tasks = self._tasks = {}
+        vid = vehicle_id or getattr(self.ctx, "active_vehicle_id", "") or ""
+        task = tasks.get(vid)
+        if task is None:
+            task = types.SimpleNamespace(busy=False, abort=False, jog_evt=None,
+                                         thread=None, target="")
+            tasks[vid] = task
+        return task
+
+    @property
+    def _busy(self):
+        return self._task_for().busy
+
+    @_busy.setter
+    def _busy(self, value):
+        self._task_for().busy = bool(value)
+
+    @property
+    def _abort(self):
+        return self._task_for().abort
+
+    @_abort.setter
+    def _abort(self, value):
+        self._task_for().abort = bool(value)
+
+    @property
+    def _jog_evt(self):
+        return self._task_for().jog_evt
+
+    @_jog_evt.setter
+    def _jog_evt(self, value):
+        self._task_for().jog_evt = value
+
+    @property
+    def _motion_thread(self):
+        return self._task_for().thread
+
+    @_motion_thread.setter
+    def _motion_thread(self, value):
+        self._task_for().thread = value
+
+    @property
+    def _motion_target(self):
+        return self._task_for().target
+
+    @_motion_target.setter
+    def _motion_target(self, value):
+        self._task_for().target = value or ""
+
     @property
     def motion_active(self):
-        return self._busy or bool(self._motion_thread and self._motion_thread.is_alive())
+        return bool(self.motion_vehicle_ids)
+
+    @property
+    def motion_vehicle_ids(self):
+        """所有正在动作的车；同一页面可以同时操作多台。"""
+        return {vid for vid, task in list(self._tasks.items())
+                if task.busy or (task.thread and task.thread.is_alive()) or task.target}
 
     @property
     def motion_vehicle_id(self):
-        """持续运动归属哪台车，供按车互斥与画面租约判断。"""
-        return self._motion_target or None
+        """兼容单值查询：优先当前车，否则任意一台在动的。"""
+        ids = self.motion_vehicle_ids
+        if not ids:
+            return None
+        active = getattr(self.ctx, "active_vehicle_id", "") or ""
+        return active if active in ids else next(iter(ids))
 
     # ---------- 界面 ----------
     def build(self, parent):
@@ -371,21 +432,26 @@ class GripperFeature(Feature):
                     ev.wait(1.0 / hz)
             finally:
                 self.ctx.stop_base(target)
+                self._task_for(target).target = ""
 
         self._motion_thread = threading.Thread(target=worker, daemon=True)
         self._motion_thread.start()
         self.ctx.log("车轮：vx=%.2f vy=%.2f m/s，wz=%.2f rad/s" % (vx, vy, wz))
 
-    def stop_wheels(self):
-        owned_motion = self.motion_active or self._jog_evt is not None
-        if self._jog_evt is not None:
-            self._jog_evt.set()
-            self._jog_evt = None
-        thread = self._motion_thread
+    def stop_wheels(self, vehicle_id=None):
+        vid = vehicle_id or getattr(self.ctx, "active_vehicle_id", "") or ""
+        task = self._task_for(vid)
+        owned_motion = bool(task.busy or task.target
+                            or (task.thread and task.thread.is_alive()))
+        if task.jog_evt is not None:
+            task.jog_evt.set()
+            task.jog_evt = None
+        thread = task.thread
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=0.3)
-        if owned_motion or not self.motion_in_use_here():
-            self.ctx.stop_base(self._motion_target)
+        if owned_motion or not self.motion_in_use_for(vid):
+            self.ctx.stop_base(task.target or vid)
+        task.target = ""
 
     def nudge(self, sx, sz, seconds):
         """点动：走固定时长后自动停，便于精确对位。"""
@@ -403,24 +469,30 @@ class GripperFeature(Feature):
         self._jog_evt = cancel
         self._motion_target = capture_target(self.ctx)
         target = self._motion_target
+        task = self._task_for(target)
         # Tk 变量同样只能在主线程读
         vx = sx * self._speed()
         wz = sz * self._turn()
 
         def worker():
             try:
-                self._move_for(vx, wz, seconds, cancel, vehicle_id=target)
+                self._move_for(vx, wz, seconds, cancel, vehicle_id=target,
+                               abort=lambda: task.abort)
             except Exception as exc:
                 self.ctx.log("点动中断：%s" % exc)
+            finally:
+                task.target = ""
+
         self._motion_thread = threading.Thread(target=worker, daemon=True)
         self._motion_thread.start()
         self.ctx.log("点动 %.1f 秒" % seconds)
 
-    def _move_for(self, vx, wz, seconds, cancel=None, *, vehicle_id=None):
+    def _move_for(self, vx, wz, seconds, cancel=None, *, vehicle_id=None, abort=None):
         cancel = cancel or threading.Event()
+        abort = abort or (lambda: self._abort)
         deadline = time.monotonic() + seconds
         try:
-            while (time.monotonic() < deadline and not self._abort
+            while (time.monotonic() < deadline and not abort()
                    and not cancel.is_set()
                    and target_is_current(self.ctx, vehicle_id)):
                 if not self.ctx.publish_twist(vx, wz, quiet=True,
@@ -455,10 +527,11 @@ class GripperFeature(Feature):
 
     # ---------- 序列 ----------
     def abort_sequence(self):
-        self._abort = True
+        vid = getattr(self.ctx, "active_vehicle_id", "") or ""
+        self._task_for(vid).abort = True
         if self.tracking:
-            self.tracking.cancel()
-        self.stop_wheels()
+            self.tracking.cancel(vid)
+        self.stop_wheels(vid)
         self.ctx.log("已发出中止，车轮已停")
 
     def run_pick_sequence(self):
@@ -481,10 +554,11 @@ class GripperFeature(Feature):
         except Exception:
             back = 0.4
 
-        self._busy = True
-        self._abort = False
-        self._motion_target = capture_target(self.ctx)
-        target = self._motion_target
+        target = capture_target(self.ctx)
+        task = self._task_for(target)
+        task.busy = True
+        task.abort = False
+        task.target = target
         # 注意：Tk 变量只能在主线程读，这里先取出，别丢进后台线程里 get()
         level_name = self.var_level.get()
         slow = self._speed()
@@ -497,32 +571,35 @@ class GripperFeature(Feature):
                                                         vehicle_id=target), 0.9),
                 ("降臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_down"]}, 0.8,
                                                         vehicle_id=target), 1.1),
-                ("前进靠近", lambda: self._move_for(slow, 0, fwd, vehicle_id=target), 0.2),
+                ("前进靠近", lambda: self._move_for(slow, 0, fwd, vehicle_id=target,
+                                                   abort=lambda: task.abort), 0.2),
                 ("合爪", lambda: self.ctx.publish_servo({"gripper": self.actions["close"]}, 0.8,
                                                         vehicle_id=target), 1.2),
                 ("抬臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_up"]}, 1.0,
                                                         vehicle_id=target), 1.4),
-                ("后退", lambda: self._move_for(-slow, 0, back, vehicle_id=target), 0.2),
+                ("后退", lambda: self._move_for(-slow, 0, back, vehicle_id=target,
+                                                abort=lambda: task.abort), 0.2),
             ]
             try:
                 for name, act, wait in steps:
-                    if self._abort or not target_is_current(self.ctx, target):
+                    if task.abort or not target_is_current(self.ctx, target):
                         self.ctx.log("序列在中途被中止（%s 之后）" % name)
                         break
                     self.ctx.log("  → %s" % name)
                     if act() is False:
                         raise RuntimeError("%s 指令发送失败，终止序列" % name)
                     deadline = time.monotonic() + wait
-                    while (not self._abort and target_is_current(self.ctx, target)
+                    while (not task.abort and target_is_current(self.ctx, target)
                            and time.monotonic() < deadline):
                         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-                if not self._abort and target_is_current(self.ctx, target):
+                if not task.abort and target_is_current(self.ctx, target):
                     self.ctx.log("=== 序列完成 ===")
             except Exception as exc:
                 self.ctx.log("序列中断：%s" % exc)
             finally:
                 self.ctx.stop_base(target)
-                self._busy = False
+                task.busy = False
+                task.target = ""
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -541,16 +618,28 @@ class GripperFeature(Feature):
             self.lbl_now.config(text="当前目标：" + (text or "--"))
         self.cam.on_tick(st)
 
+    def stop_current(self, vehicle_id=None):
+        """只停当前车的动作；其它车的任务继续。"""
+        vid = vehicle_id or getattr(self.ctx, "active_vehicle_id", "") or ""
+        self._task_for(vid).abort = True
+        if self.tracking:
+            self.tracking.cancel(vid)
+        self.stop_wheels(vid)
+        self.ctx.log("已停止：车轮归零")
+
     def stop_all(self):
-        self._abort = True
+        """停所有车的动作；顶部「停止全部」与关闭程序时使用。"""
+        for vid in list(self._tasks):
+            self._task_for(vid).abort = True
         if self.tracking:
             self.tracking.cancel()
-        self.stop_wheels()
+        for vid in list(self._tasks):
+            self.stop_wheels(vid)
         self.ctx.log("已停止：车轮归零")
 
     def on_deactivate(self):
         if self.motion_active:
-            self.stop_all()
+            self.stop_current()
 
     def _motion_available(self):
         if self.motion_in_use_here():
@@ -568,11 +657,10 @@ class GripperFeature(Feature):
         if self._layout_timer is not None:
             self.ctx.root.after_cancel(self._layout_timer)
             self._layout_timer = None
-        self._abort = True
         if self.tracking:
             self.tracking.close()
         try:
-            self.stop_wheels()
+            self.stop_all()
         except Exception:
             pass
         self.cam.on_close()

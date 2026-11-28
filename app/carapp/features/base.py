@@ -380,9 +380,17 @@ class Feature:
         """
         getter = getattr(self.ctx, "motion_target", None)
         target = getter() if callable(getter) else None
-        query = self.ctx.motion_in_use
+        return self.motion_in_use_for(target, exclude=exclude)
+
+    def motion_in_use_for(self, vehicle_id=None, exclude=None):
+        """指定车上是否有其它功能占用底盘；``None`` 表示当前车。"""
+        query = getattr(self.ctx, "motion_in_use", None)
+        if not callable(query):
+            return False
+        vid = (vehicle_id if vehicle_id is not None
+               else getattr(self.ctx, "active_vehicle_id", None))
         try:
-            return query(exclude=exclude or self, vehicle_id=target)
+            return query(exclude=exclude or self, vehicle_id=vid)
         except TypeError:
             # 旧测试替身的 motion_in_use 只有 (exclude=) 一个参数。
             return query(exclude=exclude or self)

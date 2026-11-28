@@ -20,12 +20,15 @@ class TrackingPickControls:
         self.owner, self.ctx = owner, owner.ctx
         self.cfg = self.ctx.cfg["tracking_pick"]
         self.runner = None
+        # 每台车一个追踪运行器：1 号车在追踪时切到 2 号车，「一键追踪夹取」
+        # 会创建 2 号车自己的 runner，而不是复用/覆盖 1 号车那个。
+        self._runners = {}
         self.events = []
         self.prepared_at = 0
         self.available = importlib.util.find_spec("PIL") is not None
-        self.tracker = ColorTracker(self.cfg["color"])
-        if self.available:
-            self.tracker.start()
+        # 每台车一个颜色追踪器：共享一个 tracker 时，2 号车的帧会覆盖 1 号车
+        # 的目标，让旧车的 runner 朝新车的目标开车。
+        self._trackers = {}
         self.ctx.add_frame_listener(self.on_frame)
         box = owner._section(parent, "视觉追踪夹取（目标需在视野内，首次先标定）")
         row = tk.Frame(box, bg=theme.PANEL)
@@ -113,13 +116,53 @@ class TrackingPickControls:
         return cal
 
     def on_frame(self, timestamp, payload, mode):
-        if self.available and self.ctx.app.cam_topic == "/image_raw":
-            self.tracker.submit(payload)
+        if not self.available:
+            return
+        target = getattr(self.owner, "task_vehicle_id", None)
+        active = getattr(self.ctx, "active_vehicle_id", None)
+        if target and active and target != active:
+            # 公共帧通道只送当前车的画面。后台车在追踪时宁可不吃帧，也不能
+            # 拿另一台车的画面继续走（会朝错误方向开车）。
+            return
+        if getattr(self.ctx.app, "cam_topic", None) == "/image_raw":
+            self._tracker_for(target).submit(payload)
 
     def reset(self):
         self.prepared_at = 0
         self.tracker.reset()
-        self.ctx.state.update(tracking_target=None, tracking_phase="等待标定或启动")
+        self._state().update(tracking_target=None, tracking_phase="等待标定或启动")
+
+    def _tracker_for(self, vehicle_id=None):
+        """按车取颜色追踪器；首次使用时创建并启动。"""
+        holder = getattr(self, "owner", None)
+        vid = vehicle_id or getattr(holder, "task_vehicle_id", None) or ""
+        tracker = self._trackers.get(vid)
+        if tracker is None:
+            tracker = ColorTracker(self.cfg["color"])
+            if self.available:
+                tracker.start()
+            self._trackers[vid] = tracker
+        return tracker
+
+    @property
+    def tracker(self):
+        """当前界面车的追踪器（旧代码/测试继续可用）。"""
+        return self._tracker_for()
+
+    @tracker.setter
+    def tracker(self, value):
+        trackers = getattr(self, "_trackers", None)
+        if trackers is None:
+            trackers = self._trackers = {}
+        holder = getattr(self, "owner", None)
+        vid = getattr(holder, "task_vehicle_id", None) or ""
+        trackers[vid] = value
+
+    def _state(self, vehicle_id=None):
+        """后台任务自己的 CarState；假 ctx 回退全局。"""
+        vid = vehicle_id or getattr(self.owner, "task_vehicle_id", None)
+        setter = getattr(self.ctx, "state_for", None)
+        return setter(vid) if callable(setter) else self.ctx.state
 
     def change_color(self, name):
         if self.owner._busy:
@@ -172,7 +215,7 @@ class TrackingPickControls:
             self.require_camera()
             obs = self.tracker.snapshot()
             now = time.monotonic()
-            targets = self.ctx.state.get("servo_targets") or {}
+            targets = self._state().get("servo_targets") or {}
             if not self.prepared_at or now-self.prepared_at < 1.3 or any(targets.get(k)!=v for k,v in self.pose().items()):
                 raise ValueError("先点①视觉准备，保持准备姿态，再标定")
             if now-obs["seen_at"] > self.cfg["frame_timeout"] or obs["stable"] < self.cfg["stable_frames"] or not obs["target"]:
@@ -194,15 +237,18 @@ class TrackingPickControls:
         except ValueError as exc:
             self.ctx.log(str(exc))
 
-    def status(self, text):
-        self.ctx.state.update(tracking_phase=text)
+    def status(self, text, vehicle_id=None):
+        state = self._state(vehicle_id)
+        tracker = self._tracker_for(vehicle_id)
+        state.update(tracking_phase=text)
         self.ctx.log("追踪夹取："+text)
-        self.events.append({"time": time.time(), "phase": text, "target": self.tracker.snapshot().get("target"),
-                            "pose": self.ctx.state.get("pose"), "base_command": self.ctx.state.get("base_cmd")})
+        self.events.append({"time": time.time(), "phase": text,
+                            "target": tracker.snapshot().get("target"),
+                            "pose": state.get("pose"), "base_command": state.get("base_cmd")})
         path = getattr(self, "record_dir", None)
-        if path and self.tracker.last_payload:
+        if path and tracker.last_payload:
             with open(os.path.join(path, "阶段_%02d.jpg" % len(self.events)), "wb") as f:
-                f.write(self.tracker.last_payload)
+                f.write(tracker.last_payload)
 
     def start(self):
         self.ctx.log("追踪夹取：收到启动请求")
@@ -234,18 +280,29 @@ class TrackingPickControls:
                 self.ctx.log("追踪夹取：这台车还没有可用的夹取标定，车轮不会动。"
                              "顺序：①视觉准备 → 把目标放到张开的两爪之间 → ②两爪间标定 → 一键追踪夹取")
             return
-        camera = self.ctx.app.camera
+        target = capture_target(self.ctx)
+        camera = (self.ctx.camera_for(target) if hasattr(self.ctx, "camera_for")
+                  else self.ctx.app.camera)
         if camera is None:
             self.ctx.log("摄像头未启动，不能开始追踪")
             return
         self.ctx.log("追踪夹取：开始追踪，标定线 y=%.3f（目标 y 到线才合爪；最后 %.0f%% 画面高度只直行）"
                      % (cal["y"], run_cfg.get("straight_margin", .12) * 100))
         self.record_dir = self.ctx.save_dir("追踪夹取/"+time.strftime("%Y%m%d_%H%M%S"))
-        self.owner._busy = True
-        self.owner._abort = False
+        task = (self.owner._task_for(target) if hasattr(self.owner, "_task_for") else None)
+        if task is not None:
+            task.busy = True
+            task.abort = False
+        else:
+            self.owner._busy = True
+            self.owner._abort = False
         self.events, self.trace_entries = [], []
         owned_recording = not camera.recording
-        target = capture_target(self.ctx)
+        tracker = self._tracker_for(target)
+        # 启动时锁定该车的姿态/动作/host：后台线程不能在中途切车后读新车。
+        pose = self.pose()
+        actions = self._cfg()["servo"]["actions"]
+        host = self._cfg().get("car", {}).get("host", "")
 
         def drive(vx, wz, t=target):
             if not vx and not wz:
@@ -262,46 +319,51 @@ class TrackingPickControls:
         def bridge_of():
             getter = getattr(self.ctx, "bridge_for", None)
             return getter(target) if getter else self.ctx.bridge
-        self.runner = VisualPickRunner(run_cfg, cal, self._cfg()["servo"]["actions"],
-            self.tracker.snapshot,
+        runner = VisualPickRunner(run_cfg, cal, actions,
+            tracker.snapshot,
             lambda: {"pose": state_of().get("pose"), "seen_at": state_of().get("pose_seen_at",0)} if state_of().get("pose") else None,
             drive,
             lambda targets, duration: self.ctx.publish_servo(targets, duration, vehicle_id=target),
-            self.status,
+            lambda text: self.status(text, target),
             lambda: bool(getattr(bridge_of(), "connected", False)) and target_is_current(self.ctx, target),
             self.trace_entries.append)
-        runner = self.runner
+        self.runner = runner
+        self._runners[target] = runner
 
         def worker():
             try:
                 if owned_recording:
                     camera.start_record(self.record_dir)
-                self.status("设置视觉准备姿态")
-                if not runner._servo(dict(self.pose(),gripper=self._cfg()["servo"]["actions"]["open"]),1.):
+                self.status("设置视觉准备姿态", target)
+                if not runner._servo(dict(pose, gripper=actions["open"]), 1.):
                     return
-                self.tracker.reset()
+                tracker.reset()
                 runner.run()
             except Exception as exc:
                 runner.result = "停止："+str(exc)
-                self.status("停止："+str(exc))
+                self.status("停止："+str(exc), target)
             finally:
                 try:
                     runner.cancel()
                     if owned_recording:
                         camera.stop_record()
                     with open(os.path.join(self.record_dir,"运行记录.json"),"w",encoding="utf-8") as f:
-                        json.dump({"host":self._cfg()["car"]["host"],"calibration":cal,
+                        json.dump({"host": host,"calibration":cal,
                                    "events":self.events,"trace":self.trace_entries,"result":runner.result,
                                    "approach_limits":{k:run_cfg[k] for k in ('max_distance','max_seconds','max_speed')},
                                    "vehicle_files_modified":[]},f,ensure_ascii=False,indent=2)
                 finally:
-                    self.owner._busy = False
+                    if task is not None:
+                        task.busy = False
+                    else:
+                        self.owner._busy = False
                     self.record_dir = None
         threading.Thread(target=worker,daemon=True,name="visual-pick").start()
 
-    def cancel(self):
-        if self.runner:
-            self.runner.cancel()
+    def cancel(self, vehicle_id=None):
+        runner = (self._runners.get(vehicle_id) if vehicle_id else self.runner)
+        if runner:
+            runner.cancel()
 
     def background_tick(self, state):
         """Refresh shared overlays even while the controls' page is hidden."""
@@ -331,5 +393,10 @@ class TrackingPickControls:
                           fg=theme.ERR if problem else theme.TEXT_DIM)
 
     def close(self):
-        self.cancel()
-        self.tracker.stop()
+        for runner in list(self._runners.values()):
+            if runner:
+                runner.cancel()
+        for tracker in list(self._trackers.values()):
+            tracker.stop()
+        self._trackers.clear()
+        self._runners.clear()
