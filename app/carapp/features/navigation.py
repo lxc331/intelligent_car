@@ -406,7 +406,7 @@ class NavigationFeature(Feature):
         self._button(actions, "■ 停止导航", self.stop_all, theme.ERR)
         self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
                  "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶，"
-                 "点「重绘路径」清除后重画。滚轮可缩放。"
+                 "点「重绘路径」清除后重画。右键拖动平移，滚轮缩放。"
                  "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")
@@ -557,16 +557,6 @@ class NavigationFeature(Feature):
         dialog = self.__dict__.get("config_dialog")
         if dialog is not None and dialog.winfo_exists():
             dialog.withdraw()
-
-    def on_close(self):
-        dialog = self.__dict__.get("config_dialog")
-        if dialog is not None:
-            try:
-                dialog.destroy()
-            except tk.TclError:
-                pass
-            self.__dict__["config_dialog"] = None
-        super().on_close()
 
     # -- 首次打开导航页的自动链路 -------------------------------------------
     AUTO_TIMEOUT = 30.
@@ -1560,7 +1550,18 @@ class NavigationFeature(Feature):
                     self.ctx.log("导航记录写入失败：" + str(exc))
 
     def on_close(self):
+        if getattr(self, "closed", False):
+            return
         self.closed = True
+        # 弹框是常驻隐藏的 Toplevel；关闭时必须显式销毁，否则 Tk 变量与窗口
+        # 会一直挂到 root 销毁。这里合并了原先重复定义的 on_close。
+        dialog = self.__dict__.get("config_dialog")
+        if dialog is not None:
+            try:
+                dialog.destroy()
+            except tk.TclError:
+                pass
+            self.__dict__["config_dialog"] = None
         app = getattr(self.ctx, "app", None)
         remover = getattr(app, "remove_session_frame_listener", None)
         if callable(remover):

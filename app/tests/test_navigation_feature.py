@@ -630,6 +630,14 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(self.feature._auto["stage"], "load",
                          '「启用导航」行为应与原「立即执行自动流程」一致')
 
+    def test_on_close_destroys_config_dialog_and_is_idempotent(self):
+        dialog = self.feature.config_dialog
+        self.assertTrue(dialog.winfo_exists())
+        self.feature.on_close()
+        self.assertFalse(dialog.winfo_exists())
+        self.assertIsNone(self.feature.__dict__.get("config_dialog"))
+        self.feature.on_close()  # cleanup 会再调一次，重复关闭必须安全
+
     def test_save_writes_only_navigation_section_and_never_the_password(self):
         import json
         import os

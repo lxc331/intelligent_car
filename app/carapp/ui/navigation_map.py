@@ -45,14 +45,18 @@ class NavigationMapPanel(MapPanel):
         self.center_button = tk.Button(pose_bar, text="定位小车", command=self.center_vehicle,
             bg=theme.PANEL_2, fg=theme.ACCENT, relief="flat", font=theme.FONT_SMALL)
         self.center_button.pack(side="right", padx=4)
-        # 左键恒定用于绘制路线；平移交互已移除，滚轮缩放仍由 MapPanel 基类提供。
-        # 旧的 _select_* / _pan_finish 方法保留供底层调用，但不再绑定任何事件。
+        # 左键恒定绘制路线；右键/中键拖动平移默认启用、无需切换模式；
+        # 滚轮缩放由 MapPanel 基类提供。旧 _select_* 保留供底层调用。
         self.canvas.bind("<ButtonPress-1>", self._draw_start)
         self.canvas.bind("<B1-Motion>", self._draw_move)
         self.canvas.bind("<ButtonRelease-1>", self._draw_finish)
+        for button in (2, 3):
+            self.canvas.bind("<ButtonPress-%d>" % button, self._drag_start)
+            self.canvas.bind("<B%d-Motion>" % button, self._drag_move)
+            self.canvas.bind("<ButtonRelease-%d>" % button, self._pan_finish)
         for widget in self.winfo_children():
             if widget.winfo_class() == "Label" and "浅色" in widget.cget("text"):
-                widget.configure(text="浅色：空闲　深色：占用　灰色：未知　左键按住绘制路线　滚轮缩放")
+                widget.configure(text="浅色：空闲　深色：占用　灰色：未知　左键按住绘制路线　右键拖动平移　滚轮缩放")
 
     def set_mode(self, mode):
         if mode not in ("draw", "goal", "start", "initial", "pan", "network"):

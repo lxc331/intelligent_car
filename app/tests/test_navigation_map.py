@@ -313,13 +313,22 @@ class NavigationMapDrawingTests(unittest.TestCase):
         for tag in ("nav_drawn", "nav_fitted", "nav_snapped"):
             self.assertFalse(self.panel.canvas.find_withtag(tag))
 
-    def test_pan_bindings_are_removed_but_zoom_and_drawing_remain(self):
+    def test_pan_bindings_are_enabled_by_default(self):
         for sequence in ("<ButtonPress-2>", "<B2-Motion>", "<ButtonRelease-2>",
                          "<ButtonPress-3>", "<B3-Motion>", "<ButtonRelease-3>"):
-            self.assertEqual(self.panel.canvas.bind(sequence), "",
-                             '平移绑定应已移除：%s' % sequence)
+            self.assertTrue(self.panel.canvas.bind(sequence),
+                            '右键/中键平移应默认启用：%s' % sequence)
         self.assertTrue(self.panel.canvas.bind("<MouseWheel>"), '滚轮缩放应保留')
         self.assertTrue(self.panel.canvas.bind("<ButtonPress-1>"), '左键绘制应保留')
+
+    def test_right_drag_pans_without_mode_switch(self):
+        self.assertNotEqual(self.panel.mode, "pan", '平移不应依赖切换模式')
+        before = tuple(self.panel._pan)
+        self.panel._drag_start(types.SimpleNamespace(x=100, y=100))
+        self.panel._drag_move(types.SimpleNamespace(x=140, y=130))
+        self.panel._pan_finish(types.SimpleNamespace(x=140, y=130))
+        self.assertEqual(self.panel._pan, (before[0] + 40, before[1] + 30))
+        self.assertIsNone(self.panel._drag)
 
 
 if __name__ == "__main__":
