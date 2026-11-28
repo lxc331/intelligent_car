@@ -350,7 +350,9 @@ def avoid_settings(cfg):
     return settings
 
 
-def load_config(path=CONFIG_PATH):
+def load_config(path=None):
+    """读取配置；``path`` 为空时用模块级 CONFIG_PATH（测试可重定向）。"""
+    path = path or CONFIG_PATH
     cfg = copy.deepcopy(DEFAULTS)
     if os.path.exists(path):
         try:
@@ -555,7 +557,13 @@ def validate_servo_targets(cfg, targets):
     return result
 
 
-def save_config(cfg, path=CONFIG_PATH):
+def save_config(cfg, path=None):
+    """写配置；``path`` 为空时用模块级 CONFIG_PATH（测试可重定向到临时文件）。
+
+    路径必须在调用时解析，不能绑成默认参数：单元测试会把
+    :data:`CONFIG_PATH` 指向临时目录，防止测试用 DEFAULTS 覆盖现场配置。
+    """
+    path = path or CONFIG_PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)

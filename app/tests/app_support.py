@@ -2,7 +2,9 @@
 
 只给测试用，文件名不以 test_ 开头，unittest discover 不会收集它。
 """
+import os
 import queue
+import tempfile
 import time
 import types
 from unittest.mock import Mock
@@ -14,6 +16,14 @@ from carapp.core.vehicle_session import VehicleSession
 from carapp.features.base import AppContext
 from carapp.main import App
 from carapp.model.state import CarState
+
+# 兜底重定向（`discover -s tests` 不会执行 tests/__init__.py）。
+# 任何遗漏的 save_config 只能写临时文件，不会再覆盖现场 settings.json。
+import carapp.config as _config
+
+if not os.environ.get("CARAPP_ALLOW_REAL_CONFIG"):
+    _config.CONFIG_PATH = os.path.join(
+        tempfile.mkdtemp(prefix="carapp-test-"), "settings.json")
 
 
 class FakeBridge:
