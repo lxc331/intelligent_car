@@ -577,11 +577,17 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(str(self.feature.btn_import.winfo_toplevel()), str(dialog))
         titles = self._buttons(self.feature.main_panel)
         self.assertIn("修改配置", titles)
+        self.assertIn("启用导航", titles)
         for hidden in ("导入地图（YAML）", "导入沙盘工程", "配准 / 新建工程",
                        "连接 / 检查", "启动导航定位", "导入路网（YAML）", "路网标注器…"):
             self.assertNotIn(hidden, titles)
-        # 测试根窗口本身是 withdraw 的，Toplevel 的 wm state 会跟着父窗口，
-        # 所以用调用断言验证打开/关闭，不依赖 Tk 的窗口可见状态。
+        dialog_titles = self._buttons(dialog)
+        self.assertIn("浏览…", dialog_titles)
+        self.assertIn("保存配置", dialog_titles)
+        for removed in ("载入", "立即执行自动流程", "关闭"):
+            self.assertNotIn(removed, dialog_titles)
+        # 弹框内已无「关闭」按钮；窗口右上角 × 仍走 withdraw 隐藏协议，
+        # 避免把常驻弹框销毁掉。测试根窗口本身 withdraw，故用调用断言验证。
         with patch.object(dialog, "deiconify") as show, \
                 patch.object(dialog, "lift") as lift:
             self.feature._open_config_dialog()
@@ -594,6 +600,34 @@ class NavigationStartupTests(unittest.TestCase):
         self.feature._open_config_dialog()
         self.assertEqual(self.feature.project_path.get(), "changed.json",
                          '弹框隐藏而非销毁，配置输入不该丢')
+
+    def test_save_applies_config_immediately_without_extra_step(self):
+        import os
+        import tempfile
+        self.feature._auto["stage"] = "done"
+        self.feature.project_path.set("savedMap/sandbox_nav_ready_20261101/sandbox.json")
+        with patch("carapp.config.CONFIG_PATH",
+                   os.path.join(tempfile.mkdtemp(), "settings.json")):
+            self.feature._save_startup_config(silent=True)
+        self.assertEqual(self.feature._auto["stage"], "load",
+                         '保存配置后应立刻重新执行自动链路，无需再点「载入」')
+        self.assertEqual(self.feature.ctx.cfg["navigation"]["startup"]["project_path"],
+                         "savedMap/sandbox_nav_ready_20261101/sandbox.json")
+
+    def test_config_button_disabled_while_navigation_runs(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True)
+        self.feature.on_tick(self.state.snapshot())
+        self.assertEqual(str(self.feature.btn_config.cget("state")), "disabled")
+        self.feature.session.state.update(running=False, busy=False)
+        self.feature.on_tick(self.state.snapshot())
+        self.assertEqual(str(self.feature.btn_config.cget("state")), "normal")
+
+    def test_enable_navigation_button_reruns_startup_chain(self):
+        self.feature._auto["stage"] = "done"
+        self.feature.btn_enable.invoke()
+        self.assertEqual(self.feature._auto["stage"], "load",
+                         '「启用导航」行为应与原「立即执行自动流程」一致')
 
     def test_save_writes_only_navigation_section_and_never_the_password(self):
         import json

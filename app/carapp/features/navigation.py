@@ -369,7 +369,8 @@ class NavigationFeature(Feature):
         # 主界面只留运行控件：配置 / 连接 / 工程工具全部收进「修改配置」弹框。
         row = tk.Frame(panel, bg=theme.PANEL)
         row.pack(fill="x")
-        self._button(row, "修改配置", self._open_config_dialog, theme.ACCENT)
+        self.btn_config = self._button(row, "修改配置", self._open_config_dialog, theme.ACCENT)
+        self.btn_enable = self._button(row, "启用导航", self._restart_auto_start, theme.OK)
         self.map_label = tk.Label(row, text="未导入地图", bg=theme.PANEL, fg=theme.TEXT_DIM,
                                   anchor="w", font=theme.FONT_SMALL)
         self.map_label.pack(side="left", fill="x", expand=True, padx=6)
@@ -403,7 +404,7 @@ class NavigationFeature(Feature):
         self._button(actions, "■ 停止导航", self.stop_all, theme.ERR)
         self.hint = tk.Label(panel, text="标定或目标模式：左键点选位置，按住拖动设置朝向；右键拖动平移，滚轮缩放。"
                  "“人工路网”模式：左键点空处加节点、点两个节点连边；改完点“保存路网”写回工程。"
-                 "地图、工程与连接参数在「修改配置」里设置，打开本页会自动载入并启动定位。",
+                 "地图、工程与连接参数在「修改配置」里设置，保存后立即生效；「启用导航」可重新执行完整启动流程。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")
         self.status = tk.Label(panel, text=self._status_text, anchor="w", justify="left",
@@ -464,23 +465,12 @@ class NavigationFeature(Feature):
                               map_path=self.map_path.get().strip(),
                               username=self.username.get().strip() or "pi")
         save_preferences(cfg, ("navigation",))
-        if not silent:
-            self._notice("启动配置已保存；下次打开导航页自动生效。")
+        # 保存即生效：直接把新配置送进自动链路，不再需要额外的「载入」步骤。
+        # 运行中 _restart_auto_start 会自己给出提示，不在下面覆盖它。
+        self._restart_auto_start()
+        if not silent and not self._busy():
+            self._notice("启动配置已保存并立即生效。")
         return nav["startup"]
-
-    def _load_project_from_config(self):
-        path = self._resolve_path(self.project_path.get())
-        if not path or not os.path.exists(path):
-            return self._notice("沙盘工程文件不存在：%s" % (path or "未配置"), True)
-        self._save_startup_config(silent=True)
-        return self.sandbox.import_project(path)
-
-    def _load_map_from_config(self):
-        path = self._resolve_path(self.map_path.get())
-        if not path or not os.path.exists(path):
-            return self._notice("地图 YAML 不存在：%s" % (path or "未配置"), True)
-        self._save_startup_config(silent=True)
-        return self.import_map(path)
 
     def _build_config_dialog(self):
         root = self.ctx.root
@@ -499,7 +489,7 @@ class NavigationFeature(Feature):
             box.pack(fill="x", pady=4)
             return box
 
-        def path_row(box, label, variable, title, filetypes, load_command):
+        def path_row(box, label, variable, title, filetypes):
             line = tk.Frame(box, bg=theme.PANEL)
             line.pack(fill="x", pady=2)
             tk.Label(line, text=label, width=10, anchor="w", bg=theme.PANEL,
@@ -514,13 +504,12 @@ class NavigationFeature(Feature):
                     variable.set(chosen)
 
             self._button(line, "浏览…", browse)
-            self._button(line, "载入", load_command)
 
-        cfg_box = section("启动配置（每次打开本页固定加载）")
+        cfg_box = section("启动配置（保存后立即生效）")
         path_row(cfg_box, "沙盘工程", self.project_path, "选择沙盘工程 sandbox.json",
-                 [("沙盘工程", "sandbox.json")], self._load_project_from_config)
+                 [("沙盘工程", "sandbox.json")])
         path_row(cfg_box, "地图 YAML", self.map_path, "选择已保存的地图 YAML",
-                 [("ROS 地图", "*.yaml *.yml")], self._load_map_from_config)
+                 [("ROS 地图", "*.yaml *.yml")])
         line = tk.Frame(cfg_box, bg=theme.PANEL)
         line.pack(fill="x", pady=2)
         tk.Label(line, text="SSH 用户", bg=theme.PANEL, fg=theme.TEXT_DIM,
@@ -537,8 +526,6 @@ class NavigationFeature(Feature):
         line = tk.Frame(cfg_box, bg=theme.PANEL)
         line.pack(fill="x", pady=4)
         self._button(line, "保存配置", self._save_startup_config, theme.OK)
-        self._button(line, "立即执行自动流程", self._restart_auto_start)
-        self._button(line, "关闭", self._close_config_dialog)
         conn = section("连接 / 服务")
         line = tk.Frame(conn, bg=theme.PANEL)
         line.pack(fill="x", pady=2)
@@ -1424,6 +1411,12 @@ class NavigationFeature(Feature):
         self.peer.config(text="当前车：%s" % self.car_config().get("host", ""))
         if hasattr(self, "sandbox_label"):
             self.sandbox_label.config(text=self.sandbox.text)
+        remote = self.session.snapshot() if self.session else {}
+        config_busy = (self._loading or self.engaged or self._busy()
+                       or remote.get("running") or remote.get("busy"))
+        config_btn = self.__dict__.get("btn_config")
+        if config_btn is not None and config_btn.winfo_exists():
+            config_btn.config(state="disabled" if config_busy else "normal")
         btn = self.__dict__.get("btn_import")
         if btn is not None and btn.winfo_exists():
             btn.config(state="disabled" if self._loading or self.engaged or self._busy() else "normal")
