@@ -87,7 +87,13 @@ class NavigationFeature(Feature):
         return self._motion_target or None
 
     def _car_identity(self):
-        car = self.car_config()
+        """当前界面车的身份；必须读 active，不能读被 _motion_target 锁定那台。
+
+        旧实现用 ``self.car_config()``，而它跟着 ``_motion_target`` 走，切车后
+        身份永远不变，``on_vehicle_change`` 也就不触发，于是 SSH 一直连旧车。
+        """
+        getter = getattr(self.ctx, "car_config", None)
+        car = getter() if callable(getter) else self.car_config()
         return car.get("profile_id"), car.get("host"), car.get("transport")
 
     def build(self, parent):
@@ -516,10 +522,14 @@ class NavigationFeature(Feature):
         self.stop_all()
         if self.session:
             retired = self.session
+            # 旧会话不能只关连接：Nav2 目标仍在车端跑，必须显式撤销并停车，
+            # 否则从本页再也停不掉那台车。
+            retired.request_cancel(stop=True)
             retired.close_async()
             self._retired_sessions.append(retired)
             self.session = None
         self.engaged = False
+        self._motion_target = ""
         self._last_frame = None
         self._reset_pose()
         self.monitor.reset()
@@ -528,7 +538,7 @@ class NavigationFeature(Feature):
 
     def start(self):
         remote = self.session.snapshot() if self.session else {}
-        st = self.ctx.state.snapshot()
+        st = self.task_state().snapshot()
         if not self.bundle or self._loading:
             return self._notice("请先导入地图。", True)
         if not remote.get("connected") or not st.get("ws_connected"):
@@ -545,7 +555,8 @@ class NavigationFeature(Feature):
             save_preferences(self.ctx.cfg, ("navigation",))
             upload = self.sandbox.project.upload() if self.sandbox.project else self.bundle.as_upload()
             self._start_record()
-            if not self.session.submit("start", upload, speed=speed, avoid=avoid_settings(self.ctx.cfg)):
+            if not self.session.submit("start", upload, speed=speed,
+                                       avoid=avoid_settings(self.task_config())):
                 self._finish_record()
                 return self._notice("导航服务正在处理操作，请稍后重试。", True)
             self._reset_pose()
@@ -555,11 +566,13 @@ class NavigationFeature(Feature):
             self._notice(str(exc), True)
 
     def finish(self):
+        target = self._motion_target
         self.engaged = False
         self._navigate_after_plan = None
         if self.session:
             self.session.request_cancel(stop=True)
-        self.ctx.stop_base(self._motion_target)
+        self.ctx.stop_base(target)
+        self._motion_target = ""
         self._notice("已请求结束导航服务，等待车端确认停止。")
 
     def select_pose(self, mode, x, y, yaw):
@@ -621,7 +634,7 @@ class NavigationFeature(Feature):
         reasons = []
         remote = self.session.snapshot() if self.session else {}
         scan, now = self.monitor.snapshot(), time.monotonic()
-        state = self.ctx.state.snapshot()
+        state = self.task_state().snapshot()
         if not self.session:
             reasons.append("尚未连接导航服务（点“连接 / 检查”）")
         elif not remote.get("connected"):

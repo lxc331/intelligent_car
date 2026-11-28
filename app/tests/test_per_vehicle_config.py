@@ -356,5 +356,57 @@ class TrackingPerVehicleTests(unittest.TestCase):
         controls._runners[ID_A].cancel.assert_not_called()
 
 
+class NavigationPerVehicleTests(unittest.TestCase):
+    """导航页的身份必须跟当前车走，旧车的 Nav2 目标必须显式撤销。"""
+
+    @staticmethod
+    def make_feature(app):
+        from carapp.features.navigation import NavigationFeature
+        feature = NavigationFeature.__new__(NavigationFeature)
+        feature.ctx = app.ctx
+        feature._motion_target = ID_A
+        feature._retired_sessions = []
+        feature.engaged = False
+        feature._last_frame = None
+        feature._record = None
+        feature._navigate_after_plan = None
+        feature._status_text = ""
+        feature._status_error = False
+        feature.monitor = LaserMonitor()
+        feature._reset_pose = lambda: None
+        feature.sandbox = Mock(motion_active=False)
+        feature.stop_all = Mock()
+        return feature
+
+    def test_identity_follows_active_vehicle_not_motion_target(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        app.registry.set_active(ID_B)
+        identity = feature._car_identity()
+        self.assertEqual(identity[0], ID_B,
+                         "身份必须跟当前车，否则切车后 on_vehicle_change 不触发")
+        self.assertNotEqual(feature._motion_target, ID_B)
+
+    def test_disconnect_cancels_retired_goal_and_clears_target(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        session = Mock()
+        feature.session = session
+        feature.disconnect()
+        session.request_cancel.assert_called_once_with(stop=True)
+        session.close_async.assert_called_once()
+        self.assertIn(session, feature._retired_sessions)
+        self.assertEqual(feature._motion_target, "")
+
+    def test_finish_stops_old_vehicle_then_clears_target(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        feature.session = Mock()
+        with patch.object(app.ctx, "stop_base") as stop:
+            feature.finish()
+        stop.assert_called_once_with(ID_A)
+        self.assertEqual(feature._motion_target, "")
+
+
 if __name__ == '__main__':
     unittest.main()

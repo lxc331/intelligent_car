@@ -26,6 +26,11 @@ class SandboxNavigation:
         self.policy=AvoidancePolicy(AvoidanceSettings.from_config(avoid_settings(cfg)))
         self.text='沙盘道路模式：先配准并保存工程；旧路网仅作离线推演。'
 
+    def _config(self):
+        """按车取配置；离线测试的假 feature 回退全局 cfg。"""
+        getter = getattr(self.feature, "task_config", None)
+        return getter() if callable(getter) else self.feature.ctx.cfg
+
     @property
     def motion_active(self):return self._launch or self._running
 
@@ -104,7 +109,7 @@ class SandboxNavigation:
         project=self.project;goal=f.goal_node.id;blocked=tuple(self._blocked)
         # 车体尺寸只读配置，提示留在界面线程：记录、状态栏都只有界面线程写，
         # 规划线程只负责算路径并把结果放进队列。
-        footprint=sandbox_footprint(f.ctx.cfg)
+        footprint=sandbox_footprint(self._config())
         f._notice('车体判定 %.2f×%.2f m（前 %.2f / 后 %.2f / 半宽 %.2f）' % (
             footprint[0]+footprint[1], footprint[2]*2, footprint[0], footprint[1], footprint[2]))
         def work():
@@ -221,9 +226,9 @@ class SandboxNavigation:
                 if f._stop_requested or not f._ready() or not current or snapshot.get('pose_stale') or math.dist(start[:2],current[:2])>.04 or abs(math.atan2(math.sin(start[2]-current[2]),math.cos(start[2]-current[2])))>.2:
                     if self.policy.state=='rerouting':self.policy.rerouted(False,time.monotonic())
                     f._notice('规划期间位置或控制许可变化，请重新开始导航。',True);continue
-                cost=max(253,min(254,int(f.ctx.cfg.get('navigation',{}).get('sandbox_pass_cost',254))))
+                cost=max(253,min(254,int(self._config().get('navigation',{}).get('sandbox_pass_cost',254))))
                 accepted=f.session.submit('follow_path',route.points,project_id=self.project.metadata['id'],pass_cost=cost,
-                    verify_path=bool(f.ctx.cfg.get('navigation',{}).get('sandbox_verify_path',False)))
+                    verify_path=bool(self._config().get('navigation',{}).get('sandbox_verify_path',False)))
                 if accepted:
                     self._running=True
                     if self.policy.state=='rerouting':self.policy.rerouted(True,time.monotonic())
