@@ -8,6 +8,10 @@
 
 ## 0. 一句话
 
+> **前提**：系统里没有「前台车 / 后台车」，只有**当前被控车**（`registry.active`）。
+> 每台车的连接、状态、相机、帧通道、画面格都是独立且持续存在的；切换被控车只改变
+> UI 的操作目标，不改变任何一台车的运行状态。
+
 把「每个页面各自维护 `_runners` / `_tasks` / `_sessions`」收敛成一套 `VehicleTaskRegistry`：
 **一个页面一个 registry，一个连接一个任务实例**，停止语义、按车互斥、画面租约、切车默认行为全部由基类统一，页面只负责实现 `active()` / `stop()`。
 
@@ -17,14 +21,14 @@
 
 现状（巡航已改，其余各写一套）：
 
-| 页面 | 容器 | 停止入口 | 切车行为 |
+| 页面 | 容器 | 停止入口 | 切换被控车后 |
 |---|---|---|---|
 | 巡航 | `_runners` / `_records` / `_monitors` | `stop_current` / `stop_all` | 继续 |
-| 夹取 | `_tasks`（本次刚加） | `stop_current` / `stop_all` | 继续（一键）；**追踪会停** |
-| 导航 | `session`（单） | `stop_all` | **停**（未声明 keep_task） |
+| 夹取 | `_tasks`（本次刚加） | `stop_current` / `stop_all` | 继续（一键）；一键追踪夹取会停——帧通道接错，见 §5.1 |
+| 导航 | `session`（单） | `stop_all` | **停**（未声明 `keep_task_on_vehicle_change`） |
 | AI | `runner`（单） | `stop_all` | 停 |
-| 建图 | `session`（单） | `stop_all` | 停 |
-| 终端 | `session`（单） | `disconnect` | 停 |
+| 建图 | `session`（单） | `stop_all` | 停（跟随焦点） |
+| 终端 | `session`（单） | `disconnect` | 停（跟随焦点） |
 
 后果：
 
@@ -49,7 +53,7 @@ class VehicleTask:
     vehicle_id = ""
 
     def active(self) -> bool:
-        """是否正在占用底盘/连接（决定按车互斥、画面租约、后台继续）。"""
+        """是否正在占用底盘/连接（决定按车互斥、画面租约、切车后是否继续）。"""
         return False
 
     def stop(self) -> None:
@@ -231,36 +235,40 @@ class CruiseFeature(Feature):
 
 ## 4. 逐页接入对照
 
-| 页面 | registry key | Task 类持有 | `keep_task` | 备注 |
+| 页面 | registry key | Task 类持有 | 切换被控车后 | 备注 |
 |---|---|---|---|---|
-| 巡航 | `cruise` | runner / record / monitor | ✅ True | 样板 |
-| 夹取 | `gripper` | 动作线程 / `abort` / `jog_evt` / 追踪 runner / tracker | ✅ True | 见 §5.1 |
-| 视觉追踪 | 并入 `gripper` | 同上 | ✅ True | 不再单独一个 registry |
-| 导航 | `navigation` | session / MapModel / goal / record / sandbox | ✅ True | 见 §5.2 |
-| AI 大模型 | `ai` | `AIActionRunner` / plan | ✅ True | 任务很短，收益中等 |
-| 建图 | `mapping` | SSH session / record | ❌ False | 语义上跟随焦点 |
-| 终端 | `terminal` | SSH session / buffer | ❌ False | 语义上跟随焦点 |
-| 遥控 | `remote` | `TeleopController` | ❌ False | 手动按键必须跟随焦点 |
+| 巡航 | `cruise` | runner / record / monitor | 继续 | 样板 |
+| 夹取 | `gripper` | 动作线程 / `abort` / `jog_evt` / 追踪 runner / tracker | 继续 | 见 §5.1 |
+| 视觉追踪 | 并入 `gripper` | 同上 | 继续 | 不再单独一个 registry |
+| 导航 | `navigation` | session / MapModel / goal / record / sandbox | 继续 | 见 §5.2 |
+| AI 大模型 | `ai` | `AIActionRunner` / plan | 继续 | 任务很短，收益中等 |
+| 建图 | `mapping` | SSH session / record | 断开（跟随焦点） | 地图/录像只服务一个界面 |
+| 终端 | `terminal` | SSH session / buffer | 断开（跟随焦点） | 键盘输入必须发到看到的车 |
+| 遥控 | `remote` | `TeleopController` | 断开（跟随焦点） | 手动按键必须跟随焦点 |
 
-`keep_task_on_vehicle_change` 建议**逐步改为默认 True**，显式写 False 的页面必须能说清「为什么切车必须断开」。
+`keep_task_on_vehicle_change` 建议**逐步改为默认 True**（即不跟随焦点），显式写 False 的页面必须能说清「为什么切换被控车必须断开」。
 
 ---
 
 ## 5. 两个不能统一的东西
 
-### 5.1 追踪的帧源（一键追踪夹取切车会停的根因）
+### 5.1 一键追踪夹取：帧通道接错了，不是「没有帧」
 
-现状：`on_frame` 只把**当前车**画面送进 tracker，切走后后台车收不到帧，`frame_timeout` 到点就停。这是安全取舍，不是 bug，但用户期望继续。
+**事实**：每台车的帧一直都在。画面墙的 `CameraPanel` 用
+`add_session_frame_listener(vehicle_id, cb)`，每格一条独立通道；「全部车」模式下
+`_sync_streams` 也给所有会话持有画面租约。切走被控车之后，那台车的画面仍然在推帧、
+仍然在显示。
 
-设计：
+**出问题的只有一处**：`TrackingPickControls` 用的是公共通道
+`ctx.add_frame_listener(self.on_frame)`，而公共通道只广播**被控车**的帧。于是切车后：
+
+- 它收到的是新车画面 → tracker 把新车的目标当成旧车的（会朝错误方向开车）；
+- 加上我之前的守卫「非被控车不吃帧」→ 变成收不到帧，`frame_timeout` 到点就停。
+
+**修复**：让它和画面墙用同一条按车通道，而不是另造一套「后台帧」：
 
 ```python
-class GripperTask(VehicleTask):
-    def __init__(...):
-        self.tracker = ColorTracker(...)     # 每车一个
-        self.runner = None
-
-class GripperFeature(Feature):
+class TrackingPickControls:
     def _ensure_frames(self):
         app, registry = self.ctx.app, self.ctx.app.registry
         for session in registry.all():
@@ -272,24 +280,27 @@ class GripperFeature(Feature):
             self._frame_targets.add(session.id)
 
     def _on_frame_for(self, vehicle_id, timestamp, payload, mode):
-        task = self._gripper.peek(vehicle_id)
-        if task is None or not task.wants_frames():
+        # 只把该车自己的帧送进它自己的 tracker
+        if not self.available:
             return
         camera = self.ctx.camera_for(vehicle_id)
         if getattr(camera, "topic", None) != "/image_raw":
             return
-        task.tracker.submit(payload)
+        self._tracker_for(vehicle_id).submit(payload)
 ```
 
-- `wants_frames()`：只有「准备中 / 追踪中」的车才处理帧，其他车不耗 CPU；
+- 每车一个 `ColorTracker`（已经做了），两台车的颜色目标不会互相覆盖；
+- `wants_frames()` 只是省 CPU 的优化（只处理「准备中 / 追踪中」的车），不是正确性前提；
 - 会话移除时 `remove_session_frame_listener`；
-- 公共帧通道保留给无 `vehicle_id` 的旧面板。
+- 公共帧通道保留给没有 `vehicle_id` 的旧面板。
+
+修完之后：切走被控车，追踪任务继续用**自己那台车**的帧跑完，既不会停，也不会走错画面。
 
 ### 5.2 导航的 UI（切车后显示哪台车的地图）
 
 `NavigationTask` 持有自己的 `MapModel` / `goal` / `record` / `sandbox`；页面在 `on_tick` 里只画 `tasks.get(active).snapshot()`。
 
-- 切车：UI 切到新车任务（可能是空地图），**旧车任务不 disconnect**；
+- 切车：UI 切到新车任务（可能是空地图），**其它车的任务不 disconnect**；
 - 顶栏/状态条显示「1 号车导航中」；
 - `stop_current` 只停 UI 当前车，`stop_all` 停全部；
 - 这是 2.2b 的内容，和本次 registry 一起做才完整。
@@ -300,7 +311,7 @@ class GripperFeature(Feature):
 
 1. **地基**（不改行为）：`core/vehicle_tasks.py` + `Feature.tasks()` / 默认 `motion_vehicle_ids` / `stop_current` / `stop_all`；单测覆盖 registry。
 2. **巡航**：`_runners` / `_records` 收进 `CruiseTask`，删掉页面里的三个容器和停止方法。
-3. **夹取 + 追踪**：动作状态收进 `GripperTask`；实现按车帧订阅（§5.1）；删掉 `on_frame` 的「后台车不吃帧」守卫。
+3. **夹取 + 追踪**：动作状态收进 `GripperTask`；实现按车帧订阅（§5.1）；删掉 `on_frame` 的「非被控车不吃帧」守卫。
 4. **AI**：`runner` 收进 `AITask`。
 5. **导航**：`NavigationTask` + UI 切换（§5.2）。
 6. **建图/终端/遥控**：只做结构迁移，保持 `keep_task=False`。
@@ -331,4 +342,4 @@ class GripperFeature(Feature):
 - 不引入事件总线 / DI 容器 / 依赖注入框架；
 - 不改 `settings.json` 结构；
 - 不追求「一个页面同时操作 N 台车」的 UI；
-- 建图/终端/遥控不强行改成后台继续——它们语义上就是跟随焦点。
+- 建图/终端/遥控不强行改成切车后继续——它们语义上就是跟随焦点。
