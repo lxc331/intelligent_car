@@ -29,7 +29,10 @@ class TrackingPickControls:
         # 每台车一个颜色追踪器：共享一个 tracker 时，2 号车的帧会覆盖 1 号车
         # 的目标，让旧车的 runner 朝新车的目标开车。
         self._trackers = {}
-        self.ctx.add_frame_listener(self.on_frame)
+        # 按车帧通道：每台车一条，和画面墙同一机制。公共通道只广播被控车，
+        # 追踪任务跨车继续时不能再用它（那会把新车的画面当成旧车的目标）。
+        self._frame_listeners = {}
+        self._ensure_frames()
         box = owner._section(parent, "视觉追踪夹取（目标需在视野内，首次先标定）")
         row = tk.Frame(box, bg=theme.PANEL)
         row.pack(fill="x")
@@ -115,17 +118,37 @@ class TrackingPickControls:
             cal = dict(cal, host=identity)
         return cal
 
-    def on_frame(self, timestamp, payload, mode):
+    def _ensure_frames(self):
+        """给每台车订一条按车帧通道；新会话加入后由 tick 补订。"""
+        listeners = getattr(self, "_frame_listeners", None)
+        if listeners is None:
+            listeners = self._frame_listeners = {}
+        app = getattr(self.ctx, "app", None)
+        registry = getattr(app, "registry", None)
+        adder = getattr(app, "add_session_frame_listener", None)
+        if registry is None or not callable(adder):
+            return
+        for session in registry.all():
+            if session.id in listeners:
+                continue
+            cb = lambda ts, p, m, v=session.id: self.on_frame(v, ts, p, m)
+            adder(session.id, cb)
+            listeners[session.id] = cb
+
+    def _camera_for(self, vehicle_id):
+        getter = getattr(self.ctx, "camera_for", None)
+        if callable(getter):
+            return getter(vehicle_id)
+        return getattr(getattr(self.ctx, "app", None), "camera", None)
+
+    def on_frame(self, vehicle_id, timestamp, payload, mode):
+        """只把该车自己的帧送进它自己的 tracker。"""
         if not self.available:
             return
-        target = getattr(self.owner, "task_vehicle_id", None)
-        active = getattr(self.ctx, "active_vehicle_id", None)
-        if target and active and target != active:
-            # 公共帧通道只送当前车的画面。后台车在追踪时宁可不吃帧，也不能
-            # 拿另一台车的画面继续走（会朝错误方向开车）。
+        camera = self._camera_for(vehicle_id)
+        if camera is not None and getattr(camera, "topic", "/image_raw") != "/image_raw":
             return
-        if getattr(self.ctx.app, "cam_topic", None) == "/image_raw":
-            self._tracker_for(target).submit(payload)
+        self._tracker_for(vehicle_id).submit(payload)
 
     def reset(self):
         self.prepared_at = 0
@@ -367,6 +390,7 @@ class TrackingPickControls:
 
     def background_tick(self, state):
         """Refresh shared overlays even while the controls' page is hidden."""
+        self._ensure_frames()
         obs = self.tracker.snapshot()
         target = obs.get("target") if time.monotonic()-obs["seen_at"] <= self.cfg["frame_timeout"] else None
         cal = self.calibration()
@@ -400,3 +424,12 @@ class TrackingPickControls:
             tracker.stop()
         self._trackers.clear()
         self._runners.clear()
+        app = getattr(self.ctx, "app", None)
+        remover = getattr(app, "remove_session_frame_listener", None)
+        if callable(remover):
+            for vid, cb in list(getattr(self, "_frame_listeners", {}).items()):
+                try:
+                    remover(vid, cb)
+                except Exception:
+                    pass
+        self._frame_listeners = {}

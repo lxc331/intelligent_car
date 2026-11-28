@@ -355,6 +355,19 @@ class TrackingPerVehicleTests(unittest.TestCase):
         controls._runners[ID_B].cancel.assert_called_once()
         controls._runners[ID_A].cancel.assert_not_called()
 
+    def test_frames_go_to_their_own_vehicle_tracker(self):
+        """切走被控车后，追踪任务继续吃自己那台车的帧，不会串。"""
+        controls = TrackingPickControls.__new__(TrackingPickControls)
+        controls.ctx = types.SimpleNamespace(
+            camera_for=lambda vid: types.SimpleNamespace(topic="/image_raw"))
+        controls.owner = types.SimpleNamespace(task_vehicle_id=ID_A)
+        controls.available = True
+        tracker_a, tracker_b = Mock(), Mock()
+        controls._trackers = {ID_A: tracker_a, ID_B: tracker_b}
+        controls.on_frame(ID_A, 0., b"a", "jpeg")
+        tracker_a.submit.assert_called_once_with(b"a")
+        tracker_b.submit.assert_not_called()
+
 
 class NavigationPerVehicleTests(unittest.TestCase):
     """导航页的身份必须跟当前车走，旧车的 Nav2 目标必须显式撤销。"""
