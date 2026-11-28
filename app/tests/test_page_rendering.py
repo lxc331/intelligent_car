@@ -112,9 +112,14 @@ class BackgroundMaintenanceTests(unittest.TestCase):
         feature = CruiseFeature.__new__(CruiseFeature)
         feature._flush_frames = Mock()
         feature._finish_record = Mock()
-        feature.record_dir = "local-only-record"
-        feature.ctx = types.SimpleNamespace(state=CarState())
-        feature.runner = types.SimpleNamespace(running=False)
+        runner = types.SimpleNamespace(
+            running=False, thread=None,
+            policy=types.SimpleNamespace(waiting_for_scan=False))
+        feature._runners = {"HW-A": runner}
+        feature._records = {"HW-A": dict(dir="local-only-record")}
+        feature.ctx = types.SimpleNamespace(
+            active_vehicle_id="HW-A", state=CarState(),
+            state_for=lambda vid: CarState())
         feature.on_background_tick({})
         feature._flush_frames.assert_called_once()
         feature._finish_record.assert_called_once()

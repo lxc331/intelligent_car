@@ -137,22 +137,25 @@ class VendorCruiseWidgetTests(unittest.TestCase):
 
     def test_mode_switch_closes_previous_record_before_changing_mode_and_never_restarts(self):
         feature = self.feature
+        vid = feature.ctx.active_vehicle_id
         with tempfile.TemporaryDirectory() as folder:
-            feature.record_dir = folder
-            feature.record_camera = self.camera
-            feature.record_settings = dict(feature.runner.settings.__dict__)
-            feature.owns_recording = True
+            record = feature._record_for(vid)
+            record.update(dir=folder, camera=self.camera,
+                          settings=dict(feature.runner.settings.__dict__))
+            record["owns"] = True
+            record["events"] = []
+            record["pending"] = []
             self.camera.recording = True
             feature.runner.running = True
             feature.cam._last_frame = (0., b"frame", "jpeg")
-            feature._notify("避障测试记录")
+            feature._notify(vid, "避障测试记录")
             feature.mode.set("follow")
             with patch("carapp.features.cruise.save_config"), patch.object(feature.runner, "start") as start:
                 feature._mode_changed()
             start.assert_not_called()
             self.assertFalse(feature.motion_active)
             self.assertFalse(self.camera.recording)
-            self.assertIsNone(feature.record_dir)
+            self.assertIsNone(record["dir"])
             self.assertEqual(feature.runner.settings.mode, "follow")
             self.assertIn("后退", feature.mode_help.cget("text"))
             report = json.loads((Path(folder)/"运行记录.json").read_text(encoding="utf-8"))
@@ -184,15 +187,18 @@ class VendorCruiseWidgetTests(unittest.TestCase):
 
     def test_notification_defers_disk_io_and_preserves_borrowed_recording(self):
         feature = self.feature
+        vid = feature.ctx.active_vehicle_id
         with tempfile.TemporaryDirectory() as folder:
-            feature.record_dir = folder
-            feature.record_camera = self.camera
-            feature.record_settings = dict(feature.runner.settings.__dict__)
-            feature.owns_recording = False
+            record = feature._record_for(vid)
+            record.update(dir=folder, camera=self.camera,
+                          settings=dict(feature.runner.settings.__dict__))
+            record["owns"] = False
+            record["events"] = []
+            record["pending"] = []
             self.camera.recording = True
             feature.cam._last_frame = (0., b"jpeg", "jpeg")
             with patch("builtins.open", side_effect=AssertionError("worker must not write files")):
-                feature._notify("通知")
+                feature._notify(vid, "通知")
             feature.stop_all()
             self.assertTrue(self.camera.recording)
             self.assertTrue((Path(folder)/"运行记录.json").exists())

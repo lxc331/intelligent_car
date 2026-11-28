@@ -292,6 +292,13 @@ class App:
         for feature in getattr(self, "features", ()):
             if not getattr(feature, "motion_active", False):
                 continue
+            # 一个页面可能同时跑多台车（每台一个任务实例）；旧页面仍只有单值。
+            ids = getattr(feature, "motion_vehicle_ids", None)
+            if isinstance(ids, (set, frozenset, list, tuple)):
+                for vehicle_id in ids:
+                    if vehicle_id and self.registry.get(vehicle_id) is not None:
+                        targets.add(vehicle_id)
+                continue
             vehicle_id = getattr(feature, "motion_vehicle_id", None)
             if vehicle_id and self.registry.get(vehicle_id) is not None:
                 targets.add(vehicle_id)

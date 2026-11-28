@@ -6,12 +6,15 @@
 切车不再把任何一台车的云台限位 / host / 身份写回全局 cfg。
 """
 import copy
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from carapp.config import CALIBRATIONS, DEFAULTS, effective_config
+from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vehicle_registry import VehicleRegistry
 from carapp.features.base import Feature
+from carapp.features.cruise import CruiseFeature
 from app_support import make_app, make_session
 
 HOST_A, HOST_B = "192.168.167.118", "192.168.167.136"
@@ -222,6 +225,81 @@ class FrameHandlerSwapTests(unittest.TestCase):
         car_a, car_b = app.registry.get(ID_A), app.registry.get(ID_B)
         self.assertIsNone(car_a.camera.frame_handler, "非当前车不再做红绿灯检测")
         self.assertIs(car_b.camera.frame_handler, car_b.frame_handler)
+
+
+class CruisePerVehicleTests(unittest.TestCase):
+    """同一页面可以同时跑多台车的巡航：启动互不阻塞、停止只停当前车。
+
+    旧实现只有一个 CruiseRunner：1 号车在跑时切到 2 号车，2 号车的「启动巡航」
+    被 runner.running 静默挡住，「停止巡航」也只停 1 号车。
+    """
+
+    @staticmethod
+    def make_feature(app):
+        feature = CruiseFeature.__new__(CruiseFeature)
+        feature.ctx = app.ctx
+        feature.active = True
+        feature.monitor = LaserMonitor()
+        feature._monitors = {}
+        feature._runners = {}
+        feature._records = {}
+        feature.record_lock = threading.RLock()
+        return feature
+
+    def test_each_vehicle_gets_an_independent_runner(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        app.features = [feature]
+        runner_a = feature.runner_for(ID_A)
+        runner_b = feature.runner_for(ID_B)
+        self.assertIsNot(runner_a, runner_b, "每台车必须有独立巡航器")
+        self.assertIs(feature.runner_for(ID_A), runner_a, "同一台车复用同一个巡航器")
+
+    def test_switching_to_second_car_gets_its_own_runner(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        app.features = [feature]
+        runner_a = feature.runner_for(ID_A)
+        runner_a.running = True
+        runner_a.target = ID_A
+        app.registry.set_active(ID_B)
+        runner_b = feature.runner
+        self.assertFalse(runner_b.running,
+                         "切到 2 号车应拿到 2 号车自己的巡航器，不该被 1 号车挡住")
+        runner_b.running = True
+        runner_b.target = ID_B
+        self.assertEqual(feature.motion_vehicle_ids, {ID_A, ID_B})
+        self.assertEqual(set(app._stream_targets()), {ID_A, ID_B},
+                         "两台车都在跑，画面租约都要保留")
+
+    def test_stop_current_only_stops_the_selected_vehicle(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        app.features = [feature]
+        runner_a = feature.runner_for(ID_A)
+        runner_a.running = True
+        runner_a.target = ID_A
+        runner_b = feature.runner_for(ID_B)
+        runner_b.running = True
+        runner_b.target = ID_B
+        app.registry.set_active(ID_B)
+        feature.stop_current()
+        self.assertFalse(runner_b.running, "停止巡航只应停当前车")
+        self.assertTrue(runner_a.running, "1 号车必须继续巡航")
+
+    def test_stop_everywhere_still_stops_all_vehicles(self):
+        app = two_cars_with_views()
+        feature = self.make_feature(app)
+        app.features = [feature]
+        runner_a = feature.runner_for(ID_A)
+        runner_a.running = True
+        runner_a.target = ID_A
+        runner_b = feature.runner_for(ID_B)
+        runner_b.running = True
+        runner_b.target = ID_B
+        app.stop_all_motion()
+        self.assertFalse(runner_a.running, "顶部停止全部必须停掉 1 号车")
+        self.assertFalse(runner_b.running, "顶部停止全部必须停掉 2 号车")
 
 
 if __name__ == '__main__':

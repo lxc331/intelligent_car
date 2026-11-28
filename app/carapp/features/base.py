@@ -70,15 +70,24 @@ class AppContext:
         """
         features = getattr(self.app, "features", ())
 
+        def owners(feature):
+            """这个功能当前占用哪些车的底盘。
+
+            ``motion_vehicle_ids`` 让一个页面同时跑多台车的任务（每台车一个
+            实例）；没有该属性的旧页面仍按单个 ``motion_vehicle_id`` 处理。
+            """
+            ids = getattr(feature, "motion_vehicle_ids", None)
+            if isinstance(ids, (set, frozenset, list, tuple)):
+                return set(ids)
+            owner = getattr(feature, "motion_vehicle_id", None)
+            return {owner if owner is not None else self.active_vehicle_id}
+
         def relevant(feature):
             if feature is exclude or not feature.motion_active:
                 return False
             if vehicle_id is None:
                 return True
-            owner = getattr(feature, "motion_vehicle_id", None)
-            if owner is None:
-                owner = self.active_vehicle_id
-            return owner == vehicle_id
+            return vehicle_id in owners(feature)
 
         return any(relevant(feature) for feature in features)
 
