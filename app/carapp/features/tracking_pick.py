@@ -250,7 +250,7 @@ class TrackingPickControls:
                        created=time.strftime("%Y-%m-%d %H:%M:%S"), version=2, contact_confirmed=True)
             self.cfg["calibrations"][self.key()] = cal
             save_preferences(self.ctx.cfg, ("tracking_pick",))
-            path = self.ctx.save_dir("追踪夹取/标定")
+            path = self.ctx.save_dir("追踪夹取/标定", self.car_identity())
             if self.tracker.last_payload:
                 with open(os.path.join(path, "标定_%s.jpg" % time.strftime("%Y%m%d_%H%M%S")), "wb") as f:
                     f.write(self.tracker.last_payload)
@@ -311,7 +311,7 @@ class TrackingPickControls:
             return
         self.ctx.log("追踪夹取：开始追踪，标定线 y=%.3f（目标 y 到线才合爪；最后 %.0f%% 画面高度只直行）"
                      % (cal["y"], run_cfg.get("straight_margin", .12) * 100))
-        self.record_dir = self.ctx.save_dir("追踪夹取/"+time.strftime("%Y%m%d_%H%M%S"))
+        self.record_dir = self.ctx.save_dir("追踪夹取/"+time.strftime("%Y%m%d_%H%M%S"), target)
         task = (self.owner._task_for(target) if hasattr(self.owner, "_task_for") else None)
         if task is not None:
             task.busy = True

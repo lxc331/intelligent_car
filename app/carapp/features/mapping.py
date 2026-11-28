@@ -26,6 +26,9 @@ class MappingFeature(Feature):
     key = "mapping"
     title = "沙盘建模 + 实时展示"
     stop_on_focus_loss = False
+    # 建图**刻意**跟随焦点：这里的遥控是手动驾驶，必须只对眼前这台车生效；
+    # 而车端 SLAM 与地图留在车上，切换后重新连接即可，页面级会话没有并行收益。
+    keep_task_on_vehicle_change = False
     SCOPES = {"ClawPi 容器": "container", "小车宿主机": "host"}
 
     def __init__(self, ctx):
@@ -445,7 +448,8 @@ class MappingFeature(Feature):
         self._finish_record()
         camera = self.task_camera()
         self._record_error = False
-        folder = self.ctx.save_dir("沙盘建图/" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        folder = self.ctx.save_dir("沙盘建图/" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
+                                   self.task_vehicle_id)
         self._record = MappingRecord(folder, camera, self._identity)
         self._keyframe("建图准备")
         self.ctx.log("建图操作记录直接保存在电脑：" + str(self._record.folder))

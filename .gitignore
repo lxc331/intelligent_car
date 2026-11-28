@@ -6,6 +6,7 @@ __pycache__/
 *.py[cod]
 
 # Local agent work and generated captures
+/.tools/
 /.work/
 /.workbuddy/
 

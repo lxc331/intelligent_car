@@ -1241,7 +1241,8 @@ class NavigationFeature(Feature):
     def _start_record(self):
         self._finish_record()
         self._reported_paths.clear()
-        folder = self.ctx.save_dir("沙盘导航/" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        folder = self.ctx.save_dir("沙盘导航/" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
+                                   self.task_vehicle_id)
         self._record = NavigationRecord(folder, self.task_camera(), self._identity)
         self._keyframe("导航准备")
         self.ctx.log("导航录像和关键帧直接保存在电脑：" + str(self._record.folder))

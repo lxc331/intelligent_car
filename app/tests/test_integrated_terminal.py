@@ -144,7 +144,10 @@ class TerminalWidgetTests(unittest.TestCase):
             feature.keypress(types.SimpleNamespace(state=0,keysym='Return',char=''))
             self.assertEqual(sent,['\x03','\x1b[A','\r'])
             feature.on_vehicle_change()
-            self.assertEqual(feature.tree.get_children(),())
+            self.assertEqual(len(feature.tree.get_children()),2,
+                             "切车不再清空本车列表；切回来仍能看到这台车的目录")
+            self.assertEqual(feature._task('HW-OTHER')._items,{},
+                             "另一台车有自己的目录状态")
         finally:
             feature.on_close();root.destroy()
 

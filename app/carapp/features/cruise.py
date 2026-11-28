@@ -286,7 +286,8 @@ class CruiseFeature(Feature):
                 raise ValueError("等待实时画面就绪后才能启动并记录巡航")
             record = self._record_for(self.ctx.active_vehicle_id)
             record["dir"] = self.ctx.save_dir(
-                "自动巡航/"+datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+                "自动巡航/"+datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
+                self.task_vehicle_id)
             record["camera"], record["owns"] = camera, not camera.recording
             record["settings"] = asdict(runner.settings)
             record["events"] = []

@@ -130,19 +130,19 @@ class BackgroundMaintenanceTests(unittest.TestCase):
         feature._finish_record.assert_called_once()
 
     def test_terminal_consumes_hidden_output_but_defers_text_and_file_rendering(self):
-        feature = TerminalFeature.__new__(TerminalFeature)
+        cfg = copy.deepcopy(DEFAULTS)
+        feature = TerminalFeature(types.SimpleNamespace(cfg=cfg, log=lambda message: None))
+        feature.available = True
         feature._closed = False
         feature._identity = ("host", "vehicle", "wired")
         feature.identity = lambda:feature._identity
-        feature.available = True
         feature._auto_attempted = True
-        feature._pending_directory = None
-        feature._pending_files = []
         feature._listing_request = 4
         feature.remote_scope = lambda:"host"
         feature.model = TerminalBuffer(30, 8)
         feature.model.render = Mock(wraps=feature.model.render)
-        feature.session = types.SimpleNamespace(generation=3, events=queue.Queue())
+        feature.session = types.SimpleNamespace(generation=3, events=queue.Queue(),
+                                                connected=False, resize=Mock())
         feature.session.events.put((3, "data", "new remote output"))
         directory = {"path":"/new", "request_id":4, "scope":"host"}
         feature.session.events.put((3, "directory", directory))
@@ -151,6 +151,11 @@ class BackgroundMaintenanceTests(unittest.TestCase):
         feature.session.events.put((3, "directory", {"path":"/old", "request_id":3, "scope":"host"}))
         feature.session.events.put((3, "directory", {"path":"/wrong-scope", "request_id":4, "scope":"container"}))
         feature.session.events.put((3, "file", {"path":"/new/file"}))
+        # 界面零件用替身：隐藏页只消费事件，不该碰它们。
+        feature.status = Mock(); feature.connect_button = Mock()
+        feature.path = Mock(); feature.file_status = Mock(); feature.peer = Mock()
+        feature.tree = Mock(); feature.tree.get_children.return_value = ()
+        feature._text_dimensions = lambda task:(80, 24)
         feature.fit_terminal = Mock()
         feature.directory_result = Mock()
         feature.file_result = Mock()
@@ -162,6 +167,7 @@ class BackgroundMaintenanceTests(unittest.TestCase):
         feature.fit_terminal.assert_not_called()
         feature.directory_result.assert_not_called()
         feature.file_result.assert_not_called()
+        feature.status.configure.assert_not_called()
         self.assertTrue(feature.session.events.empty())
         feature.on_tick({})
         feature.directory_result.assert_called_once_with(directory)

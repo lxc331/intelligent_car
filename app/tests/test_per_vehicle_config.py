@@ -14,10 +14,11 @@ from unittest.mock import Mock, patch
 from carapp.config import CALIBRATIONS, DEFAULTS, effective_config
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vehicle_registry import VehicleRegistry
-from carapp.features.base import Feature
+from carapp.features.base import AppContext, Feature
 from carapp.features.cruise import CruiseFeature, CruiseTask
 from carapp.features.gripper import GripperFeature
 from carapp.features.tracking_pick import TrackingPickControls
+from carapp.model.state import CarState
 from app_support import make_app, make_session
 
 HOST_A, HOST_B = "192.168.167.118", "192.168.167.136"
@@ -433,6 +434,64 @@ class InterlockPerVehicleTests(unittest.TestCase):
             control._rebuild_look(ID_B)
         self.assertEqual(control.look.dip, 1500, "俯角应取 2 号车的标定")
         self.assertEqual(control.look.pitch, 1800, "仰角应取 2 号车的标定")
+
+
+class TerminalPerVehicleTests(unittest.TestCase):
+    """终端：一台车一条 shell，切车只换显示，不打断另一台。"""
+
+    class Registry:
+        def __init__(self, ids):
+            self.active_id = ids[0]
+            self._sessions = {vid: types.SimpleNamespace(id=vid, config={}) for vid in ids}
+
+        @property
+        def active(self):
+            return self._sessions.get(self.active_id)
+
+        def get(self, vehicle_id):
+            return self._sessions.get(vehicle_id)
+
+        def all(self):
+            return list(self._sessions.values())
+
+    def setUp(self):
+        cfg = copy.deepcopy(DEFAULTS)
+        app = types.SimpleNamespace(cfg=cfg, state=CarState(), log=lambda message: None,
+                                    registry=self.Registry([ID_A, ID_B]))
+        self.ctx = AppContext(app)
+        from carapp.features.terminal import TerminalFeature
+        self.feature = TerminalFeature(self.ctx)
+        self.feature.available = False       # 不建 Tk 控件，只验证按车容器
+
+    def test_each_vehicle_owns_its_shell(self):
+        a, b = self.feature._task(ID_A), self.feature._task(ID_B)
+        self.assertIsNot(a, b)
+        a.session, b.session = Mock(), Mock()
+        self.assertIs(self.feature.session, a.session)
+        self.ctx.app.registry.active_id = ID_B
+        self.assertIs(self.feature.session, b.session, "切车后读到的是 2 号车自己的 shell")
+        self.feature.stop_all()
+        a.session.disconnect.assert_called_once()
+        b.session.disconnect.assert_called_once()
+        self.feature.on_close()
+
+
+class SaveDirPerVehicleTests(unittest.TestCase):
+    def test_recording_directories_are_separated_by_vehicle(self):
+        import os
+        import tempfile
+        cfg = copy.deepcopy(DEFAULTS)
+        with tempfile.TemporaryDirectory() as folder:
+            cfg["camera"]["save_dir"] = folder
+            ctx = AppContext(types.SimpleNamespace(cfg=cfg, state=CarState(),
+                                                   log=lambda message: None))
+            first = ctx.save_dir("自动巡航/20261128_160000", ID_A)
+            second = ctx.save_dir("自动巡航/20261128_160000", ID_B)
+            self.assertNotEqual(first, second, "两车同秒录像不能写进同一个目录")
+            self.assertIn(ID_A, first)
+            self.assertIn(ID_B, second)
+            self.assertNotIn(ID_B, first)
+            self.assertTrue(os.path.isdir(first) and os.path.isdir(second))
 
 
 if __name__ == '__main__':

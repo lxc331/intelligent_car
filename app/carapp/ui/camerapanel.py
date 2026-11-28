@@ -187,6 +187,18 @@ class CameraPanel(tk.Frame):
         self._last_frame = None
         self.btn_rec.config(text=self._rec_text(False), fg=theme.TEXT)
 
+    def _save_vehicle(self):
+        """抓帧/录像按车分开；跟随焦点的面板用当前车。"""
+        return getattr(self, "vehicle_id", None) or getattr(self.ctx, "active_vehicle_id", "") or None
+
+    def _save_dir(self, sub=""):
+        """本机保存目录；旧测试的假 ctx.save_dir 只接受无参调用。"""
+        vehicle = self._save_vehicle()
+        try:
+            return self.ctx.save_dir(sub, vehicle)
+        except TypeError:
+            return self.ctx.save_dir() if not sub else self.ctx.save_dir(sub)
+
     def snapshot(self):
         camera = self._camera()
         if not self._last_frame or camera is None or self._frame_camera is not camera:
@@ -194,7 +206,9 @@ class CameraPanel(tk.Frame):
             return
         ts, payload, mode = self._last_frame
         ext = "jpg" if mode == "jpeg" else "png"
-        path = "%s/抓帧_%s.%s" % (self.ctx.save_dir(), time.strftime("%Y%m%d_%H%M%S"), ext)
+        # 按车分目录：两车同秒抓帧不会重名，也看得出是哪台车的画面。
+        path = "%s/抓帧_%s.%s" % (self._save_dir(),
+                                  time.strftime("%Y%m%d_%H%M%S"), ext)
         with open(path, "wb") as f:
             f.write(payload)
         self.ctx.log("抓帧已保存：%s（%.1f KB）" % (path, len(payload) / 1024))
@@ -205,7 +219,7 @@ class CameraPanel(tk.Frame):
             self.ctx.log("录制失败：摄像头未连接")
             return
         if not cam.recording:
-            path = cam.start_record(self.ctx.save_dir("预览录像"))
+            path = cam.start_record(self._save_dir("预览录像"))
             self._recording = True
             self.btn_rec.config(text=self._rec_text(True), fg=theme.WARN)
             self.ctx.log("开始录制（保存在本机）：%s" % path)

@@ -201,9 +201,12 @@ class AppContext:
         session = registry.get(vehicle_id)
         return session is not None and bool(getattr(session, "connected", True))
 
-    def save_dir(self, sub=""):
+    def save_dir(self, sub="", vehicle_id=None):
+        """本机保存目录；传 vehicle_id 时按车分开，避免两车同秒互相覆盖。"""
         base = self.cfg["camera"].get("save_dir", "捕获")
         path = base if os.path.isabs(base) else os.path.join(APP_DIR, base)
+        if vehicle_id:
+            sub = os.path.join(str(vehicle_id), sub) if sub else str(vehicle_id)
         if sub:
             path = os.path.join(path, sub)
         os.makedirs(path, exist_ok=True)

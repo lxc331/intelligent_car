@@ -95,6 +95,7 @@ class ControlSafetyTests(unittest.TestCase):
             panel = types.SimpleNamespace(_pending=None, _last_frame=(0, b'jpeg-data', 'jpeg'),
                        _frame_camera=camera, vehicle_id=None,
                        _camera=lambda: camera,
+                       _save_dir=lambda sub="": folder,
                        ctx=types.SimpleNamespace(app=types.SimpleNamespace(camera=camera),
                        save_dir=lambda: folder, log=self.logs.append))
             CameraPanel.snapshot(panel)

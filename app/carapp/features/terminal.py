@@ -12,27 +12,152 @@ from tkinter import ttk
 from carapp.config import APP_DIR
 from carapp.core.ssh_session import SSHSession
 from carapp.core.credentials import local_password as local_login
+from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.ui import theme
+
+# 一台车一条 SSH 会话与一份终端缓冲：切换被控车只是换显示，另一台的 shell
+# 继续活着（回滚缓冲也还在）。清单之外的属性是界面控件与输入框。
+_TERM_FIELDS = frozenset((
+    "session", "model", "_identity", "_auto_attempted", "_request",
+    "_listing_request", "_items", "_last_dimensions", "_pending_directory",
+    "_pending_files",
+))
+
+
+class TerminalTask(VehicleTask):
+    """一台车的终端实例：SSH 会话 + 屏幕缓冲 + 目录浏览状态。"""
+
+    def __init__(self, feature, vehicle_id):
+        self.feature = feature
+        self.vehicle_id = vehicle_id
+        self.session = None
+        self.model = None
+        self._identity = None
+        self._auto_attempted = False
+        self._request = 0
+        self._listing_request = 0
+        self._items = {}
+        self._last_dimensions = None
+        self._pending_directory = None
+        self._pending_files = []
+        self.path = "~"
+
+    def active(self):
+        return False        # 终端不占底盘
+
+    def stop(self):
+        self.feature._run(self, self.feature._disconnect_vehicle)
+
+    def close(self):
+        self.stop()
+
+    def ensure(self):
+        """按需创建缓冲与 SSH 会话（依赖缺失时不创建）。"""
+        if self.model is not None or not getattr(self.feature, "available", False):
+            return self
+        from carapp.core.terminal_buffer import TerminalBuffer
+        self.model = TerminalBuffer()
+        self.session = SSHSession(os.path.join(APP_DIR, "config", "ssh_known_hosts"))
+        self.model.feed("集成终端就绪。连接后可输入小车 Linux 命令。\r\n")
+        return self
 
 
 class TerminalFeature(Feature):
     key="terminal"
     title="集成终端"
+    # 一车一条 SSH 会话；切车只换显示，别的车的 shell 与回滚仍在。
+    keep_task_on_vehicle_change=True
 
     def __init__(self,ctx):
         super().__init__(ctx)
-        self.session=None
-        self.model=None
-        self._identity=None
-        self._auto_attempted=False
-        self._request=0
-        self._listing_request=0
-        self._items={}
         self._closed=False
-        self._last_dimensions=None
-        self._pending_directory=None
-        self._pending_files=[]
+        self._terminal=self.tasks("terminal",lambda vid:TerminalTask(self,vid))
+        self._shown=None
+        self._operating=None
+
+    # ---------- 按车代理 ----------
+    def _task(self,vehicle_id=None):
+        if vehicle_id is None:
+            operating=self.__dict__.get("_operating")
+            if operating is not None:
+                return operating
+            ctx=self.__dict__.get("ctx")
+            vehicle_id=getattr(ctx,"active_vehicle_id","") or ""
+        registry=self.__dict__.get("_terminal")
+        if registry is None:
+            # 骨架对象（离线测试）也能拿到单实例。
+            registry=self.__dict__["_terminal"]=self.tasks(
+                "terminal",lambda vid:TerminalTask(self,vid))
+        return registry.get(vehicle_id)
+
+    def _run(self,task,callback,*args,**kwargs):
+        previous=self.__dict__.get("_operating")
+        self.__dict__["_operating"]=task
+        try:
+            return callback(*args,**kwargs)
+        finally:
+            self.__dict__["_operating"]=previous
+
+    def shows(self,task):
+        return task is self.__dict__.get("_shown")
+
+    def __getattr__(self,name):
+        if name in _TERM_FIELDS:
+            return getattr(self._task(),name)
+        raise AttributeError(name)
+
+    def __setattr__(self,name,value):
+        if name in _TERM_FIELDS:
+            if self.__dict__.get("ctx") is None:
+                # 测试骨架：还没绑定上下文，先落在实例上。
+                object.__setattr__(self,name,value)
+                return
+            setattr(self._task(),name,value)
+            return
+        object.__setattr__(self,name,value)
+
+    def _bind_task(self,task):
+        """切车只换显示：把这台车的缓冲、目录与状态贴回界面。"""
+        task.ensure()
+        self.__dict__["_shown"]=task
+        if getattr(self,"available",False) and task.model is not None:
+            dimensions=self._text_dimensions(task)
+            task._last_dimensions=dimensions
+            task.model.resize(*dimensions)
+            if task.session is not None:
+                task.session.resize(*dimensions)
+            content,cursor=task.model.render()
+            self.text.delete("1.0","end");self.text.insert("1.0",content)
+            self.text.mark_set("insert","%d.%d"%cursor)
+            self.text.see("insert")
+        connected=bool(task.session and task.session.connected)
+        self.status.configure(text="SSH 已连接" if connected else "SSH 未连接",
+                              fg=theme.OK if connected else theme.TEXT_DIM)
+        self.connect_button.configure(state="normal")
+        self.path.set(task.path or "~")
+        self._render_listing(task)
+
+    def _text_dimensions(self,task):
+        import tkinter.font as font
+        width,height=self.text.winfo_width()-14,self.text.winfo_height()-14
+        if width<100 or height<80:
+            return task._last_dimensions or (80,24)
+        metrics=font.Font(font=self.text.cget("font"))
+        return (max(30,min(240,width//max(1,metrics.measure("M")))),
+                max(8,min(100,height//max(1,metrics.metrics("linespace")))))
+
+    def _render_listing(self,task):
+        self.tree.delete(*self.tree.get_children())
+        for iid,item in task._items.items():
+            size="目录" if item["is_dir"] else self.size(item["size"])
+            modified=time.strftime("%m-%d %H:%M",time.localtime(item["mtime"])) if item["mtime"] else "--"
+            self.tree.insert("","end",iid=iid,text=("▸ " if item["is_dir"] else "  ")+item["name"],
+                             values=(size,modified))
+        if task._items:
+            self.file_status.configure(text="%d 项 · 双击目录进入，文件只读预览"%len(task._items))
+        else:
+            self.file_status.configure(text="连接后可查看宿主机及容器；双击目录进入，双击普通文件预览。")
 
     def build(self,parent):
         self.parent=parent
@@ -135,15 +260,13 @@ class TerminalFeature(Feature):
                                   bg=theme.PANEL,fg=theme.TEXT_DIM,wraplength=400,anchor="w",justify="left",font=theme.FONT_SMALL)
         self.file_status.pack(fill="x",padx=6,pady=6)
         if self.available:
-            from carapp.core.terminal_buffer import TerminalBuffer
-            self.model=TerminalBuffer()
-            self.session=SSHSession(os.path.join(APP_DIR,"config","ssh_known_hosts"))
-            self.model.feed("集成终端就绪。连接后可输入小车 Linux 命令。\r\n")
+            self._task().ensure()
         else:
             self.text.insert("end","集成终端需要 paramiko 和 pyte。\n请在电脑安装：\npython -m pip install -r requirements.txt\n")
             self.text.configure(state="disabled")
-        self._identity=self.identity()
+        self._task()._identity=self.identity()
         self.update_peer()
+        self._bind_task(self._task())
 
     def button(self,parent,text,command):
         button=tk.Button(parent,text=text,command=command,bg=theme.PANEL_2,fg=theme.TEXT,
@@ -173,23 +296,19 @@ class TerminalFeature(Feature):
                              port=int(self.ctx.cfg["terminal"]["port"]),profile_id=self.car_config().get("profile_id",""))
 
     def disconnect(self):
-        self._auto_attempted=True
-        if self.session:
-            self.session.disconnect()
+        self._disconnect_vehicle()
         self.status.configure(text="SSH 未连接",fg=theme.TEXT_DIM)
         self.connect_button.configure(state="normal")
 
+    def _disconnect_vehicle(self):
+        """只断开「当前操作那台车」的 shell；别的车的终端保持连接。"""
+        self._auto_attempted=True
+        if self.session:
+            self.session.disconnect()
+
     def on_vehicle_change(self):
-        self.disconnect()
-        self._pending_directory=None
-        self._pending_files.clear()
-        self._listing_request=-1
-        self._items.clear()
-        self.tree.delete(*self.tree.get_children())
-        self.path.set("~")
-        if self.model:
-            self.model.reset()
-            self.model.feed("已切换车辆。旧 SSH 会话已关闭，请点击连接 SSH。\r\n")
+        """切车只换显示：另一台车的 shell 与回滚缓冲留在它自己那边。"""
+        self._bind_task(self._task())
 
     def send(self,text):
         if not self.session or not self.session.send(text):
@@ -287,6 +406,7 @@ class TerminalFeature(Feature):
     def directory_result(self,data):
         if data["request_id"]!=self._listing_request or data["scope"]!=self.remote_scope():
             return
+        self._task().path=data["path"]
         self.path.set(data["path"])
         self.tree.delete(*self.tree.get_children())
         self._items.clear()
@@ -325,35 +445,47 @@ class TerminalFeature(Feature):
 
     def on_background_tick(self,st):
         if self._closed:return
+        # 每台车各自的 shell 都要收事件；隐藏页不碰控件（切车换画面在 on_tick 做）。
+        for _vid,task in list(self.__dict__["_terminal"].items()):
+            self._run(task,self._pump_vehicle,task)
         if self.identity()!=self._identity:
-            self.on_vehicle_change()
             self._identity=self.identity()
             self.update_peer()
-        if not self.available:return
+
+    def _pump_vehicle(self,task):
+        """一台车的 SSH 事件：只写它自己的缓冲、目录与待办。"""
+        task.ensure()
+        if not self.available or task.session is None:return
         for _ in range(150):
-            try:generation,kind,data=self.session.events.get_nowait()
+            try:generation,kind,data=task.session.events.get_nowait()
             except queue.Empty:break
-            if generation!=self.session.generation:continue
-            if kind=="data":self.model.feed(data)
+            if generation!=task.session.generation:continue
+            shown=self.shows(task)
+            if kind=="data":task.model.feed(data)
             elif kind=="connected":
-                self.status.configure(text="SSH 已连接",fg=theme.OK)
-                self.connect_button.configure(state="normal")
-                self.model.reset()
+                if shown:
+                    self.status.configure(text="SSH 已连接",fg=theme.OK)
+                    self.connect_button.configure(state="normal")
+                task.model.reset()
                 self.navigate("~")
             elif kind=="notice":self.ctx.log("SSH："+data)
             elif kind in ("error","disconnected"):
-                self.status.configure(text="SSH 未连接",fg=theme.ERR if kind=="error" else theme.TEXT_DIM)
-                self.connect_button.configure(state="normal")
+                if shown:
+                    self.status.configure(text="SSH 未连接",fg=theme.ERR if kind=="error" else theme.TEXT_DIM)
+                    self.connect_button.configure(state="normal")
                 self.ctx.log("SSH："+data)
-                self.model.feed("\r\n["+data+"]\r\n")
+                task.model.feed("\r\n["+data+"]\r\n")
             elif kind=="directory":
-                if data["request_id"]==self._listing_request and data["scope"]==self.remote_scope():
-                    self._pending_directory=(generation,data)
-            elif kind=="file":self._pending_files.append((generation,data))
-            elif kind=="operation_error":self.file_status.configure(text="读取失败："+data["error"])
+                if data["request_id"]==task._listing_request and data["scope"]==self.remote_scope():
+                    task._pending_directory=(generation,data)
+            elif kind=="file":task._pending_files.append((generation,data))
+            elif kind=="operation_error" and shown:
+                self.file_status.configure(text="读取失败："+data["error"])
 
     def on_tick(self,st):
         if self._closed or not self.available:return
+        task=self._task()
+        if not self.shows(task):self._bind_task(task)
         if not self._auto_attempted and self.ctx.cfg["terminal"].get("auto_connect",True):
             if self.ctx.app.nb.index("current")==self.ctx.app.features.index(self) and self.password.get():
                 self.connect()
@@ -378,16 +510,18 @@ class TerminalFeature(Feature):
             else:self.text.yview_moveto(position)
 
     def fit_terminal(self):
-        import tkinter.font as font
+        task=self._task()
+        if task.model is None:return
         width,height=self.text.winfo_width()-14,self.text.winfo_height()-14
         if width<100 or height<80:return
-        metrics=font.Font(font=self.text.cget("font"))
-        dimensions=(max(30,min(240,width//max(1,metrics.measure("M")))),max(8,min(100,height//metrics.metrics("linespace"))))
-        if dimensions!=self._last_dimensions:
-            self._last_dimensions=dimensions
-            self.model.resize(*dimensions);self.session.resize(*dimensions)
+        dimensions=self._text_dimensions(task)
+        if dimensions!=task._last_dimensions:
+            task._last_dimensions=dimensions
+            task.model.resize(*dimensions)
+            if task.session is not None:task.session.resize(*dimensions)
 
     def on_close(self):
         self._closed=True
-        self.password.set("")
-        if self.session:self.session.close()
+        if hasattr(self,"password"):self.password.set("")
+        for _vid,task in list(self.__dict__["_terminal"].items()):
+            if task.session:task.session.close()

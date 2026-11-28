@@ -242,11 +242,21 @@ class CruiseFeature(Feature):
 | 视觉追踪 | 并入 `gripper` | 同上 | 继续 | 不再单独一个 registry |
 | 导航 | `navigation` | session / MapModel / goal / record / sandbox | 继续 | 见 §5.2 |
 | AI 大模型 | `ai` | `AIActionRunner` / plan | 继续 | 任务很短，收益中等 |
-| 建图 | `mapping` | SSH session / record | 断开（跟随焦点） | 地图/录像只服务一个界面 |
-| 终端 | `terminal` | SSH session / buffer | 断开（跟随焦点） | 键盘输入必须发到看到的车 |
+| 终端 | `terminal` | SSH session / 屏幕缓冲 / 目录状态 | 继续 | 一车一条 shell，切回来滚动缓冲还在 |
+| 建图 | `mapping` | （未分桶） | 断开 | 见下方说明 |
 | 遥控 | `remote` | `TeleopController` | 断开（跟随焦点） | 手动按键必须跟随焦点 |
 
+**建图为什么刻意不分桶**：页面里带一路**手动遥控**（`TeleopPanel`），按键必须只对眼前
+这台车生效；而车端 SLAM 与地图本来就在车上，切车重连即可。要把建图也做成并行实例，
+得先把遥控按车拆开、再把 `/map` 的解码从界面线程搬到按车队列——收益是「切走还能看回
+建图画面」，成本明显高于收益，所以代码里用 `keep_task_on_vehicle_change = False` +
+注释明确声明，不留成隐患。
+
 `keep_task_on_vehicle_change` 建议**逐步改为默认 True**（即不跟随焦点），显式写 False 的页面必须能说清「为什么切换被控车必须断开」。
+
+**本机录像/抓帧目录按车分开**：`ctx.save_dir(sub, vehicle_id)` 会在中间插入车号
+（`捕获/HW-…/自动巡航/20261128_153000`）。两车同秒开始录像/抓帧不再撞名，事后也看
+得出是哪台车的数据。
 
 ---
 
