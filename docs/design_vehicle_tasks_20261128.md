@@ -1,0 +1,334 @@
+# 设计稿：统一任务容器 VehicleTaskRegistry
+
+> 状态：待评审（未改代码）
+> 日期：2026-11-28
+> 关联：`docs/refactor_vehicle_runtime_20261128.md` 阶段 2
+
+---
+
+## 0. 一句话
+
+把「每个页面各自维护 `_runners` / `_tasks` / `_sessions`」收敛成一套 `VehicleTaskRegistry`：
+**一个页面一个 registry，一个连接一个任务实例**，停止语义、按车互斥、画面租约、切车默认行为全部由基类统一，页面只负责实现 `active()` / `stop()`。
+
+---
+
+## 1. 为什么需要
+
+现状（巡航已改，其余各写一套）：
+
+| 页面 | 容器 | 停止入口 | 切车行为 |
+|---|---|---|---|
+| 巡航 | `_runners` / `_records` / `_monitors` | `stop_current` / `stop_all` | 继续 |
+| 夹取 | `_tasks`（本次刚加） | `stop_current` / `stop_all` | 继续（一键）；**追踪会停** |
+| 导航 | `session`（单） | `stop_all` | **停**（未声明 keep_task） |
+| AI | `runner`（单） | `stop_all` | 停 |
+| 建图 | `session`（单） | `stop_all` | 停 |
+| 终端 | `session`（单） | `disconnect` | 停 |
+
+后果：
+
+1. 每加一个页面就要重新实现一遍「按车存、停止只停当前、`motion_vehicle_ids`」；
+2. 漏声明 `keep_task_on_vehicle_change` 就会在切车时被静默停掉（导航就是这样）；
+3. 资源（帧源、UI、SSH）没有统一的归属，只能各页自己找地方挂。
+
+---
+
+## 2. 核心抽象
+
+### 2.1 `VehicleTask`
+
+```python
+# carapp/core/vehicle_tasks.py
+class VehicleTask:
+    """一台车上的一个长任务。
+
+    页面把它需要的一切（runner / thread / session / record）封在实例里；
+    基类只要求两个方法，其余由子类按需扩展。
+    """
+    vehicle_id = ""
+
+    def active(self) -> bool:
+        """是否正在占用底盘/连接（决定按车互斥、画面租约、后台继续）。"""
+        return False
+
+    def stop(self) -> None:
+        """停止本车任务；必须幂等。"""
+
+    def close(self) -> None:
+        """释放资源（关闭页面、会话被移除时调用）；默认等价 stop()。"""
+        self.stop()
+```
+
+可选扩展（不强制）：
+
+```python
+    def snapshot(self) -> dict:      # 给 UI 读状态
+        return {}
+    def on_vehicle_removed(self):    # 会话被移除
+        self.close()
+```
+
+### 2.2 `VehicleTaskRegistry`
+
+```python
+class VehicleTaskRegistry:
+    """按 vehicle_id 管理任务实例；一车一个，lazy 创建。"""
+
+    def __init__(self, factory, key=""):
+        self.key = key
+        self._factory = factory      # factory(vehicle_id) -> VehicleTask
+        self._tasks = {}
+
+    def get(self, vehicle_id):
+        """取/建该车任务；vehicle_id 为空时用 "" 作为键（启动早期）。"""
+        vid = vehicle_id or ""
+        task = self._tasks.get(vid)
+        if task is None:
+            task = self._factory(vid)
+            task.vehicle_id = vid
+            self._tasks[vid] = task
+        return task
+
+    def peek(self, vehicle_id):
+        """只读，不创建。"""
+        return self._tasks.get(vehicle_id or "")
+
+    def ids(self, active_only=False):
+        if not active_only:
+            return set(self._tasks)
+        return {vid for vid, task in self._tasks.items() if task.active()}
+
+    def stop(self, vehicle_id=None):
+        task = self._tasks.get(vehicle_id)
+        if task is not None:
+            task.stop()
+        return task is not None
+
+    def stop_all(self):
+        for task in list(self._tasks.values()):
+            task.stop()
+
+    def close(self):
+        for task in list(self._tasks.values()):
+            task.close()
+        self._tasks.clear()
+```
+
+**不变量**
+
+- `get()` 幂等：同一 `vehicle_id` 永远返回同一个实例；
+- `stop(vid)` 只影响那一台，`stop_all()` 影响全部；
+- `close()` 之后 registry 可继续用（会重新 lazy 建）。
+
+### 2.3 `Feature` 集成
+
+```python
+class Feature:
+    _task_registries = None          # key -> VehicleTaskRegistry
+
+    def tasks(self, key, factory):
+        """页面声明自己的任务容器；同一 key 只建一个 registry。"""
+        registries = getattr(self, "_task_registries", None)
+        if registries is None:
+            registries = self._task_registries = {}
+        registry = registries.get(key)
+        if registry is None:
+            registry = VehicleTaskRegistry(factory, key=key)
+            registries[key] = registry
+        return registry
+
+    @property
+    def motion_vehicle_ids(self):
+        """所有 registry 里 active 的车；页面可覆盖。"""
+        ids = set()
+        for registry in (getattr(self, "_task_registries", None) or {}).values():
+            ids |= registry.ids(active_only=True)
+        return ids
+
+    @property
+    def motion_active(self):
+        return bool(self.motion_vehicle_ids)
+
+    def stop_current(self, vehicle_id=None):
+        vid = (vehicle_id if vehicle_id is not None
+               else getattr(self.ctx, "active_vehicle_id", None))
+        for registry in (getattr(self, "_task_registries", None) or {}).values():
+            registry.stop(vid)
+
+    def stop_all(self):
+        for registry in (getattr(self, "_task_registries", None) or {}).values():
+            registry.stop_all()
+```
+
+页面覆盖 `stop_all` 时负责调 `super().stop_all()`，避免漏停。
+
+---
+
+## 3. 示例：巡航迁移
+
+迁移前（现状）：
+
+```python
+class CruiseFeature(Feature):
+    def __init__(self, ctx):
+        self._runners = {}
+        self._records = {}
+    def runner(self): return self.runner_for(active)
+    def stop_current(self): ...
+    def stop_all(self): ...
+```
+
+迁移后：
+
+```python
+class CruiseTask(VehicleTask):
+    def __init__(self, feature, vehicle_id):
+        self.feature = feature
+        self.ctx = feature.ctx
+        self.vehicle_id = vehicle_id
+        self.runner = CruiseRunner(
+            self.ctx, feature.monitor_for(vehicle_id),
+            lambda text: feature._notify(vehicle_id, text),
+            monitor_for=feature.monitor_for)
+        self.record = CruiseRecord()          # dir / events / pending
+
+    def active(self):
+        return self.runner.running or bool(
+            self.runner.thread and self.runner.thread.is_alive())
+
+    def stop(self):
+        self.runner.stop()
+        self.record.finish(self.ctx, self.vehicle_id)
+
+    def snapshot(self):
+        return dict(running=self.runner.running,
+                    phase=self.runner.phase,
+                    waiting=self.runner.policy.waiting_for_scan)
+
+
+class CruiseFeature(Feature):
+    keep_task_on_vehicle_change = True
+
+    def __init__(self, ctx):
+        self._cruise = self.tasks("cruise", lambda vid: CruiseTask(self, vid))
+
+    @property
+    def runner(self):
+        return self._cruise.get(self.ctx.active_vehicle_id).runner
+
+    def start(self):
+        task = self._cruise.get(self.ctx.active_vehicle_id)
+        if task.active():
+            self.ctx.log("这台车已在巡航…")
+            return
+        task.start(...)
+```
+
+**迁移的收益**：`motion_vehicle_ids` / `stop_current` / `stop_all` 全部由基类提供，页面只剩业务。
+
+---
+
+## 4. 逐页接入对照
+
+| 页面 | registry key | Task 类持有 | `keep_task` | 备注 |
+|---|---|---|---|---|
+| 巡航 | `cruise` | runner / record / monitor | ✅ True | 样板 |
+| 夹取 | `gripper` | 动作线程 / `abort` / `jog_evt` / 追踪 runner / tracker | ✅ True | 见 §5.1 |
+| 视觉追踪 | 并入 `gripper` | 同上 | ✅ True | 不再单独一个 registry |
+| 导航 | `navigation` | session / MapModel / goal / record / sandbox | ✅ True | 见 §5.2 |
+| AI 大模型 | `ai` | `AIActionRunner` / plan | ✅ True | 任务很短，收益中等 |
+| 建图 | `mapping` | SSH session / record | ❌ False | 语义上跟随焦点 |
+| 终端 | `terminal` | SSH session / buffer | ❌ False | 语义上跟随焦点 |
+| 遥控 | `remote` | `TeleopController` | ❌ False | 手动按键必须跟随焦点 |
+
+`keep_task_on_vehicle_change` 建议**逐步改为默认 True**，显式写 False 的页面必须能说清「为什么切车必须断开」。
+
+---
+
+## 5. 两个不能统一的东西
+
+### 5.1 追踪的帧源（一键追踪夹取切车会停的根因）
+
+现状：`on_frame` 只把**当前车**画面送进 tracker，切走后后台车收不到帧，`frame_timeout` 到点就停。这是安全取舍，不是 bug，但用户期望继续。
+
+设计：
+
+```python
+class GripperTask(VehicleTask):
+    def __init__(...):
+        self.tracker = ColorTracker(...)     # 每车一个
+        self.runner = None
+
+class GripperFeature(Feature):
+    def _ensure_frames(self):
+        app, registry = self.ctx.app, self.ctx.app.registry
+        for session in registry.all():
+            if session.id in self._frame_targets:
+                continue
+            app.add_session_frame_listener(
+                session.id,
+                lambda ts, p, m, v=session.id: self._on_frame_for(v, ts, p, m))
+            self._frame_targets.add(session.id)
+
+    def _on_frame_for(self, vehicle_id, timestamp, payload, mode):
+        task = self._gripper.peek(vehicle_id)
+        if task is None or not task.wants_frames():
+            return
+        camera = self.ctx.camera_for(vehicle_id)
+        if getattr(camera, "topic", None) != "/image_raw":
+            return
+        task.tracker.submit(payload)
+```
+
+- `wants_frames()`：只有「准备中 / 追踪中」的车才处理帧，其他车不耗 CPU；
+- 会话移除时 `remove_session_frame_listener`；
+- 公共帧通道保留给无 `vehicle_id` 的旧面板。
+
+### 5.2 导航的 UI（切车后显示哪台车的地图）
+
+`NavigationTask` 持有自己的 `MapModel` / `goal` / `record` / `sandbox`；页面在 `on_tick` 里只画 `tasks.get(active).snapshot()`。
+
+- 切车：UI 切到新车任务（可能是空地图），**旧车任务不 disconnect**；
+- 顶栏/状态条显示「1 号车导航中」；
+- `stop_current` 只停 UI 当前车，`stop_all` 停全部；
+- 这是 2.2b 的内容，和本次 registry 一起做才完整。
+
+---
+
+## 6. 迁移路径
+
+1. **地基**（不改行为）：`core/vehicle_tasks.py` + `Feature.tasks()` / 默认 `motion_vehicle_ids` / `stop_current` / `stop_all`；单测覆盖 registry。
+2. **巡航**：`_runners` / `_records` 收进 `CruiseTask`，删掉页面里的三个容器和停止方法。
+3. **夹取 + 追踪**：动作状态收进 `GripperTask`；实现按车帧订阅（§5.1）；删掉 `on_frame` 的「后台车不吃帧」守卫。
+4. **AI**：`runner` 收进 `AITask`。
+5. **导航**：`NavigationTask` + UI 切换（§5.2）。
+6. **建图/终端/遥控**：只做结构迁移，保持 `keep_task=False`。
+
+每一步独立提交、全量保绿、可回滚。
+
+---
+
+## 7. 兼容与回滚
+
+- 现有属性可以保留为 registry 的薄封装（如 `CruiseFeature.runner`），外部调用不用改；
+- 旧测试里的 `feature._runners` / `_tasks` 在迁移后改为 `feature._cruise.get(vid)`，或保留 `_runners` 为 `{vid: task.runner}` 的只读视图；
+- 每步提交前跑全量（当前 1025 项），失败即回滚该步。
+
+---
+
+## 8. 测试计划
+
+- `test_vehicle_tasks.py`：lazy 一车一实例、`ids(active_only)`、`stop(vid)` 不影响其他车、`stop_all` 全停、`close` 可重建；
+- 每页迁移后新增「A 车任务运行中，切 B 车启动同类任务」；
+- 追踪：切走后 A 车仍收到自己车的帧（用两个 FakeCamera 注入不同 payload 验证不会串）；
+- 导航：切车后 A 任务 `active()` 仍为 True、UI 显示 B 的空任务。
+
+---
+
+## 9. 不做的事
+
+- 不引入事件总线 / DI 容器 / 依赖注入框架；
+- 不改 `settings.json` 结构；
+- 不追求「一个页面同时操作 N 台车」的 UI；
+- 建图/终端/遥控不强行改成后台继续——它们语义上就是跟随焦点。
