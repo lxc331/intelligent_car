@@ -456,5 +456,77 @@ class NavigationPerVehicleTests(unittest.TestCase):
         self.assertIs(self.feature._task(ID_A).session, session_a)
 
 
+class NavigationBackgroundLeaseTests(unittest.TestCase):
+    """两台车并行导航：后台车暂时没画面也不能被撤销运动租约。"""
+
+    class FakeSession:
+        def __init__(self):
+            self.cancels = 0
+            self.closed = False
+
+        def snapshot(self):
+            return dict(connected=True, running=True, ready=True, busy=False,
+                        motion_active=True, goal_state='navigating')
+
+        def drain(self):
+            return []
+
+        def request_cancel(self, stop=False):
+            self.cancels += 1
+            return True
+
+        def close_async(self):
+            self.closed = True
+
+    def build(self, not_streaming):
+        from app_support import make_app, make_session
+        cfg = copy.deepcopy(DEFAULTS)
+        app = make_app(cfg=cfg, sessions=[
+            make_session(ID_A, '192.168.167.118', stream=False),
+            make_session(ID_B, '192.168.167.136', stream=False)])
+        for session in app.registry.all():
+            session.state.update(ws_connected=True, cam_connected=True)
+            session.camera = types.SimpleNamespace(recording=True)
+            session.bridge.on_status(True, 'ws')
+        if not_streaming:
+            app.registry.get(ID_B).state.update(cam_connected=False,
+                                               cam_error='未显示，暂不拉流')
+        app.registry.set_active(ID_A)
+        feature = NavigationFeature(app.ctx)
+        app.features = [feature]
+        sessions = {}
+        for vehicle_id in (ID_A, ID_B):
+            task = feature._task(vehicle_id)
+            fake = self.FakeSession()
+            task.session = fake
+            task.engaged = True
+            task._was_connected = True
+            task.monitor.snapshot = Mock(return_value=dict(error='', received_at=time.monotonic()))
+            task._record = types.SimpleNamespace(camera=task.task_camera(),
+                                                 event=Mock(), frame=Mock(), finish=Mock())
+            sessions[vehicle_id] = fake
+        return app, feature, sessions
+
+    def test_not_streaming_is_not_a_lease_failure(self):
+        app, feature, sessions = self.build(not_streaming=True)
+        st = app.state.snapshot()
+        for _ in range(20):
+            feature.on_background_tick(st)
+        self.assertEqual(sessions[ID_A].cancels, 0)
+        self.assertEqual(sessions[ID_B].cancels, 0,
+                         '后台车只是没显示画面，不该撤销它的车端运动租约')
+        self.assertFalse(sessions[ID_B].closed)
+
+    def test_real_camera_failure_still_blocks_motion(self):
+        app, feature, sessions = self.build(not_streaming=False)
+        app.registry.get(ID_B).state.update(cam_connected=False,
+                                           cam_error='摄像头连接中断')
+        st = app.state.snapshot()
+        for _ in range(3):
+            feature.on_background_tick(st)
+        self.assertGreater(sessions[ID_B].cancels, 0,
+                           '真正的画面故障仍必须撤销租约，安全语义不能被放宽')
+
+
 if __name__ == "__main__":
     unittest.main()

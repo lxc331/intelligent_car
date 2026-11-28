@@ -270,6 +270,33 @@ class MappingLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(MappingRemoteError,'late error details'):
             remote._execute('read-only')
 
+    def test_channel_open_timeout_follows_call_deadline(self):
+        """心跳只给了 1.5 s，建通道就不能默默等 sshd 的 6 s。"""
+        remote = MappingRemote('invalid', 'test')
+        seen = []
+
+        def open_session(**kwargs):
+            seen.append(kwargs.get('timeout'))
+            raise socket.timeout('sshd busy')
+
+        remote.client = types.SimpleNamespace(
+            get_transport=lambda: types.SimpleNamespace(is_active=lambda: True,
+                                                        open_session=open_session),
+            close=lambda: None)
+        with self.assertRaises(socket.timeout):
+            remote._execute('heartbeat', timeout=1.5)
+        self.assertEqual(seen, [1.5])
+
+    def test_slow_channel_open_still_honors_wall_deadline(self):
+        remote = MappingRemote('invalid', 'test')
+        client, state = self.fake_channel(done_after=1)
+        remote.client = client
+        with patch('carapp.core.mapping_remote.time.monotonic', side_effect=[0, 0, 5]), \
+                patch('carapp.core.mapping_remote.time.sleep'):
+            with self.assertRaisesRegex(TimeoutError, '超时'):
+                remote._execute('heartbeat', timeout=1.5)
+        self.assertTrue(state['closed'])
+
     def test_network_guard_is_forced_initially_then_throttled_to_three_seconds(self):
         calls = []
         remote = MappingRemote('invalid', 'test', connection_guard=lambda: calls.append(True))

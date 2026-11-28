@@ -922,12 +922,16 @@ class NavigationFeature(Feature):
             reasons.append("车端定位未就绪（等待雷达定位确认，或先标定当前位置）")
         if not state.get("ws_connected"):
             reasons.append("ROS 未连接")
-        if not state.get("cam_connected"):
+        # 「未显示，暂不拉流」是显示状态，不是故障：导航由车端 Nav2 自己跑，
+        # 后台车暂时不显示画面不该撤销运动租约（否则车端报「控制心跳中断」）。
+        not_streaming = str(state.get("cam_error") or "").startswith("未显示")
+        if not state.get("cam_connected") and not not_streaming:
             reasons.append("实时画面未连接")
         record = self._record
         if record is None:
             reasons.append("导航录像未开始（启动导航定位后自动开始）")
-        elif record.camera is not self.task_camera() or not record.camera.recording:
+        elif not not_streaming and (record.camera is not self.task_camera()
+                                    or not getattr(record.camera, "recording", False)):
             reasons.append("实时画面未在录制")
         if scan.get("error") or now - scan.get("received_at", 0) >= .8:
             reasons.append("雷达数据未就绪")

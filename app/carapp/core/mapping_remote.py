@@ -143,13 +143,21 @@ class MappingRemote:
                 raise
 
     def _execute(self, command, timeout=25, limit=1024 * 1024, sink=None):
-        """Drain stdout and stderr together, with a wall deadline and byte caps."""
+        """Drain stdout and stderr together, with a wall deadline and byte caps.
+
+        The deadline starts **before** ``open_session``: otherwise a slow sshd
+        can hold the caller for the transport's own 6 s channel timeout, which
+        is longer than the car's 2 s motion lease and shows up as
+        「控制心跳中断约 6 秒」 even though the caller asked for 1.5 s.
+        """
         self._guard()
         if not self.connected:
             raise MappingRemoteError('建图 SSH 未连接')
-        channel = self.client.get_transport().open_session(timeout=6)
+        started = time.monotonic()
+        deadline = started + timeout
+        channel = self.client.get_transport().open_session(
+            timeout=min(6., max(.1, deadline - started)))
         output, error, count = bytearray(), bytearray(), 0
-        deadline = time.monotonic() + timeout
         guard_at = time.monotonic() + 3
         eof = set()
         def receive(block, stderr=False):

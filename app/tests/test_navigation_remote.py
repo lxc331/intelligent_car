@@ -236,6 +236,40 @@ class NavigationRemoteTests(unittest.TestCase):
             self.assertFalse(remote._heartbeat_round())
         remote._disallow.assert_called_once()
 
+    def test_two_vehicle_heartbeats_do_not_share_a_blocked_channel(self):
+        """两台车并行导航：一台车的慢 SSH 不能把另一台的续租一起拖断。"""
+        a, b = FakeRemote(), FakeRemote()
+        a._lease_exists = b._lease_exists = True
+        entered, release = threading.Event(), threading.Event()
+        renewals = []
+
+        def slow(operation, **values):
+            if operation == 'heartbeat':
+                entered.set()
+                release.wait(2)
+            return {}
+
+        def fast(operation, **values):
+            if operation == 'heartbeat':
+                renewals.append(time.monotonic())
+            return {}
+
+        a._remote = slow
+        b._remote = fast
+        stuck = threading.Thread(target=a._heartbeat_round, daemon=True)
+        stuck.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            end = time.monotonic() + .3
+            while time.monotonic() < end:
+                self.assertTrue(b._heartbeat_round())
+                time.sleep(.05)
+            self.assertGreaterEqual(len(renewals), 2,
+                                    '另一台车必须能继续独立续租')
+        finally:
+            release.set()
+            stuck.join(timeout=1)
+
     def test_out_of_band_cancel_bypasses_foreground_lock(self):
         remote = FakeRemote()
         remote._lease_exists = True
