@@ -638,6 +638,63 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertIsNone(self.feature.__dict__.get("config_dialog"))
         self.feature.on_close()  # cleanup 会再调一次，重复关闭必须安全
 
+    def test_service_pose_and_road_tools_live_in_the_dialog(self):
+        titles = NavigationStartupTests._buttons(self.feature.config_dialog)
+        for label in ("结束导航服务", "标定当前位置 / 朝向", "人工路网编辑",
+                      "返回绘制", "保存路网", "删除选中节点", "撤销上一条边", "取消选中"):
+            self.assertIn(label, titles)
+        main_titles = NavigationStartupTests._buttons(self.feature.main_panel)
+        self.assertNotIn("保存路网", main_titles, '编辑工具条应已移进弹框')
+
+    def test_temporary_modes_switch_left_button_and_return_to_draw(self):
+        with patch.object(self.feature, "_close_config_dialog") as hide:
+            self.feature._enter_temporary_mode("initial", "请标定")
+            hide.assert_called_once()
+        self.assertEqual(self.feature.mode.get(), "initial")
+        self.assertEqual(self.feature.map_panel.mode, "initial")
+        self.feature._exit_temporary_mode()
+        self.assertEqual(self.feature.mode.get(), "draw")
+        self.assertEqual(self.feature.map_panel.mode, "draw")
+
+    def test_ensure_service_stopped_defers_action_until_running_clears(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True)
+        calls = []
+        self.feature._ensure_service_stopped(lambda: calls.append("done"))
+        self.assertFalse(calls)
+        self.assertIsNotNone(self.feature.__dict__.get("_pending_after_stop"))
+        self.feature._pump_pending_after_stop()
+        self.assertFalse(calls, '车端仍在运行，不能提前换工程')
+        self.feature.session.state.update(running=False, busy=False)
+        self.feature._pump_pending_after_stop()
+        self.assertEqual(calls, ["done"])
+
+    def test_restart_waits_for_service_to_stop_before_loading(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True)
+        self.feature._restart_auto_start("配置变更")
+        self.assertEqual(self.feature._auto["stage"], "stopping")
+        self.feature._auto_start_step()
+        self.assertEqual(self.feature._auto["stage"], "stopping")
+        self.feature.session.state.update(running=False, busy=False)
+        self.feature._auto_start_step()
+        self.assertEqual(self.feature._auto["stage"], "load")
+
+    def test_speed_change_triggers_service_restart(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True)
+        with patch.object(self.feature, "_restart_auto_start") as restart:
+            self.feature._apply_speed_change()
+            restart.assert_called_once()
+            self.assertIn("速度", restart.call_args.args[0])
+
+    def test_speed_change_without_running_service_does_not_start_it(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=False)
+        with patch.object(self.feature, "_restart_auto_start") as restart:
+            self.feature._apply_speed_change()
+            restart.assert_not_called()
+
     def test_save_writes_only_navigation_section_and_never_the_password(self):
         import json
         import os

@@ -268,6 +268,8 @@ class NavigationMapDrawingTests(unittest.TestCase):
                                         on_draw=lambda points: self.strokes.append(points))
         self.panel.pack(fill="both", expand=True)
         self.panel._zoom = 100.
+        # 真实 App 由 NavigationFeature._bind_task 切到 draw；直接构造面板要显式设。
+        self.panel.set_mode("draw")
         self.panel.on_tick()
 
     def tearDown(self):
@@ -329,6 +331,18 @@ class NavigationMapDrawingTests(unittest.TestCase):
         self.panel._pan_finish(types.SimpleNamespace(x=140, y=130))
         self.assertEqual(self.panel._pan, (before[0] + 40, before[1] + 30))
         self.assertIsNone(self.panel._drag)
+
+    def test_temporary_mode_delegates_left_button_to_selection(self):
+        poses = []
+        self.panel.on_pose = lambda *args: poses.append(args)
+        self.panel.set_mode("initial")
+        event = self.event(.5, .5)
+        self.panel._draw_start(event)
+        self.panel._draw_finish(event)
+        self.assertEqual(len(poses), 1)
+        self.assertEqual(poses[0][0], "initial")
+        self.assertEqual(self.strokes, [], '临时模式下左键不应触发绘制')
+        self.assertEqual(self.panel._drawing, ())
 
 
 if __name__ == "__main__":

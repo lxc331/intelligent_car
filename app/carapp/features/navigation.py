@@ -423,15 +423,12 @@ class NavigationFeature(Feature):
         self.map_path = tk.StringVar(value=startup.get("map_path") or "")
         self.auto_start_enabled = tk.BooleanVar(value=bool(startup.get("enabled", True)))
         self._auto = dict(stage="idle", vehicle_id=None, since=0.)
+        self._pending_after_stop = None
+        self._speed_ready = False
+        self._speed_job = None
+        self.speed.trace_add("write", self._on_speed_changed)
+        self._speed_ready = True
         self._build_config_dialog()
-        self.edit_bar = tk.Frame(panel, bg=theme.PANEL)
-        self.edit_label = tk.Label(self.edit_bar, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
-                                   anchor="w", font=theme.FONT_SMALL)
-        self.edit_label.pack(side="left", padx=4)
-        self._edit_button(self.edit_bar, "保存路网", self.save_edit_network, theme.OK)
-        self._edit_button(self.edit_bar, "删除选中节点", self.delete_edit_node)
-        self._edit_button(self.edit_bar, "撤销上一条边", self.undo_edit_edge)
-        self._edit_button(self.edit_bar, "取消选中", self.clear_edit_selection)
         split = ttk.Panedwindow(parent, orient="horizontal")
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose,
@@ -471,7 +468,7 @@ class NavigationFeature(Feature):
         save_preferences(cfg, ("navigation",))
         # 保存即生效：直接把新配置送进自动链路，不再需要额外的「载入」步骤。
         # 运行中 _restart_auto_start 会自己给出提示，不在下面覆盖它。
-        self._restart_auto_start()
+        self._restart_auto_start("配置变更")
         if not silent and not self._busy():
             self._notice("启动配置已保存并立即生效。")
         return nav["startup"]
@@ -536,14 +533,38 @@ class NavigationFeature(Feature):
         self.btn_connect = self._button(line, "连接 / 检查", self.connect)
         self._button(line, "断开", self.disconnect)
         self.btn_start = self._button(line, "启动导航定位", self.start, theme.OK)
+        self._button(line, "结束导航服务", self.finish)
+        self._button(line, "标定当前位置 / 朝向",
+                     lambda: self._enter_temporary_mode(
+                         "initial", "请在地图上左键点一下并按住拖出车头方向；完成后自动回到绘制。"))
         tools = section("工程工具")
         line = tk.Frame(tools, bg=theme.PANEL)
         line.pack(fill="x", pady=2)
-        self.btn_import = self._button(line, "导入地图（YAML）", self.import_map, theme.ACCENT)
-        self._button(line, "导入沙盘工程", lambda: self._task().sandbox.import_project())
-        self._button(line, "配准 / 新建工程", lambda: self._task().sandbox.open_registration())
+        # 换地图 / 换工程前先自动结束车端服务，避免被 can_change() 直接拦下。
+        self.btn_import = self._button(line, "导入地图（YAML）",
+                                       lambda: self._ensure_service_stopped(self.import_map),
+                                       theme.ACCENT)
+        self._button(line, "导入沙盘工程", lambda: self._ensure_service_stopped(
+            lambda: self._task().sandbox.import_project()))
+        self._button(line, "配准 / 新建工程", lambda: self._ensure_service_stopped(
+            lambda: self._task().sandbox.open_registration()))
         self._button(line, "导入路网（YAML）", self.import_road_network)
         self._button(line, "路网标注器…", self.open_road_editor)
+        line = tk.Frame(tools, bg=theme.PANEL)
+        line.pack(fill="x", pady=2)
+        self._button(line, "人工路网编辑", lambda: self._enter_temporary_mode(
+            "network", "已进入人工路网编辑：左键点空处加节点、点两个节点连边；"
+                       "回到「修改配置」用下方工具条保存，或点「返回绘制」。"))
+        self._button(line, "返回绘制", self._exit_temporary_mode)
+        # 人工路网的编辑工具条随工程工具一起收进弹框。
+        self.edit_bar = tk.Frame(tools, bg=theme.PANEL)
+        self.edit_label = tk.Label(self.edit_bar, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                                   anchor="w", font=theme.FONT_SMALL)
+        self.edit_label.pack(side="left", padx=4)
+        self._edit_button(self.edit_bar, "保存路网", self.save_edit_network, theme.OK)
+        self._edit_button(self.edit_bar, "删除选中节点", self.delete_edit_node)
+        self._edit_button(self.edit_bar, "撤销上一条边", self.undo_edit_edge)
+        self._edit_button(self.edit_bar, "取消选中", self.clear_edit_selection)
 
     def _open_config_dialog(self):
         dialog = self.__dict__.get("config_dialog")
@@ -557,6 +578,72 @@ class NavigationFeature(Feature):
         dialog = self.__dict__.get("config_dialog")
         if dialog is not None and dialog.winfo_exists():
             dialog.withdraw()
+
+    def _enter_temporary_mode(self, mode, hint):
+        """左键默认绘制；标定/路网编辑时临时切回点选，并让开地图视野。"""
+        self.mode.set(mode)
+        self._mode_changed()
+        self._close_config_dialog()
+        self._notice(hint)
+
+    def _exit_temporary_mode(self, notice=True):
+        self.mode.set("draw")
+        self._mode_changed()
+        if notice:
+            self._notice("已返回路线绘制模式。")
+
+    def _ensure_service_stopped(self, callback):
+        """换地图/工程前先结束车端服务，等 running=False 再执行原操作。"""
+        remote = self.session.snapshot() if self.session else {}
+        if not remote.get("running") and not remote.get("busy"):
+            return callback()
+        self.finish()
+        self._pending_after_stop = callback
+        self._notice("正在结束导航服务，结束后继续刚才的操作…")
+
+    def _pump_pending_after_stop(self):
+        # 后台 tick 可能对未经 build() 的骨架实例调用，属性一律走 __dict__。
+        callback = self.__dict__.get("_pending_after_stop")
+        if callback is None:
+            return
+        remote = self.session.snapshot() if self.session else {}
+        if remote.get("running") or remote.get("busy"):
+            return
+        self.__dict__["_pending_after_stop"] = None
+        try:
+            callback()
+        except Exception as exc:
+            self._notice("服务结束后操作失败：%s" % exc, True)
+
+    def _on_speed_changed(self, *_args):
+        """速度只在 start() 时写进车端；停止调整 1.2 s 后自动重启服务。"""
+        if not self.__dict__.get("_speed_ready"):
+            return
+        root = getattr(self.ctx, "root", None)
+        if root is None:
+            return
+        try:
+            job = self.__dict__.get("_speed_job")
+            if job:
+                root.after_cancel(job)
+            self.__dict__["_speed_job"] = root.after(1200, self._apply_speed_change)
+        except tk.TclError:
+            pass
+
+    def _apply_speed_change(self):
+        self.__dict__["_speed_job"] = None
+        try:
+            value = float(self.speed.get())
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value) or not .02 <= value <= .15:
+            return
+        # 服务没跑时速度会在下一次 start() 自然生效，不必主动拉起服务。
+        remote = self.session.snapshot() if self.session else {}
+        if not remote.get("running"):
+            return
+        self.ctx.cfg.setdefault("navigation", {})["speed"] = value
+        self._restart_auto_start("速度变更")
 
     # -- 首次打开导航页的自动链路 -------------------------------------------
     AUTO_TIMEOUT = 30.
@@ -572,12 +659,19 @@ class NavigationFeature(Feature):
         auto["since"] = time.monotonic()
         self._notice("正在按启动配置载入工程并连接…")
 
-    def _restart_auto_start(self):
+    def _restart_auto_start(self, reason="启动流程"):
+        """配置/参数变更或手动「启用导航」：服务在跑就先结束，再载入并重启。"""
         if self._busy():
             return self._notice("导航正在运行，请先停止再重新执行启动流程。", True)
-        self._auto = dict(stage="load", vehicle_id=self.ctx.active_vehicle_id,
+        remote = self.session.snapshot() if self.session else {}
+        stopping = bool(remote.get("running") or remote.get("busy"))
+        if stopping:
+            self.finish()
+        self._auto = dict(stage="stopping" if stopping else "load",
+                          vehicle_id=self.ctx.active_vehicle_id,
                           since=time.monotonic())
-        self._notice("已重新执行启动流程。")
+        self._notice("已重新执行%s：%s" % (
+            reason, "先结束导航服务，再载入并重启" if stopping else "直接载入配置并启动"))
 
     def _auto_start_step(self):
         auto = self.__dict__.get("_auto")
@@ -596,6 +690,12 @@ class NavigationFeature(Feature):
     def _auto_step_for_task(self, auto):
         stage = auto["stage"]
         cfg = self._startup_config()
+        if stage == "stopping":
+            remote = self.session.snapshot() if self.session else {}
+            if remote.get("running") or remote.get("busy"):
+                return
+            auto["stage"] = "load"
+            return
         if stage == "load":
             project = self._resolve_path(cfg.get("project_path"))
             map_path = self._resolve_path(cfg.get("map_path"))
@@ -1142,7 +1242,9 @@ class NavigationFeature(Feature):
                 self._reset_pose()
                 self._paint("set_initial", pose)
                 self._paint("set_plan", [])
-                self._notice("已发送当前位置和朝向，等待雷达定位确认。")
+                self._notice("已发送当前位置和朝向，等待雷达定位确认；已回到路线绘制。")
+                if self.mode.get() == "initial":
+                    self._exit_temporary_mode(notice=False)
         else:
             if self.network is not None:
                 node = self._road_node(x, y, "目标")
@@ -1293,6 +1395,7 @@ class NavigationFeature(Feature):
         for _vid, task in list(self.__dict__["_nav"].items()):
             task.tick(self.ctx.state_for(task.vehicle_id).snapshot())
         # 异步结果（地图/工程载入、会话事件）刚在上面消费完，再推进自动链路。
+        self._pump_pending_after_stop()
         self._auto_start_step()
 
     def _tick_vehicle(self, st):
@@ -1553,6 +1656,14 @@ class NavigationFeature(Feature):
         if getattr(self, "closed", False):
             return
         self.closed = True
+        self.__dict__["_pending_after_stop"] = None
+        job = self.__dict__.get("_speed_job")
+        if job:
+            try:
+                self.ctx.root.after_cancel(job)
+            except (tk.TclError, AttributeError):
+                pass
+            self.__dict__["_speed_job"] = None
         # 弹框是常驻隐藏的 Toplevel；关闭时必须显式销毁，否则 Tk 变量与窗口
         # 会一直挂到 root 销毁。这里合并了原先重复定义的 on_close。
         dialog = self.__dict__.get("config_dialog")

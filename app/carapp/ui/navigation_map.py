@@ -167,12 +167,17 @@ class NavigationMapPanel(MapPanel):
         self._render_key = None
 
     def _draw_start(self, event):
+        # 弹框把模式切成 initial / network 时，左键临时回到旧的点选逻辑。
+        if self.mode != "draw":
+            return self._select_start(event)
         point = self.canvas_to_world(event.x, event.y) if self._grid else None
         self._drawing = (point,) if point else ()
         self._render_key = None
         return "break"
 
     def _draw_move(self, event):
+        if self.mode != "draw":
+            return self._select_move(event)
         if not self._drawing or not self._grid:
             return "break"
         point = self.canvas_to_world(event.x, event.y)
@@ -182,6 +187,8 @@ class NavigationMapPanel(MapPanel):
         return "break"
 
     def _draw_finish(self, event):
+        if self.mode != "draw":
+            return self._select_finish(event)
         stroke, self._drawing = self._drawing, ()
         self._render_key = None
         if not stroke or not self._grid:
