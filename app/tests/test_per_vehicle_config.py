@@ -408,5 +408,25 @@ class NavigationPerVehicleTests(unittest.TestCase):
         self.assertEqual(feature._motion_target, "")
 
 
+class InterlockPerVehicleTests(unittest.TestCase):
+    """红绿灯抬头视角必须按目标车重建，不能沿用启动车的俯仰。"""
+
+    def test_look_rebuilt_from_target_vehicle_calibration(self):
+        from carapp.core.traffic_light import JunctionViews
+        from carapp.features.traffic_light import TrafficLightControl
+        custom = copy.deepcopy(CALIBRATIONS)
+        custom[ID_B]["traffic_light"] = dict(
+            custom[ID_B].get("traffic_light") or {},
+            dip_pitch=1500, confirm_pitch=1800)
+        with patch.dict(CALIBRATIONS, custom, clear=True):
+            app = two_cars_with_views()
+            control = TrafficLightControl.__new__(TrafficLightControl)
+            control.ctx = app.ctx
+            control.look = JunctionViews()
+            control._rebuild_look(ID_B)
+        self.assertEqual(control.look.dip, 1500, "俯角应取 2 号车的标定")
+        self.assertEqual(control.look.pitch, 1800, "仰角应取 2 号车的标定")
+
+
 if __name__ == '__main__':
     unittest.main()

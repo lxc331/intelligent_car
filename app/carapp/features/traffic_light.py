@@ -58,12 +58,9 @@ class TrafficLightControl:
         except (TypeError, ValueError) as exc:
             self.ctx.log("红绿灯配置无效，改用默认值：%s" % exc)
             detector, scene = TrafficLightDetector(), TrafficScenePolicy()
-        try:
-            self.look = _build_look(ctx.cfg)
-        except (TypeError, ValueError) as exc:
-            self.ctx.log("红绿灯抬头参数无效，改用默认值：%s" % exc)
-            self.look = JunctionViews()
         self.target = capture_target(self.ctx)
+        self._look_target = None
+        self._rebuild_look(self.target)
         self.controller = TrafficLightController(
             lambda: self.ctx.stop_base(self.target), self._changed,
             detector=detector, scene=scene)
@@ -72,6 +69,21 @@ class TrafficLightControl:
                                        daemon=True)
         self.thread.start()
 
+    def _rebuild_look(self, vehicle_id):
+        """按车重建抬头视角：两车的 confirm/dip/restore 俯仰本来就能不同。
+
+        detector/scene 的参数（置信度、面积阈值）两车一致，不重建；只把
+        逐车标定里的视角换成目标车那份，切车后不会按启动车的角度抬头。
+        """
+        getter = getattr(self.ctx, "config_for", None)
+        cfg = getter(vehicle_id) if callable(getter) else self.ctx.cfg
+        try:
+            self.look = _build_look(cfg)
+        except (TypeError, ValueError) as exc:
+            self.ctx.log("红绿灯抬头参数无效，改用默认值：%s" % exc)
+            self.look = JunctionViews()
+        self._look_target = vehicle_id or ""
+
     def _servo(self, targets):
         """联锁下发舵机的唯一出口；未捕获到目标时保持原来的调用形式。"""
         if self.target:
@@ -79,7 +91,9 @@ class TrafficLightControl:
         return self.ctx.publish_servo(targets)
 
     def _changed(self, state):
-        self.ctx.state.update(traffic_light=state)
+        setter = getattr(self.ctx, "state_for", None)
+        target_state = setter(self.target) if callable(setter) else self.ctx.state
+        target_state.update(traffic_light=state)
         if state["enabled"]:
             self.ctx.log("红绿灯功能：" + state["reason"] + ("；" + state["error"] if state.get("error") else ""))
 
@@ -93,6 +107,7 @@ class TrafficLightControl:
                 # 否则旧车仍在线时联锁会一直盯在旧车上。
                 if self.target != self.ctx.active_vehicle_id:
                     self.target = capture_target(self.ctx)
+                    self._rebuild_look(self.target)
                 self._apply_look()
             except Exception as exc:
                 self.ctx.log("红绿灯抬头失败：%s" % exc)
@@ -151,6 +166,9 @@ class TrafficLightControl:
         # _bind_interlock() 在 registry.set_active 之后调用，这里重捕到的是
         # 新车；复位指令发给新车，旧车不会收到。
         self.target = capture_target(self.ctx)
+        # 先换目标车的视角参数，再处理「镜头是否抬起」：新 look 的 lifted
+        # 为 False，不会把旧车的恢复角度发给新车。
+        self._rebuild_look(self.target)
         self._lower_camera()
         self.controller.reset()
 
