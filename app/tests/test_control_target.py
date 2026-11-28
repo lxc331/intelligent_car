@@ -1,9 +1,8 @@
 """控制目标绑定：指令必须落到某台车的会话上，切车不能静默失败。
 
-背景：现场出现过"不管选哪台车都在控制 1 号车"。根因不是路由，而是切车被
-"还有动作在执行"直接拒绝，而拒绝只写一行日志；只要遥控按键状态残留，之后
-点哪台车都切不过去。这里的用例锁死两条：切车先停车再切；控制目标在动作
-开始时锁定，中途切车就停，绝不把指令发给新车。
+背景：现场出现过"不管选哪台车都在控制 1 号车"。这里的用例锁死三条：
+切车不会被"还有动作在执行"阻塞；遥控按键这类手动动作切车即停；后台任务
+启动时锁定 vehicle_id，指令按会话路由，切车后旧车任务继续而新车不受影响。
 """
 import copy
 import unittest
@@ -95,19 +94,24 @@ class TeleopTargetTests(unittest.TestCase):
         self.assertTrue(ctx.stop_of("HW-A"))
         self.assertEqual(ctx.motion_of("HW-B"), [])
 
-    def test_publish_with_stale_target_is_refused(self):
-        # 直接带旧目标下发也必须被拒绝，不能"顺手"发到当前车。
-        from carapp.features.base import AppContext  # noqa: F401  (确保导入路径可用)
+    def test_publish_with_bound_target_goes_to_that_car(self):
+        # vehicle_id 是路由键：即使 active 是 B，带 A 目标的指令仍落到 A 的 bridge。
+        from carapp.features.base import AppContext  # noqa: F401
         app = make_app(cfg=copy.deepcopy(DEFAULTS),
                        sessions=[make_session("HW-A", "192.168.167.118", stream=False),
                                  make_session("HW-B", "192.168.167.136", stream=False)])
+        car_a, car_b = app.registry.get("HW-A"), app.registry.get("HW-B")
         app.registry.set_active("HW-B")
-        self.assertFalse(app.ctx.publish_twist(.1, 0., vehicle_id="HW-A"))
-        self.assertTrue(app.ctx.publish_twist(.1, 0., vehicle_id="HW-B"))
+        self.assertTrue(app.ctx.publish_twist(.1, 0., vehicle_id="HW-A"))
+        self.assertTrue(app.ctx.publish_twist(.2, 0., vehicle_id="HW-B"))
+        self.assertTrue(any(m["linear"]["x"] == .1 for _, m in car_a.bridge.published))
+        self.assertTrue(any(m["linear"]["x"] == .2 for _, m in car_b.bridge.published))
+        self.assertFalse(any(m["linear"]["x"] == .1 for _, m in car_b.bridge.published))
+        self.assertFalse(any(m["linear"]["x"] == .2 for _, m in car_a.bridge.published))
 
 
 class SwitchStopsBeforeSwitchingTests(unittest.TestCase):
-    """切车先停车，而不是被"正在运动"直接拒绝。"""
+    """切车收尾跟随焦点的手动动作，但不被后台任务阻塞。"""
 
     def build(self, stop_clears=True):
         feature = Mock()
@@ -134,15 +138,14 @@ class SwitchStopsBeforeSwitchingTests(unittest.TestCase):
         self.assertEqual(app.registry.active_id, "HW-A0857935")
         feature.stop_all.assert_called()
 
-    def test_stuck_motion_is_refused_with_reason(self):
+    def test_stuck_background_motion_no_longer_blocks_switch(self):
+        # 旧车任务停不下来也不该阻塞切换（它们按 vehicle_id 继续跑）。
         app, feature = self.build(stop_clears=False)
         with patch("carapp.main.save_config"):
             ok = app.change_host("192.168.167.136", "HW-A0857935", "sta")
-        self.assertFalse(ok)
-        self.assertNotEqual(app.registry.active_id, "HW-A0857935")
-        messages = [c.args[0] for c in app.log.call_args_list]
-        self.assertTrue(any("远程遥控" in m for m in messages),
-                        "拒绝时必须点名是哪一页占着底盘：%s" % messages)
+        self.assertTrue(ok)
+        self.assertEqual(app.registry.active_id, "HW-A0857935")
+        feature.stop_all.assert_called()
 
 
 if __name__ == "__main__":

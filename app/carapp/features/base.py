@@ -60,9 +60,24 @@ class AppContext:
         except (AttributeError, ValueError):
             pass
 
-    def motion_in_use(self, exclude=None):
-        """查询其他功能是否仍占用底盘，包括停止过程中的运动线程。"""
-        return any(feature.motion_active for feature in getattr(self.app, "features", ()) if feature is not exclude)
+    def motion_in_use(self, exclude=None, vehicle_id=None):
+        """查询底盘占用。
+
+        不传 vehicle_id 时是全局视角（兼容切车/停止全部等旧路径）；传了
+        vehicle_id 就只统计「占用这台车」的任务，各车任务才能真正并行。
+        ``Feature.motion_vehicle_id`` 为 None 表示尚未按车归属的旧任务。
+        """
+        features = getattr(self.app, "features", ())
+
+        def relevant(feature):
+            if feature is exclude or not feature.motion_active:
+                return False
+            if vehicle_id is None:
+                return True
+            owner = getattr(feature, "motion_vehicle_id", None)
+            return owner is None or owner == vehicle_id
+
+        return any(relevant(feature) for feature in features)
 
     def motion_interlock(self):
         """Global temporary hold, also consumed by the vehicle-side navigation lease."""
@@ -83,13 +98,37 @@ class AppContext:
             return None
         return registry.get(vehicle_id) if vehicle_id else registry.active
 
+    # ---- 按会话路由：指令与状态必须落到目标车，而不是「当前选中车」 ----
+    def _target_session(self, vehicle_id=None):
+        """按 id 取目标会话；空 id 取当前车。没有注册表时返回 None。"""
+        registry = getattr(self.app, "registry", None)
+        if registry is None:
+            return None
+        return registry.get(vehicle_id) if vehicle_id else registry.active
+
+    def bridge_for(self, vehicle_id=None):
+        """目标车的 RosBridge；无注册表的测试上下文回退到原有动态门面。"""
+        session = self._target_session(vehicle_id)
+        return session.bridge if session is not None else self.bridge
+
+    def state_for(self, vehicle_id=None):
+        """目标车的 CarState；无注册表的测试上下文回退到原有动态门面。"""
+        session = self._target_session(vehicle_id)
+        return session.state if session is not None else self.state
+
     def _check_target(self, vehicle_id):
-        """绑定目标已经失效（切车/移除）时拒绝下发，避免开车到别的车上。"""
+        """绑定目标必须仍是已注册的车。
+
+        切车**不再**是终止条件：旧任务继续把指令发回原车，新车由新动作自己
+        负责。只有目标车被移除才拒绝，避免指令发给一个不存在的连接。
+        """
         if not vehicle_id:
             return True
-        current = self.active_vehicle_id
-        if vehicle_id != current:
-            self.log("控制目标已切换（原 %s，现 %s），本次指令未发送" % (vehicle_id, current or "无"))
+        registry = getattr(self.app, "registry", None)
+        if registry is None:
+            return True
+        if registry.get(vehicle_id) is None:
+            self.log("控制目标 %s 已不在连接列表，本次指令未发送" % vehicle_id)
             return False
         return True
 
@@ -103,8 +142,18 @@ class AppContext:
         return self.active_vehicle_id
 
     def target_active(self, vehicle_id):
-        """目标是否仍是当前车；切车后旧任务应退出循环而不是刷拒绝日志。"""
-        return not vehicle_id or vehicle_id == self.active_vehicle_id
+        """目标车是否还能继续跑：会话仍在且 ROS 仍连接。
+
+        切车后旧任务应当继续，而不是退出循环；只有目标车被移除或掉线
+        才停止。无注册表的假上下文按原有 active 比较兜底，兼容离线测试。
+        """
+        if not vehicle_id:
+            return True
+        registry = getattr(self.app, "registry", None)
+        if registry is None:
+            return not vehicle_id or vehicle_id == self.active_vehicle_id
+        session = registry.get(vehicle_id)
+        return session is not None and bool(getattr(session, "connected", True))
 
     def save_dir(self, sub=""):
         base = self.cfg["camera"].get("save_dir", "捕获")
@@ -136,15 +185,17 @@ class AppContext:
             state.append({"id": [ids[key]], "position": [int(pos)], "offset": [0]})
         if not state:
             return False
-        ok = self.bridge.publish("/ros_robot_controller/pwm_servo/set_state",
-                                 {"duration": float(duration), "state": state})
+        bridge = self.bridge_for(vehicle_id)
+        target_state = self.state_for(vehicle_id)
+        ok = bridge.publish("/ros_robot_controller/pwm_servo/set_state",
+                            {"duration": float(duration), "state": state})
         if ok:
-            merged = dict(self.state.get("servo_targets") or {})
+            merged = dict(target_state.get("servo_targets") or {})
             merged.update({k: int(v) for k, v in targets.items()})
-            self.state.update(servo_targets=merged,
-                              gripper_target=merged.get("gripper"),
-                              last_action="舵机 %s" % ", ".join(
-                                  "%s=%s" % (names.get(k, k), v) for k, v in targets.items()))
+            target_state.update(servo_targets=merged,
+                                gripper_target=merged.get("gripper"),
+                                last_action="舵机 %s" % ", ".join(
+                                    "%s=%s" % (names.get(k, k), v) for k, v in targets.items()))
             self.log("下发 " + ", ".join("%s=%s" % (names.get(k, k), v) for k, v in targets.items()))
         else:
             self.log("下发失败：ROS 未连接")
@@ -157,8 +208,9 @@ class AppContext:
         话题默认 /controller/cmd_vel（geometry_msgs/Twist），
         这是车上 controller 节点订阅的那条，和手柄/APP 走同一通路。
 
-        ``vehicle_id`` 是可选的**控制目标绑定**：长动作开始时记下会话 id，
-        中途切了车就拒绝下发，而不是把指令发给刚切过去的那台。
+        ``vehicle_id`` 是可选的**控制目标路由键**：长动作启动时记下会话 id，
+        指令走这台车自己的 bridge/state；切车后旧任务继续发往旧车，
+        不会误落到刚选中的车上。只有目标车被移除或掉线才拒绝下发。
         """
         if not self._check_target(vehicle_id):
             return False
@@ -171,16 +223,18 @@ class AppContext:
             return False
         cfg = self.cfg.get("base", {})
         topic = cfg.get("topic", "/controller/cmd_vel")
+        bridge = self.bridge_for(vehicle_id)
+        target_state = self.state_for(vehicle_id)
         def publish(blocked=False, command=None):
             x, y, z = (0., 0., 0.) if blocked else command if command is not None else (vx, vy, wz)
-            ok = self.bridge.publish(topic, {
+            ok = bridge.publish(topic, {
                 "linear": {"x": x, "y": y, "z": 0.0},
                 "angular": {"x": 0.0, "y": 0.0, "z": z},
             })
             if ok:
-                self.state.update(base_cmd=(x, z), base_vy=y)
+                target_state.update(base_cmd=(x, z), base_vy=y)
                 if not quiet and (x or y or z):
-                    self.state.update(last_action="底盘 vx=%.2f vy=%.2f wz=%.2f" % (x, y, z))
+                    target_state.update(last_action="底盘 vx=%.2f vy=%.2f wz=%.2f" % (x, y, z))
             return ok
         control = getattr(self.app, "traffic_light", None)
         scene_guard = getattr(control, "guard_twist", None)
@@ -216,6 +270,11 @@ class Feature:
     key = "base"
     title = "功能"
     stop_on_focus_loss = True
+    # 后台任务按启动时锁定的 vehicle_id 继续跑，切车不打断。声明为 True 的
+    # 页面（巡航 / 夹取 / AI 等）由 change_host 跳过 stop_all / on_vehicle_change。
+    keep_task_on_vehicle_change = False
+    # 持续运动归属哪台车；None 表示尚未按车归属（按全局互斥处理）。
+    motion_vehicle_id = None
 
     def __init__(self, ctx: AppContext):
         self.ctx = ctx
@@ -242,6 +301,19 @@ class Feature:
         消费者均须在此注册，其他话题继续使用原界面队列通路。
         """
         return {}
+
+    def realtime_ros_handlers_for(self, vehicle_id):
+        """按会话返回实时回调，供「后台任务按车继续」使用。
+
+        默认空：旧页面保持单例语义。需要逐车数据的页面（巡航等）覆写它，
+        返回只更新该会话专属容器的回调。active 会话会同时注册本方法与
+        realtime_ros_handlers()，因此界面显示仍用单例、任务用逐车数据。
+        """
+        return {}
+
+    def reset_realtime_ros_for(self, vehicle_id):
+        """按会话的实时数据清空回调；默认无（切车不清掉后台任务的数据）。"""
+        return None
 
     def ros_subscription_types(self):
         """Explicit types for topics whose publishers may be started later."""

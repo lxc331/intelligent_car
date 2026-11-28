@@ -22,6 +22,8 @@ class CruiseFeature(Feature):
     key = "cruise"
     title = "自动巡航 + 实时画面"
     stop_on_focus_loss = False
+    # 巡航按启动时锁定的 vehicle_id 继续跑，切到别的车不打断。
+    keep_task_on_vehicle_change = True
     MODES = {"avoid": "雷达避障", "follow": "雷达跟随", "guard": "雷达警卫"}
     MODE_HELP = {
         "avoid": "雷达避障：前方扫描范围内的最近距离达到检测距离时，按原策略前进转弯。",
@@ -32,8 +34,10 @@ class CruiseFeature(Feature):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.active = False
-        self.monitor = LaserMonitor()
-        self.runner = CruiseRunner(ctx, self.monitor, self._notify)
+        self.monitor = LaserMonitor()          # 界面显示：当前 active 车的雷达
+        self._monitors = {}                    # 后台任务：按会话各自的雷达
+        self.runner = CruiseRunner(ctx, self.monitor, self._notify,
+                                   monitor_for=self.monitor_for)
         self.record_dir = None
         self.record_camera = None
         self.record_settings = None
@@ -41,6 +45,21 @@ class CruiseFeature(Feature):
         self.events = []
         self.pending_frames = []
         self.record_lock = threading.RLock()
+
+    def monitor_for(self, vehicle_id):
+        """返回该会话专属的 LaserMonitor；切车后旧任务仍读自己那份。"""
+        vid = vehicle_id or self.ctx.active_vehicle_id or ""
+        if vid not in self._monitors:
+            self._monitors[vid] = LaserMonitor()
+        return self._monitors[vid]
+
+    def realtime_ros_handlers_for(self, vehicle_id):
+        return {"/scan_raw": self.monitor_for(vehicle_id).update}
+
+    @property
+    def motion_vehicle_id(self):
+        """持续运动归属哪台车，供按车互斥与画面租约判断。"""
+        return self.runner.target or None
 
     @property
     def motion_active(self):
@@ -200,8 +219,8 @@ class CruiseFeature(Feature):
     def start(self):
         if not self.active or self.runner.running:
             return
-        if self.ctx.motion_in_use(exclude=self):
-            self.ctx.log("请先停止其他底盘或夹取动作")
+        if self.ctx.motion_in_use(exclude=self, vehicle_id=self.ctx.motion_target()):
+            self.ctx.log("请先停止这台车上的其他底盘或夹取动作")
             return
         if not self.apply_settings():
             return
@@ -233,7 +252,8 @@ class CruiseFeature(Feature):
         with self.record_lock:
             if not self.record_dir:
                 return
-            scan = self.runner.policy.last_scan or self.monitor.snapshot()
+            scan = self.runner.policy.last_scan or self.monitor_for(
+                self.runner.target or self.ctx.active_vehicle_id).snapshot()
             self.events.append(dict(time=time.time(), phase=text, raw_scan=scan,
                                     mode=self.runner.settings.mode, settings=asdict(self.runner.settings),
                                     pose=self.ctx.state.get("pose"), base=self.ctx.state.get("base_cmd"),
@@ -292,7 +312,8 @@ class CruiseFeature(Feature):
         self.active = False
 
     def on_vehicle_change(self):
-        self.stop_all()
+        # 切车不再停巡航（change_host 会跳过 keep_task 页面）。只清界面显示
+        # 用的单例 monitor，逐车数据保留给后台任务继续跑。
         self.monitor.reset()
 
     def on_background_tick(self, st):

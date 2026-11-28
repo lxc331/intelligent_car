@@ -88,9 +88,10 @@ class TrafficLightControl:
         # slow frame can neither postpone nor trigger a tilt.
         while not self.halt.wait(self.POLL):
             try:
-                # 联锁跟随当前车：切车后重捕目标，避免继续用旧车身份下发；
-                # 万一 reset() 尚未执行，切车瞬间那一帧仍会被 _check_target 拒绝。
-                if not target_is_current(self.ctx, self.target):
+                # 联锁是全局常驻服务，跟随界面当前车：切车后重捕目标。
+                # 长任务靠 target_active() 判断「车还在」继续跑，这里不能用它，
+                # 否则旧车仍在线时联锁会一直盯在旧车上。
+                if self.target != self.ctx.active_vehicle_id:
                     self.target = capture_target(self.ctx)
                 self._apply_look()
             except Exception as exc:

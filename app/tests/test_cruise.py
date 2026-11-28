@@ -155,12 +155,22 @@ class RunnerTests(unittest.TestCase):
         time.sleep(.12);self.assertTrue(self.runner.running)
         self.assertGreater(self.sent[-1]['linear']['x'],0.)
 
-    def test_camera_ros_and_publish_failures_cancel(self):
-        for failure in ('ros','camera','publish'):
+    def test_ros_and_publish_failures_cancel(self):
+        for failure in ('ros','publish'):
             self.runner.running=True;self.runner.cancel.clear()
-            self.app.state.update(ws_connected=failure!='ros',cam_connected=failure!='camera')
+            self.app.state.update(ws_connected=failure!='ros',cam_connected=True)
             self.app.bridge.publish=lambda *args:failure!='publish'
             self.runner.step();self.assertFalse(self.runner.running)
+
+    def test_camera_flag_change_does_not_cancel_running_cruise(self):
+        # 画面只在 start() 用于录像就绪检查；运行中 cam_connected 抖动
+        # （切车、画面租约切换）不该中断后台避障。
+        self.runner.running=True;self.runner.cancel.clear()
+        self.app.state.update(ws_connected=True,cam_connected=False)
+        self.runner.step()
+        self.assertTrue(self.runner.running)
+        self.assertFalse(self.runner.cancel.is_set())
+        self.assertTrue(self.sent,'巡航仍应继续下发底盘指令')
 
     def test_all_three_modes_publish_zero_lateral_and_stop_cleanly(self):
         for mode in ('avoid','follow','guard'):

@@ -82,7 +82,8 @@ class CruisePolicy:
 
 
 class CruiseRunner:
-    def __init__(self, ctx, monitor, notify=lambda text:None, clock=time.monotonic):
+    def __init__(self, ctx, monitor, notify=lambda text:None, clock=time.monotonic,
+                 monitor_for=None):
         self.ctx,self.monitor,self.notify,self.clock = ctx,monitor,notify,clock
         self.lock = threading.RLock()
         self.cancel = threading.Event()
@@ -91,8 +92,23 @@ class CruiseRunner:
         self.settings = CruiseSettings()
         self.phase = "待机"
         self.policy = CruisePolicy()
-        # 启动时锁定的控制目标。切车后旧会话自己补零速，绝不把速度发到新车。
+        # 启动时锁定的控制目标。切车后任务继续把指令发给这台车。
         self.target = ""
+        # 逐车雷达数据源：vid -> LaserMonitor。不传时沿用单例 monitor。
+        self.monitor_for = monitor_for
+
+    def _scan_source(self):
+        if self.monitor_for and self.target:
+            return self.monitor_for(self.target)
+        return self.monitor
+
+    def _state(self):
+        getter = getattr(self.ctx, "state_for", None)
+        return getter(self.target) if getter else self.ctx.state
+
+    def _bridge(self):
+        getter = getattr(self.ctx, "bridge_for", None)
+        return getter(self.target) if getter else self.ctx.bridge
 
     def _phase(self, text):
         if text!=self.phase:
@@ -135,24 +151,26 @@ class CruiseRunner:
             if not self.running or self.cancel.is_set():
                 return
             if not target_is_current(self.ctx, self.target):
-                # 切车后旧任务立即收尾：stop_base(旧目标) 走旧会话补零速，
-                # 而不是把零速或下一条速度发给刚切过去的新车。
+                # 目标车被移除或掉线才收尾；切车不再是终止条件。
+                # stop_base(旧目标) 走旧会话补零速，绝不落到新选中的车。
                 self.running = False
                 self.cancel.set()
                 self.ctx.stop_base(self.target)
-                self._phase("控制目标已切换，巡航已停止")
+                self._phase("控制目标已断开，巡航已停止")
                 return
-            if not self.ctx.state.get("ws_connected") or not self.ctx.bridge.connected:
+            state, bridge = self._state(), self._bridge()
+            if not state.get("ws_connected") or not getattr(bridge, "connected", False):
                 decision = (0.,0.,"ROS 连接中断，已取消巡航",True)
-            elif not self.ctx.state.get("cam_connected"):
-                decision = (0.,0.,"实时画面中断，已取消巡航",True)
+            # 画面就绪只在 start() 检查（用于录像）；运行中不再因
+            # cam_connected 变化终止避障——切车/画面租约切换会让该标志
+            # 短暂为 False，后台任务不该因此被打断。
             elif getattr(self.ctx, "motion_interlock", lambda: {})().get("blocked"):
                 # Restart PID/turn timing from live lidar after the light clears;
                 # time spent parked must not advance an old avoidance maneuver.
                 self.policy.wait_for_scan()
                 decision = (0.,0.,"红绿灯暂停，连续未见红灯后自动继续",False)
             else:
-                scan = self.monitor.snapshot()
+                scan = self._scan_source().snapshot()
                 decision = self.policy.decide(scan,self.settings,self.clock())
                 if not decision[3] and self.clock()-scan.get("received_at",0.)>LaserMonitor.TIMEOUT:
                     decision = self.policy.wait_for_scan()

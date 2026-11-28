@@ -56,15 +56,16 @@ class STAAppTests(unittest.TestCase):
         self.assertEqual(len(self.app.registry), 0)
         save.assert_not_called()
 
-    def test_public_motion_query_blocks_switch(self):
-        # 切车会先尝试停车；停不下来（这里永远为 True）才拒绝，且不写配置。
+    def test_public_motion_query_no_longer_blocks_switch(self):
+        # 旧车后台任务仍占用底盘是正常状态，切车不再被全局互斥阻塞或拒绝。
         self.app.ctx.motion_in_use.return_value = True
-        before = copy.deepcopy(self.cfg)
-        self.assertFalse(self.app.change_host('192.168.137.192', 'HW-A0857935', 'sta'))
-        self.assertEqual(self.cfg, before)
-        self.feature.on_vehicle_change.assert_not_called()
+        with patch('carapp.main.save_config'):
+            ok = self.app.change_host('192.168.137.192', 'HW-A0857935', 'sta')
+        self.assertTrue(ok)
+        self.assertEqual(self.app.registry.active_id, 'HW-A0857935')
         self.feature.stop_all.assert_called_once()
-        self.assertEqual(len(self.app.registry), 0)
+        self.feature.on_vehicle_change.assert_called_once()
+        self.assertEqual(len(self.app.registry), 1)
 
     def test_switching_vehicle_moves_the_video_stream(self):
         # 只有当前显示的车拉流：切车后旧车必须立刻断流。

@@ -36,7 +36,8 @@ class RealtimeRosDelivery:
                 self._reset()
             return True
 
-    def rebind(self, generation, handlers, reset_callbacks=(), connected=False):
+    def rebind(self, generation, handlers, reset_callbacks=(), connected=False,
+               *, reset=True):
         """Replace realtime callbacks without declaring a new connection cycle.
 
         Switching the active vehicle rebinds handlers on *every* session, but
@@ -46,6 +47,11 @@ class RealtimeRosDelivery:
         ``/scan_raw`` frame until the next reconnect -- the radar stays
         "unavailable" forever after a vehicle switch. Keep the generation and
         align the connected flag with the session's real state instead.
+
+        ``reset=False`` is used when merely rebinding callbacks on a switch:
+        clearing the monitor there would make the UI flash "radar unavailable"
+        and would erase the per-vehicle data that background tasks still need.
+        Real disconnects still clear it through ``set_connected(False)``.
         """
         with self._lock:
             self._generation = generation
@@ -53,7 +59,8 @@ class RealtimeRosDelivery:
                               for topic, callbacks in (handlers or {}).items()}
             self._resets = tuple(reset_callbacks or ())
             self._connected = bool(connected)
-            self._reset()
+            if reset:
+                self._reset()
 
     def handles(self, topic):
         with self._lock:

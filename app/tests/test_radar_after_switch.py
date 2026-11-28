@@ -81,9 +81,10 @@ class RadarAfterVehicleSwitchTests(unittest.TestCase):
         self.assertEqual(app.registry.active_id, "HW-A0857935")
         self.assertTrue(app.registry.active.delivery.handles('/scan_raw'))
         self.assertTrue(app.registry.active.delivery._connected)
-        # 切车后新车必须继续收到雷达帧（重绑会 reset，所以是第 1 帧）
+        # 切车后新车必须继续收到雷达帧；切车不清实时数据，序列应连续。
         b.bridge.on_message('/scan_raw', message(2))
-        self.assertEqual(feature.monitor.snapshot()['sequence'], 1)
+        self.assertGreaterEqual(feature.monitor.snapshot()['sequence'], 2,
+                                "切车不应清空实时数据（否则界面会闪一下「雷达不可用」）")
         self.assertEqual(feature.monitor.snapshot()['error'], '')
 
     def test_reselecting_current_vehicle_keeps_radar_alive(self):
@@ -95,7 +96,7 @@ class RadarAfterVehicleSwitchTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(app.registry.active.delivery._connected)
         a.bridge.on_message('/scan_raw', message(2))
-        self.assertEqual(feature.monitor.snapshot()['sequence'], 1)
+        self.assertGreaterEqual(feature.monitor.snapshot()['sequence'], 2)
         self.assertEqual(feature.monitor.snapshot()['error'], '')
 
     def test_inactive_vehicle_scan_does_not_leak_to_pages(self):

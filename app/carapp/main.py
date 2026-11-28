@@ -273,11 +273,22 @@ class App:
 
         不按"是否已启动"过滤：租约表达的是"这台车应该被显示"，会话启动时
         再决定建不建流。若在这里过滤，启动前的分配会被当成"不需要"而撤销。
+
+        另外，后台任务正在跑的车必须保留画面：巡航/录像依赖该车画面，切到
+        另一台车时若把流撤掉，任务会因「实时画面中断」被误停。
         """
         if self.video_mode == MODE_ALL:
-            return {s.id for s in self.registry.all()}
-        active = self.registry.active
-        return {active.id} if active is not None else set()
+            targets = {s.id for s in self.registry.all()}
+        else:
+            active = self.registry.active
+            targets = {active.id} if active is not None else set()
+        for feature in getattr(self, "features", ()):
+            if not getattr(feature, "motion_active", False):
+                continue
+            vehicle_id = getattr(feature, "motion_vehicle_id", None)
+            if vehicle_id and self.registry.get(vehicle_id) is not None:
+                targets.add(vehicle_id)
+        return targets
 
     def _sync_streams(self):
         """按显示模式重新分配画面租约。幂等，可反复调用。"""
@@ -361,26 +372,40 @@ class App:
         self._post(self._on_ros_message, topic, msg, received_at)
 
     def _wire_active(self):
-        """把实时回调切到当前车；切换 active 或重连时各执行一次。"""
+        """把所有会话的实时回调绑定到各自的数据容器。
+
+        active 会话额外注册单例回调（界面显示）；每台会话都注册逐车回调，
+        后台任务在自己的车上继续收雷达帧，切车不再把旧车数据断掉。
+        会话增减也要重绑，所以 key 里带会话 id 集合。
+        """
+        sessions = self.registry.all()
         active = self.registry.active
         if active is None:
             self._wired_key = None
             return
-        key = (active.id, active.generation)
+        key = (active.id, active.generation, tuple(sorted(s.id for s in sessions)))
         if key == self._wired_key:
             return
-        handlers, resets = {}, []
-        for feature in getattr(self, "features", []):
-            for topic, callback in getattr(feature, "realtime_ros_handlers", lambda: {})().items():
-                handlers.setdefault(topic, []).append(callback)
-            reset = getattr(feature, "reset_realtime_ros", None)
-            if reset:
-                resets.append(reset)
-        for session in self.registry.all():
-            if session is active:
-                session.set_realtime_handlers(handlers, resets)
-            else:
-                session.set_realtime_handlers({}, ())
+        features = getattr(self, "features", [])
+        for session in sessions:
+            handlers, resets = {}, []
+            for feature in features:
+                per_car = getattr(feature, "realtime_ros_handlers_for",
+                                  lambda vid: {})(session.id) or {}
+                for topic, callback in per_car.items():
+                    handlers.setdefault(topic, []).append(callback)
+                per_reset = getattr(feature, "reset_realtime_ros_for",
+                                    lambda vid: None)(session.id)
+                if per_reset:
+                    resets.append(per_reset)
+                if session is active:
+                    for topic, callback in getattr(feature, "realtime_ros_handlers",
+                                                   lambda: {})().items():
+                        handlers.setdefault(topic, []).append(callback)
+                    reset = getattr(feature, "reset_realtime_ros", None)
+                    if reset:
+                        resets.append(reset)
+            session.set_realtime_handlers(handlers, resets, reset_data=False)
         self._wired_key = key
 
     def _apply_feature_subscriptions(self, session):
@@ -489,27 +514,28 @@ class App:
         except ValueError as exc:
             self.log("连接设置未应用：%s" % exc)
             return False
-        # 切车先停车：以前这里会先判断"是否在动"然后直接拒绝，结果只要遥控
-        # 有一次按键状态没清干净（松手在按钮外、失焦等），点哪台车都切不过去，
-        # 看起来就是"永远在控制同一台车"。现在先无条件停车再判断。
+        # 切车不再终止其它车正在跑的后台任务：它们启动时已锁定 vehicle_id，
+        # 会继续把指令发回原车。这里只收尾「必须跟随界面焦点」的手动动作
+        # （遥控按键、SSH 终端等），由页面用 keep_task_on_vehicle_change 声明。
+        # 全局 motion_in_use 等待也一并去掉——旧车任务仍占用底盘是正常状态，
+        # 不该阻塞或拒绝切换。
         for feature in self.features:
+            if getattr(feature, "keep_task_on_vehicle_change", False) is True:
+                continue
             if hasattr(feature, "stop_all"):
                 feature.stop_all()
             tracking = getattr(feature, "tracking", None)
             if tracking:
                 tracking.reset()
-        # stop_all 是异步的，给线程一点收尾时间再判断；仍然占着就明确告诉
-        # 用户是哪一页，而不是只写一行容易被忽略的日志。
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and self.ctx.motion_in_use():
-            time.sleep(.05)
-        if self.ctx.motion_in_use():
-            self._refuse_switch("停止动作超时")
-            return False
-        self._invalidate_ros_data()
+        # 不再 _invalidate_ros_data()：切车只重绑回调、不清实时数据。旧车的
+        # 逐车数据要留给后台任务；界面 monitor 保留最后一帧直到新车首帧到达，
+        # 避免「雷达不可用」闪一帧。真正断线仍由 set_connected(False) 清空。
         for feature in self.features:
-            if hasattr(feature, "on_vehicle_change"):
-                feature.on_vehicle_change()
+            if getattr(feature, "keep_task_on_vehicle_change", False) is True:
+                continue
+            on_change = getattr(feature, "on_vehicle_change", None)
+            if callable(on_change):
+                on_change()
 
         session_id = plan["profile_id"] or ("manual:%s" % plan["host"])
         session = self.registry.get(session_id)
@@ -536,11 +562,10 @@ class App:
         normalize_servo_config(apply_calibration(self.cfg, plan["profile_id"] or None))
         save_config(self.cfg)
         self.registry.set_active(session.id)
-        # 切车时 _invalidate_ros_data() 把实时投递层置为断开；立即按新 active
-        # 重绑回调并对齐连接状态，不等下一次 _tick。否则 deliver() 会一直丢弃
-        # /scan_raw，切车后雷达永远显示「不可用」（已连接的会话不会再触发
-        # _on_status 来把 _connected 补回 True）。点当前车重复切换时 key 不变，
-        # 所以先清掉两个幂等键强制重绑、重订阅。
+        # 给所有会话注册逐车实时回调（不只 active），并清掉幂等键强制重绑：
+        # 点当前车重复切换时 key 不变会跳过 _wire_active。切车不清实时数据，
+        # 旧车 /scan_raw 继续投给它自己的 monitor，界面 monitor 保留最后一帧，
+        # 不闪「雷达不可用」。真正断线仍由 set_connected(False) 清空。
         self._wired_key = None
         self._subscribed_key = None
         self._wire_active()
@@ -553,8 +578,8 @@ class App:
         if not session.started:
             session.start()
         self._bind_interlock()
-        # 切车即换画面：新车上车拉流，旧车立刻断流（不留在后台占带宽）。
-        # 话题用这台车自己的，不沿用上一台车选过的图像话题。
+        # 画面按 _stream_targets() 的租约集合拉流：active 之外，后台任务仍在跑的
+        # 旧车会保留租约，任务结束后自动释放。话题用各车自己的，不沿用旧车选过的。
         self._sync_streams()
         return True
 
@@ -684,12 +709,16 @@ class App:
                 self._subscribed_key = None
             if not active.connected and self._active_was_connected:
                 for feature in self.features:
+                    # 按会话继续的后台任务由 target_active() 自己感知目标车掉线，
+                    # 这里只收尾跟随焦点的手动动作，别顺手停掉其它车的任务。
+                    if getattr(feature, "keep_task_on_vehicle_change", False) is True:
+                        continue
                     if hasattr(feature, "stop_all"):
                         feature.stop_all()
                     tracking = getattr(feature, "tracking", None)
                     if tracking:
                         tracking.reset()
-                self.log("连接已断开，动作已取消；恢复连接后需手动重新发起动作")
+                self.log("连接已断开，手动动作已取消")
             self._active_was_connected = active.connected
 
         st = self.state.snapshot()

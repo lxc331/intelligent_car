@@ -231,10 +231,12 @@ class AIActionRunner:
         if not self.allowed():
             raise RuntimeError("运动许可已取消或其他功能正在使用小车")
         if not target_is_current(self.ctx, self._target):
-            raise RuntimeError("控制目标已切换，本次 AI 动作已终止")
+            raise RuntimeError("控制目标已断开或掉线，本次 AI 动作已终止")
         if not self.ctx.state.get("ws_connected") or not getattr(self.ctx.bridge, "connected", False):
             raise RuntimeError("ROS 连接中断")
-        if self.ctx.bridge is not self._bridge:
+        getter = getattr(self.ctx, "bridge_for", None)
+        bridge = getter(self._target) if getter else self.ctx.bridge
+        if self._bridge is not None and bridge is not self._bridge:
             raise RuntimeError("ROS 连接会话已更换")
         if not self.ctx.state.get("cam_connected"):
             raise RuntimeError("实时画面中断")

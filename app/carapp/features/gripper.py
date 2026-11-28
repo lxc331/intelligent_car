@@ -29,6 +29,8 @@ from carapp.features.tracking_pick import TrackingPickControls
 class GripperFeature(Feature):
     key = "gripper"
     title = "夹取 + 实时画面"
+    # 点动 / 一键夹取 / 视觉追踪按启动时的 vehicle_id 继续跑，切车不打断。
+    keep_task_on_vehicle_change = True
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -49,6 +51,11 @@ class GripperFeature(Feature):
     @property
     def motion_active(self):
         return self._busy or bool(self._motion_thread and self._motion_thread.is_alive())
+
+    @property
+    def motion_vehicle_id(self):
+        """持续运动归属哪台车，供按车互斥与画面租约判断。"""
+        return self._motion_target or None
 
     # ---------- 界面 ----------
     def build(self, parent):
@@ -546,13 +553,15 @@ class GripperFeature(Feature):
             self.stop_all()
 
     def _motion_available(self):
-        if self.ctx.motion_in_use(exclude=self):
-            self.ctx.log("其他功能正在占用底盘，请先点击顶部「停止全部」")
+        if self.ctx.motion_in_use(exclude=self, vehicle_id=self.ctx.motion_target()):
+            self.ctx.log("这台车上有其他功能正在占用底盘，请先点击顶部「停止全部」")
             return False
         return True
 
     def on_vehicle_change(self):
-        self.stop_all()
+        # 切车不再停后台动作（change_host 也会跳过 keep_task 页面）。
+        # 手动按键类动作由遥控页自己收尾。
+        return
 
     def on_close(self):
         self._layout_closed = True

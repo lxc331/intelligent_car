@@ -243,13 +243,20 @@ class TrackingPickControls:
                 return True
             return self.ctx.publish_twist(vx, wz, quiet=True, vehicle_id=t)
 
+        # 后台任务按目标车读状态/连接，切车后旧车任务继续（无注册表时回退门面）。
+        def state_of():
+            getter = getattr(self.ctx, "state_for", None)
+            return getter(target) if getter else self.ctx.state
+        def bridge_of():
+            getter = getattr(self.ctx, "bridge_for", None)
+            return getter(target) if getter else self.ctx.bridge
         self.runner = VisualPickRunner(run_cfg, cal, self.ctx.cfg["servo"]["actions"],
             self.tracker.snapshot,
-            lambda: {"pose": self.ctx.state.get("pose"), "seen_at": self.ctx.state.get("pose_seen_at",0)} if self.ctx.state.get("pose") else None,
+            lambda: {"pose": state_of().get("pose"), "seen_at": state_of().get("pose_seen_at",0)} if state_of().get("pose") else None,
             drive,
             lambda targets, duration: self.ctx.publish_servo(targets, duration, vehicle_id=target),
             self.status,
-            lambda: self.ctx.bridge.connected and target_is_current(self.ctx, target),
+            lambda: bool(getattr(bridge_of(), "connected", False)) and target_is_current(self.ctx, target),
             self.trace_entries.append)
         runner = self.runner
 
