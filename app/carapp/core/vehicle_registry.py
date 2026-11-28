@@ -74,6 +74,11 @@ class VehicleRegistry:
             if self._active_id == session_id:
                 self._active_id = next(iter(self._sessions), "")
         if stop:
+            # 连接还在时先显式 unsubscribe 功能话题，再断开；否则旧 bridge
+            # 重连时会把 /map、/tf、/scan_raw 一直补发下去。
+            clear = getattr(session, "clear_feature_subscriptions", None)
+            if callable(clear):
+                clear()
             session.stop()
         self.log("移除车辆：%s" % session.name)
         return True

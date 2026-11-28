@@ -220,10 +220,15 @@ class AIActionRunner:
             except Exception:
                 pass
 
+    def _config(self):
+        """按锁定的目标车取配置视图；假 ctx 回退全局 cfg。"""
+        getter = getattr(self.ctx, "config_for", None)
+        return getter(self._target) if callable(getter) else self.ctx.cfg
+
     def _session_identity(self):
-        car = self.ctx.cfg.get("car", {})
+        car = self._config().get("car", {})
         return (car.get("profile_id"), car.get("host"), car.get("transport"),
-                json.dumps(self.ctx.cfg.get("servo", {}), sort_keys=True, allow_nan=False))
+                json.dumps(self._config().get("servo", {}), sort_keys=True, allow_nan=False))
 
     def _check_permission(self):
         if self._closed:
@@ -254,7 +259,7 @@ class AIActionRunner:
             raise ValueError("需要已校验的 AI 动作计划")
         # Recheck against the current car even when the caller retained a plan
         # built before switching cars, or manually constructed a dataclass.
-        plan = parse_plan(plan.payload(), self.ctx.cfg)
+        plan = parse_plan(plan.payload(), self._config())
         with self.lock:
             if self._active or self.thread and self.thread.is_alive():
                 self._phase("上次 AI 动作尚未结束")

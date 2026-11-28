@@ -181,7 +181,7 @@ class RemoteFeature(Feature):
             return False
         if not self._confirm_shared_domain():
             return False
-        if self.ctx.motion_in_use(exclude=self):
+        if self.motion_in_use_here():
             self.ctx.log("请等待其他底盘或夹取动作停止后再遥控")
             return False
         return True
@@ -293,10 +293,10 @@ class RemoteFeature(Feature):
         self.status.config(text=text, fg=theme.OK if self._armed else theme.ACCENT)
         self._update_target_label()
         values = st.get("servo_targets") or {}
-        names = self.ctx.cfg["servo"]["names"]
+        names = self.task_config()["servo"]["names"]
         self.targets.config(text="舵机目标：%s（非位置回读；云台首次以俯视 %d / 水平 1500 为基准）" %
                             ("  ".join("%s %s" % (names[k], v) for k, v in values.items() if k in names) or "--",
-                             self.ctx.cfg["servo"]["actions"]["look_down"]))
+                             self.task_config()["servo"]["actions"]["look_down"]))
         self.cam.on_tick(st)
 
     def _update_target_label(self):

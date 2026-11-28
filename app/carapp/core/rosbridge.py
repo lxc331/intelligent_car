@@ -100,6 +100,17 @@ class RosBridge:
             self._sub_types[topic] = message_type
         return self._send(self._subscription_payload(topic, throttle_ms))
 
+    def unsubscribe(self, topic):
+        """退订一个话题：立刻发 unsubscribe，重连时也不再补发它。"""
+        self._subs.pop(topic, None)
+        self._sub_types.pop(topic, None)
+        return self._send({"op": "unsubscribe", "topic": topic})
+
+    def clear_subscriptions(self):
+        """清空订阅表；连接即将关闭时用，不再逐个发 unsubscribe。"""
+        self._subs.clear()
+        self._sub_types.clear()
+
     def _subscription_payload(self, topic, throttle_ms):
         payload = {"op": "subscribe", "topic": topic}
         if throttle_ms:

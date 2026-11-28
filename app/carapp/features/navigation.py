@@ -26,6 +26,7 @@ from carapp.features.base import Feature
 from carapp.features.sandbox_navigation import SandboxNavigation
 from carapp.ui import theme
 from carapp.ui.mapping_camera import MappingCamera
+from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.navigation_map import NavigationMapPanel
 from carapp.ui.speedpicker import SpeedPicker
 
@@ -80,8 +81,13 @@ class NavigationFeature(Feature):
                     (self.session and self.session.snapshot().get("motion_active")) or
                     any(session.snapshot().get("motion_active") for session in self._retired_sessions))
 
+    @property
+    def motion_vehicle_id(self):
+        """导航启动时锁定的车，供按车互斥与后台画面租约使用。"""
+        return self._motion_target or None
+
     def _car_identity(self):
-        car = self.ctx.cfg["car"]
+        car = self.car_config()
         return car.get("profile_id"), car.get("host"), car.get("transport")
 
     def build(self, parent):
@@ -97,7 +103,7 @@ class NavigationFeature(Feature):
         self.sandbox.build(panel)
         row = tk.Frame(panel, bg=theme.PANEL)
         row.pack(fill="x")
-        self.peer = tk.Label(row, text="当前车：%s" % self.ctx.cfg["car"]["host"],
+        self.peer = tk.Label(row, text="当前车：%s" % self.car_config()["host"],
                              bg=theme.PANEL, fg=theme.ACCENT, font=theme.FONT_SMALL)
         self.peer.pack(side="left", padx=4)
         self.username = tk.StringVar(value=self.ctx.cfg.get("terminal", {}).get("username", "pi"))
@@ -157,7 +163,7 @@ class NavigationFeature(Feature):
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose)
         self.map_panel.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
-        self.cam = MappingCamera(split, self.ctx)
+        self.cam = VehicleVideo(split, self.ctx, panel_factory=MappingCamera)
         split.add(self.map_panel, weight=1)
         split.add(self.cam, weight=1)
         self.ctx.add_frame_listener(self._on_frame)
@@ -479,11 +485,11 @@ class NavigationFeature(Feature):
         return True
 
     def connect(self):
-        if self._loading or self.motion_active or self.ctx.motion_in_use(exclude=self):
+        if self._loading or self.motion_active or self.motion_in_use_here():
             self._notice("请等待地图导入或停车完成，并停止其他运动后再连接。", True)
             return
         self.disconnect()
-        car = self.ctx.cfg["car"]
+        car = self.car_config()
         guard = None
         if car.get("transport") == "wifi":
             from carapp.core.connection import require_wifi
@@ -527,7 +533,7 @@ class NavigationFeature(Feature):
             return self._notice("请先导入地图。", True)
         if not remote.get("connected") or not st.get("ws_connected"):
             return self._notice("请先连接 ROS 和导航服务。", True)
-        if remote.get("running") or self.motion_active or self.ctx.motion_in_use(exclude=self):
+        if remote.get("running") or self.motion_active or self.motion_in_use_here():
             return self._notice("请先停止其他运动；导航服务已启动时请先结束服务。", True)
         if not st.get("cam_connected"):
             return self._notice("请等待实时画面恢复，以便直接在电脑记录导航。", True)
@@ -575,7 +581,7 @@ class NavigationFeature(Feature):
             return
         if mode == "initial":
             remote = self.session.snapshot() if self.session else {}
-            if not self.engaged or not remote.get("running") or self.ctx.motion_in_use(exclude=self):
+            if not self.engaged or not remote.get("running") or self.motion_in_use_here():
                 return self._notice("先启动导航定位，并停止其他运动，再标定当前位置。", True)
             if self.session.submit("initial_pose", *pose):
                 self._reset_pose()
@@ -631,11 +637,11 @@ class NavigationFeature(Feature):
         record = self._record
         if record is None:
             reasons.append("导航录像未开始（启动导航定位后自动开始）")
-        elif record.camera is not self.ctx.app.camera or not record.camera.recording:
+        elif record.camera is not self.task_camera() or not record.camera.recording:
             reasons.append("实时画面未在录制")
         if scan.get("error") or now - scan.get("received_at", 0) >= .8:
             reasons.append("雷达数据未就绪")
-        if self.ctx.motion_in_use(exclude=self):
+        if self.motion_in_use_here():
             reasons.append("其他功能正在占用底盘")
         return reasons
 
@@ -738,7 +744,7 @@ class NavigationFeature(Feature):
             for event in self.session.drain():
                 self._handle_event(event)
         self.sandbox.on_background_tick()
-        if self._record and self._record.camera is not self.ctx.app.camera:
+        if self._record and self._record.camera is not self.task_camera():
             self.finish()
             self._finish_record()
             self._notice("摄像头连接已更换，已结束本次导航；请等待新画面后重新启动定位。", True)
@@ -749,7 +755,7 @@ class NavigationFeature(Feature):
         status = dict(navigation_running=self.motion_active,
                       navigation_status=remote.get("goal_state", "未启动") if self.engaged else "未启动")
         st.update(status)
-        self.ctx.state.update(**status)
+        self.task_state().update(**status)
         if self._record and (not self.engaged and not remote.get("busy") and not remote.get("running")):
             self._finish_record()
 
@@ -882,7 +888,7 @@ class NavigationFeature(Feature):
         self.status.config(text=self._status_text, fg=theme.ERR if self._status_error else theme.ACCENT,
                            wraplength=width)
         self.map_label.config(text=self._map_label_text)
-        self.peer.config(text="当前车：%s" % self.ctx.cfg["car"]["host"])
+        self.peer.config(text="当前车：%s" % self.car_config()["host"])
         self.sandbox.on_tick()
         self.btn_import.config(state="disabled" if self._loading or self.engaged or self.motion_active else "normal")
         self.btn_navigate.config(state="normal" if self.goal and self._ready() and not self.motion_active else "disabled")
@@ -897,7 +903,7 @@ class NavigationFeature(Feature):
         self._finish_record()
         self._reported_paths.clear()
         folder = self.ctx.save_dir("沙盘导航/" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
-        self._record = NavigationRecord(folder, self.ctx.app.camera, self._identity)
+        self._record = NavigationRecord(folder, self.task_camera(), self._identity)
         self._keyframe("导航准备")
         self.ctx.log("导航录像和关键帧直接保存在电脑：" + str(self._record.folder))
 

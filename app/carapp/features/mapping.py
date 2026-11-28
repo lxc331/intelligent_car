@@ -16,6 +16,7 @@ from carapp.core.mapping_record import MappingRecord
 from carapp.features.base import Feature
 from carapp.ui import theme
 from carapp.ui.mapping_camera import MappingCamera
+from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.mappanel import MapPanel
 from carapp.ui.remotedirectory import RemoteDirectory
 from carapp.ui.teleoppanel import TeleopPanel
@@ -99,7 +100,9 @@ class MappingFeature(Feature):
         self.split = ttk.Panedwindow(parent, orient="horizontal")
         self.split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self.map_panel = MapPanel(self.split, self.model)
-        self.cam = MappingCamera(self.split, self.ctx)
+        # 画面墙按 App.video_mode 排布，每格用带工具条的 MappingCamera 绑定
+        # 自己的会话；切车不再把旧车画面当成同一路流。
+        self.cam = VehicleVideo(self.split, self.ctx, panel_factory=MappingCamera)
         self.split.add(self.map_panel, weight=1)
         self.split.add(self.cam, weight=1)
         self.local_root = Path(APP_DIR) / "savedMap"
@@ -119,7 +122,7 @@ class MappingFeature(Feature):
         return button
 
     def _update_peer(self):
-        car = self.ctx.cfg["car"]
+        car = self.car_config()
         self._identity = (car.get("profile_id"), car.get("host"), car.get("transport"))
         self.peer.config(text="当前车：%s" % car.get("host", "--"))
 
@@ -141,7 +144,7 @@ class MappingFeature(Feature):
                 self.ctx.log("建图记录写入失败：" + str(exc))
 
     def _guard(self):
-        car = self.ctx.cfg["car"]
+        car = self.car_config()
         if car.get("transport") == "wifi":
             from carapp.core.connection import require_wifi
             profile = next((p for p in self.ctx.cfg.get("cars", [])
@@ -153,7 +156,7 @@ class MappingFeature(Feature):
         if self.session and self._blocking_operation(self.session.snapshot()):
             return
         self.disconnect()
-        car = self.ctx.cfg["car"]
+        car = self.car_config()
         try:
             remote = MappingRemote(car["host"], self.username.get().strip(), self.password.get(),
                                    port=int(self.ctx.cfg.get("terminal", {}).get("port", 22)),
@@ -184,7 +187,7 @@ class MappingFeature(Feature):
         if not self.active or not self.session or not self.ctx.state.get("ws_connected"):
             self._notice("请先连接 ROS 和建图服务，再点击开始建图。", True)
             return
-        if self.ctx.motion_in_use(exclude=self):
+        if self.motion_in_use_here():
             self._notice("请先停止其他底盘或夹取动作。", True)
             return
         state = self.session.snapshot()
@@ -279,7 +282,7 @@ class MappingFeature(Feature):
                     and time.monotonic() - self._scan_at < 1.
                     and not self._record_error
                     and (not self._record or bool(self._record.camera and self._record.camera.recording))
-                    and not self.ctx.motion_in_use(exclude=self))
+                    and not self.motion_in_use_here())
 
     def stop_all(self):
         if hasattr(self, "teleop"):
@@ -328,7 +331,7 @@ class MappingFeature(Feature):
     def on_background_tick(self, st):
         if self.closed:
             return
-        car = self.ctx.cfg["car"]
+        car = self.car_config()
         identity = (car.get("profile_id"), car.get("host"), car.get("transport"))
         if identity != self._identity:
             self.disconnect()
@@ -339,7 +342,7 @@ class MappingFeature(Feature):
             self.disconnect()
             self._notice("ROS 已断开；本次建图不自动恢复。", True)
         self._was_connected = connected
-        if self._record and self._record.camera is not self.ctx.app.camera:
+        if self._record and self._record.camera is not self.task_camera():
             self.engaged = False
             self.stop_all()
             self._finish_record()
@@ -414,7 +417,7 @@ class MappingFeature(Feature):
             self.engaged = True
             # Retry after SLAM is available as well as pre-subscribing with a
             # type: the initial request may have predated the /map publisher.
-            self.ctx.bridge.subscribe("/map", throttle_ms=1000,
+            self.task_bridge().subscribe("/map", throttle_ms=1000,
                                       message_type=self.ros_subscription_types()["/map"])
             self._notice("建图已启动，等待地图；请低速遥控扫描沙盘。" if result.get("owned") else
                          "已接入车端已有建图，本页面结束操作不会终止外部进程。")
@@ -440,7 +443,7 @@ class MappingFeature(Feature):
 
     def _start_record(self):
         self._finish_record()
-        camera = self.ctx.app.camera
+        camera = self.task_camera()
         self._record_error = False
         folder = self.ctx.save_dir("沙盘建图/" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
         self._record = MappingRecord(folder, camera, self._identity)

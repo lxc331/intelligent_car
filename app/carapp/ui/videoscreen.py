@@ -30,10 +30,13 @@ class VehicleVideo(tk.Frame):
     # 多路时工具栏要收窄，否则在半宽面板里会被挤掉
     NARROW_TOPIC_WIDTH = 16
 
-    def __init__(self, parent, ctx, compact=True):
+    def __init__(self, parent, ctx, compact=True, panel_factory=None):
         super().__init__(parent, bg=theme.BG)
         self.ctx = ctx
         self.compact = compact
+        # 建图 / 导航页需要带话题选择与抓帧 / 录制工具条的面板；其余页面用
+        # 默认 CameraPanel。工厂签名与 CameraPanel 一致，便于逐格绑定车辆。
+        self._panel_factory = panel_factory or CameraPanel
         self._panels = {}          # vehicle_id -> CameraPanel
         self._signature = None
         self._body = tk.Frame(self, bg=theme.BG)
@@ -87,7 +90,7 @@ class VehicleVideo(tk.Frame):
             row, column = divmod(position, columns)
             # 半宽面板只留车名，地址在顶栏已经有了，省下来的宽度给工具条。
             title = "实时画面" if single else session.name
-            panel = CameraPanel(
+            panel = self._panel_factory(
                 self._body, self.ctx, compact=self.compact,
                 vehicle_id=session.id, title=title, topic_width=topic_width)
             panel.grid(row=row, column=column, sticky="nsew",

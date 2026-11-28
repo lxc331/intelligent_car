@@ -31,6 +31,11 @@ class TeleopController:
             self.thread = threading.Thread(target=self._run, name="remote-teleop", daemon=True)
             self.thread.start()
 
+    def _config(self):
+        """按锁定的车取配置视图（云台限位/动作/方向）；假 ctx 回退全局 cfg。"""
+        getter = getattr(self.ctx, "config_for", None)
+        return getter(self.target) if callable(getter) else self.ctx.cfg
+
     def set_speed(self, linear, angular):
         with self.lock:
             self.speed = min(.15, max(0., float(linear)))
@@ -51,7 +56,7 @@ class TeleopController:
             self.pressed.add(key)
             if key in ACTION_KEYS:
                 joint, action = ACTION_KEYS[key]
-                if not self.ctx.publish_servo({joint: self.ctx.cfg["servo"]["actions"][action]}, .8,
+                if not self.ctx.publish_servo({joint: self._config()["servo"]["actions"][action]}, .8,
                                               vehicle_id=self.target):
                     self._stop_locked()
             else:
@@ -101,9 +106,9 @@ class TeleopController:
 
         if keys.intersection(CAMERA_KEYS) and now >= self.next_camera:
             current = self.ctx.state.get("servo_targets") or {}
-            limits = self.ctx.cfg["servo"]["limits"]
-            actions = self.ctx.cfg["servo"]["actions"]
-            signs = self.ctx.cfg["servo"].get("signs") or {}
+            limits = self._config()["servo"]["limits"]
+            actions = self._config()["servo"]["actions"]
+            signs = self._config()["servo"].get("signs") or {}
             targets = {}
             for joint, delta, fallback in (
                 ("pitch", int("i" in keys) - int("k" in keys), actions["look_down"]),

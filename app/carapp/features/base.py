@@ -63,9 +63,10 @@ class AppContext:
     def motion_in_use(self, exclude=None, vehicle_id=None):
         """查询底盘占用。
 
-        不传 vehicle_id 时是全局视角（兼容切车/停止全部等旧路径）；传了
-        vehicle_id 就只统计「占用这台车」的任务，各车任务才能真正并行。
-        ``Feature.motion_vehicle_id`` 为 None 表示尚未按车归属的旧任务。
+        不传 vehicle_id 时是全局视角（「停止全部」等确实要覆盖所有车的路径）；
+        传了 vehicle_id 就只统计「占用这台车」的任务，各车任务才能真正并行。
+        ``Feature.motion_vehicle_id`` 为 None 的旧任务按当前选中车归属，不再
+        被当成「占用所有车」。
         """
         features = getattr(self.app, "features", ())
 
@@ -75,7 +76,9 @@ class AppContext:
             if vehicle_id is None:
                 return True
             owner = getattr(feature, "motion_vehicle_id", None)
-            return owner is None or owner == vehicle_id
+            if owner is None:
+                owner = self.active_vehicle_id
+            return owner == vehicle_id
 
         return any(relevant(feature) for feature in features)
 
@@ -115,6 +118,30 @@ class AppContext:
         """目标车的 CarState；无注册表的测试上下文回退到原有动态门面。"""
         session = self._target_session(vehicle_id)
         return session.state if session is not None else self.state
+
+    def config_for(self, vehicle_id=None):
+        """目标车的配置视图：逐车标定 + 这台车自己的连接信息。
+
+        全局 ``cfg`` 只保留"上次选中的车"与用户基础设置；任何会随车辆变化的
+        参数（云台限位、红绿灯视角、host、transport、档案地址）都必须走这里，
+        否则切车后旧车后台任务会读到新车的标定。
+        """
+        session = self._target_session(vehicle_id)
+        cfg = getattr(session, "config", None) if session is not None else None
+        return cfg if isinstance(cfg, dict) else self.cfg
+
+    def car_config(self, vehicle_id=None):
+        """目标车的 car 段；页面建 SSH / 校验身份时用它替代 ctx.cfg["car"]。"""
+        return self.config_for(vehicle_id).get("car") or {}
+
+    def update_state_for(self, vehicle_id=None, **values):
+        """把后台任务状态写回目标车自己的 CarState，而不是 active 门面。"""
+        self.state_for(vehicle_id).update(**values)
+
+    def camera_for(self, vehicle_id=None):
+        """目标车的 CameraStream；无会话时回退到 active 门面。"""
+        session = self._target_session(vehicle_id)
+        return session.camera if session is not None else getattr(self.app, "camera", None)
 
     def _check_target(self, vehicle_id):
         """绑定目标必须仍是已注册的车。
@@ -168,16 +195,17 @@ class AppContext:
         """所有按钮、滑杆、预设和序列都必须经过此处的边界校验。"""
         if not self._check_target(vehicle_id):
             return False
+        cfg = self.config_for(vehicle_id)
         try:
-            targets = validate_servo_targets(self.cfg, targets)
+            targets = validate_servo_targets(cfg, targets)
             duration = float(duration)
             if not math.isfinite(duration) or not 0.1 <= duration <= 10.0:
                 raise ValueError("舵机动作时间需在 0.1–10 秒")
         except (ValueError, TypeError, OverflowError) as exc:
             self.log("拒绝舵机指令：%s" % exc)
             return False
-        ids = self.cfg["servo"]["ids"]
-        names = self.cfg["servo"]["names"]
+        ids = cfg["servo"]["ids"]
+        names = cfg["servo"]["names"]
         state = []
         for key, pos in targets.items():
             if key not in ids:
@@ -283,6 +311,56 @@ class Feature:
     def motion_active(self):
         """持续运动功能覆写此查询；页面之间不读取对方的线程或内部标志。"""
         return False
+
+    @property
+    def task_vehicle_id(self):
+        """这个页面后台任务归属的车；未声明归属时按当前选中车。"""
+        return getattr(self, "motion_vehicle_id", None) or self.ctx.active_vehicle_id
+
+    def task_state(self):
+        """后台任务自己的 CarState；切车后不把旧车状态写进新车。"""
+        getter = getattr(self.ctx, "state_for", None)
+        return getter(self.task_vehicle_id) if callable(getter) else self.ctx.state
+
+    def task_config(self):
+        """后台任务自己的配置视图（逐车标定 / 该车连接信息）。
+
+        假 ctx 没有 config_for 时回退全局 cfg，兼容离线测试与单车模式。
+        """
+        getter = getattr(self.ctx, "config_for", None)
+        return getter(self.task_vehicle_id) if callable(getter) else self.ctx.cfg
+
+    def car_config(self):
+        """后台任务所属车的 car 段（host / profile_id / transport / 档案地址）。"""
+        return self.task_config().get("car") or {}
+
+    def task_camera(self):
+        """后台任务所属车的 CameraStream；假 ctx 回退到原有 active 门面。"""
+        getter = getattr(self.ctx, "camera_for", None)
+        if callable(getter):
+            return getter(self.task_vehicle_id)
+        return getattr(self.ctx.app, "camera", None)
+
+    def task_bridge(self):
+        """后台任务所属车的 RosBridge；假 ctx 回退到原有 active 门面。"""
+        getter = getattr(self.ctx, "bridge_for", None)
+        if callable(getter):
+            return getter(self.task_vehicle_id)
+        return self.ctx.bridge
+
+    def motion_in_use_here(self, exclude=None):
+        """当前选中车上是否有其它页面占用底盘（按车互斥的统一入口）。
+
+        假 ctx 没有 motion_target 时退回全局查询，兼容离线测试。
+        """
+        getter = getattr(self.ctx, "motion_target", None)
+        target = getter() if callable(getter) else None
+        query = self.ctx.motion_in_use
+        try:
+            return query(exclude=exclude or self, vehicle_id=target)
+        except TypeError:
+            # 旧测试替身的 motion_in_use 只有 (exclude=) 一个参数。
+            return query(exclude=exclude or self)
 
     def build(self, parent):
         """在 parent 里创建控件。子类必须实现。"""

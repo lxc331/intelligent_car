@@ -38,7 +38,7 @@ class VehicleSessionFactory:
                  base_topic="/controller/cmd_vel",
                  log=None, on_message=None,
                  identity_provider_factory=None, calibration_for=None,
-                 guard_factory=None,
+                 config_for=None, guard_factory=None,
                  bridge_factory=RosBridge, camera_factory=CameraStream,
                  delivery_factory=RealtimeRosDelivery,
                  max_speed=DEFAULT_MAX_SPEED, max_turn=DEFAULT_MAX_TURN):
@@ -51,6 +51,7 @@ class VehicleSessionFactory:
         self.on_message = on_message
         self.identity_provider_factory = identity_provider_factory
         self.calibration_for = calibration_for
+        self.config_for = config_for
         self.guard_factory = guard_factory
         self.bridge_factory = bridge_factory
         self.camera_factory = camera_factory
@@ -70,6 +71,9 @@ class VehicleSessionFactory:
         calibration = {}
         if self.calibration_for is not None:
             calibration = self.calibration_for(profile_id) or {}
+        config = None
+        if self.config_for is not None:
+            config = self.config_for(profile_id, profile, transport, host) or None
         identity_provider = None
         if self.identity_provider_factory is not None:
             identity_provider = self.identity_provider_factory(host, profile_id)
@@ -86,6 +90,7 @@ class VehicleSessionFactory:
             base_topic=self.base_topic,
             sta_ssid=profile.get("sta_ssid", "") if transport == "sta" else "",
             calibration=calibration,
+            config=config,
             log=self.log,
             on_message=self.on_message,
             max_speed=self.max_speed,

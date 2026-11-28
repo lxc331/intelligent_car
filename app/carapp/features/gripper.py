@@ -59,7 +59,7 @@ class GripperFeature(Feature):
 
     # ---------- 界面 ----------
     def build(self, parent):
-        cfg = self.ctx.cfg["servo"]
+        cfg = self.task_config()["servo"]
         self.ids = cfg["ids"]
         self.names = cfg["names"]
         self.limits = cfg["limits"]
@@ -203,7 +203,7 @@ class GripperFeature(Feature):
     # ---- 夹取动作 ----
     def _build_actions(self, parent):
         box = self._section(parent, "夹取动作（只动对应关节）")
-        self.actions = self.ctx.cfg["servo"]["actions"]
+        self.actions = self.task_config()["servo"]["actions"]
         rows = [tk.Frame(box, bg=theme.PANEL), tk.Frame(box, bg=theme.PANEL)]
         for row in rows:
             row.pack(fill="x")
@@ -222,7 +222,7 @@ class GripperFeature(Feature):
 
     # ---- 预设 + 序列 ----
     def _build_presets(self, parent):
-        cfg = self.ctx.cfg["servo"]
+        cfg = self.task_config()["servo"]
         box = self._section(parent, "预设姿态 / 一键序列（车轮 + 夹爪）")
 
         row1 = tk.Frame(box, bg=theme.PANEL)
@@ -253,7 +253,7 @@ class GripperFeature(Feature):
 
     # ---- 滑杆 ----
     def _build_sliders(self, parent):
-        cfg = self.ctx.cfg["servo"]
+        cfg = self.task_config()["servo"]
         box = self._section(parent, "手动微调（拖动后点「应用」）")
         tk.Label(box, text="相机两端各留 150；数值为目标指令，非位置回读",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL).pack(anchor="w")
@@ -384,7 +384,7 @@ class GripperFeature(Feature):
         thread = self._motion_thread
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=0.3)
-        if owned_motion or not self.ctx.motion_in_use(exclude=self):
+        if owned_motion or not self.motion_in_use_here():
             self.ctx.stop_base(self._motion_target)
 
     def nudge(self, sx, sz, seconds):
@@ -553,7 +553,7 @@ class GripperFeature(Feature):
             self.stop_all()
 
     def _motion_available(self):
-        if self.ctx.motion_in_use(exclude=self, vehicle_id=self.ctx.motion_target()):
+        if self.motion_in_use_here():
             self.ctx.log("这台车上有其他功能正在占用底盘，请先点击顶部「停止全部」")
             return False
         return True

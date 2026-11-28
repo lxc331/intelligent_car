@@ -152,7 +152,7 @@ class TerminalFeature(Feature):
         return button
 
     def identity(self):
-        car=self.ctx.cfg["car"]
+        car=self.car_config()
         return car["host"],car.get("profile_id",""),car.get("transport","")
 
     def update_peer(self):
@@ -167,10 +167,10 @@ class TerminalFeature(Feature):
         self.status.configure(text="SSH 连接中…",fg=theme.WARN)
         self.connect_button.configure(state="disabled")
         self.model.reset()
-        self.model.feed("正在连接 %s…\r\n"%self.ctx.cfg["car"]["host"])
+        self.model.feed("正在连接 %s…\r\n"%self.car_config()["host"])
         self.session.connection_guard=self.ctx.app._connection_guard()
-        self.session.connect(self.ctx.cfg["car"]["host"],self.user.get().strip(),self.password.get(),
-                             port=int(self.ctx.cfg["terminal"]["port"]),profile_id=self.ctx.cfg["car"].get("profile_id",""))
+        self.session.connect(self.car_config()["host"],self.user.get().strip(),self.password.get(),
+                             port=int(self.ctx.cfg["terminal"]["port"]),profile_id=self.car_config().get("profile_id",""))
 
     def disconnect(self):
         self._auto_attempted=True

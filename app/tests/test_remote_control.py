@@ -377,8 +377,10 @@ class AppLifecycleTests(unittest.TestCase):
             try:
                 app.select_tab('remote'); app.root.update()
                 self.assertEqual([f.key for f in app.features], ['gripper','remote','ai','cruise','mapping','navigation','terminal','signal'])
-                # 画面预览已改为按车绑定（VehicleVideo），公共帧只留给追踪/地图/导航等处理逻辑
-                self.assertGreaterEqual(len(app.frame_listeners), 5)
+                # 所有画面预览（含建图 / 导航）都改为 VehicleVideo 按车绑定，
+                # 走 add_session_frame_listener；公共帧通道只留给追踪 / 地图等
+                # 处理逻辑，因此这里从 5 降到 3。
+                self.assertGreaterEqual(len(app.frame_listeners), 3)
                 preview = app.features[1].cam
                 preview.on_tick(app.state.snapshot())
                 self.assertEqual(list(preview._panels), [app.registry.active_id],

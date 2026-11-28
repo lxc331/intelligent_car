@@ -39,7 +39,7 @@ class Session:
 
 
 class Preview(tk.Frame):
-    def __init__(self, parent, ctx):
+    def __init__(self, parent, ctx, *args, **kwargs):
         super().__init__(parent)
         self.on_tick, self.on_close = Mock(), Mock()
 
@@ -56,7 +56,7 @@ class NavigationFeatureTests(unittest.TestCase):
             features=[], frame_listeners=[], camera=self.camera, log=self.logs.append,
             bridge=types.SimpleNamespace(publish=lambda topic, msg: self.commands.append(msg) or True))
         self.feature = NavigationFeature(AppContext(self.app))
-        with patch("carapp.features.navigation.MappingCamera", Preview), \
+        with patch("carapp.features.navigation.VehicleVideo", Preview), \
                 patch("carapp.features.navigation.local_password", return_value=""):
             self.feature.build(self.root)
         self.app.features = [self.feature]

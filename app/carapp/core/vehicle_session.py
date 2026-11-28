@@ -69,7 +69,7 @@ class VehicleSession:
     def __init__(self, profile_id, host, *, name="", transport="sta",
                  ws_port=9090, http_port=8080, camera_topic="/image_raw",
                  camera_mode="jpeg", base_topic="/controller/cmd_vel",
-                 sta_ssid="", calibration=None, log=None, on_message=None,
+                 sta_ssid="", calibration=None, config=None, log=None, on_message=None,
                  max_speed=DEFAULT_MAX_SPEED, max_turn=DEFAULT_MAX_TURN,
                  identity_provider=None, connection_guard=None, frame_handler=None,
                  bridge_factory=RosBridge,
@@ -87,6 +87,9 @@ class VehicleSession:
         self.sta_ssid = sta_ssid or ""
         # 该车的有效标定（servo/traffic_light/junction 等），不写回全局 cfg
         self.calibration = dict(calibration or {})
+        # 该车的完整配置视图：页面按 vehicle_id 取它，而不是读全局 cfg。
+        # 工厂没注入时为空，AppContext.config_for() 会回退到全局 cfg 兼容测试。
+        self.config = dict(config) if isinstance(config, dict) else None
 
         self.log = log or (lambda text: None)
         self.on_message = on_message      # (session, topic, msg, received_at)
@@ -114,6 +117,9 @@ class VehicleSession:
         self._identity_thread = None
         self._subscribed = False
         self._started_at = 0.0
+        # 由功能页订阅的话题（/map、/tf、/scan_raw ...）。会话移除时显式
+        # unsubscribe，避免旧 bridge 重连后把孤儿订阅一直补发下去。
+        self._feature_topics = set()
         # 画面租约：谁在显示这台车，谁持有租约。没有租约就不建视频连接，
         # 多车时只有"正在看的那台"占带宽，其余车只保持 ROS。
         self._stream_leases = set()
@@ -162,6 +168,10 @@ class VehicleSession:
                 self._publish_stop(bridge)
             except Exception:
                 pass
+            self._feature_topics.clear()
+            clear = getattr(bridge, "clear_subscriptions", None)
+            if callable(clear):
+                clear()          # 重连补订表里不留任何孤儿话题
             try:
                 bridge.stop()
             except Exception:
@@ -460,7 +470,26 @@ class VehicleSession:
         bridge = self.bridge
         if bridge is None:
             return False
-        return bridge.subscribe(topic, throttle_ms, message_type=message_type)
+        ok = bridge.subscribe(topic, throttle_ms, message_type=message_type)
+        if ok:
+            self._feature_topics.add(topic)
+        return ok
+
+    def clear_feature_subscriptions(self, *, bridge=None):
+        """显式退订本会话的功能话题；保留 /odom 等默认遥测订阅。
+
+        只在会话**真正被移除或重建**时调用。普通切车不能退订：阶段一依赖
+        旧车保留 /scan_raw 订阅，让后台巡航继续收到雷达帧。
+        """
+        target = bridge if bridge is not None else self.bridge
+        unsub = getattr(target, "unsubscribe", None) if target is not None else None
+        for topic in sorted(self._feature_topics):
+            try:
+                if callable(unsub):
+                    unsub(topic)
+            except Exception:
+                pass
+        self._feature_topics.clear()
 
     def set_realtime_handlers(self, handlers, reset_callbacks=(), *, reset_data=True):
         """注册绕开 UI 队列的实时话题回调（雷达等）。

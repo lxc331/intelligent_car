@@ -53,13 +53,19 @@ class TrackingPickControls:
                               wraplength=720, justify="left")
         self.label.pack(fill="x", pady=(3,0))
 
+    def _cfg(self):
+        """按后台任务所属车取配置视图；离线替身没有 owner 时回退全局 cfg。"""
+        holder = getattr(self, "owner", None)
+        getter = getattr(holder, "task_config", None)
+        return getter() if callable(getter) else self.ctx.cfg
+
     def car_identity(self):
         """Who the calibration belongs to: the vehicle, not the address we reach it on."""
-        car = self.ctx.cfg["car"]
+        car = self._cfg()["car"]
         return car.get("profile_id") or car["host"]
 
     def key(self):
-        car = self.ctx.cfg["car"]
+        car = self._cfg()["car"]
         profile, color = car.get("profile_id"), self.cfg["color"]
         if profile:
             # 夹取标定属于这台车本身：有线、自带热点、STA 连的是同一副机械。
@@ -67,22 +73,22 @@ class TrackingPickControls:
         return "manual:"+car["host"]+":"+color
 
     def pose(self):
-        actions = self.ctx.cfg["servo"]["actions"]
+        actions = self._cfg()["servo"]["actions"]
         pose = {"pitch": actions["look_down"], "yaw": 1500, "arm": actions["arm_down"]}
         # A measured pickup height belongs to this car's visual preparation,
         # not to every manual arm-down action or another car's calibration.
-        profile = self.ctx.cfg['car'].get('profile_id')
+        profile = self._cfg()['car'].get('profile_id')
         override = self.cfg.get('preparation_poses', {}).get(profile, {}) if profile else {}
         pose.update({key: override[key] for key in pose if key in override})
-        return validate_servo_targets(self.ctx.cfg, pose)
+        return validate_servo_targets(self._cfg(), pose)
 
     def calibration(self):
         calibrations = self.cfg["calibrations"]
-        car = self.ctx.cfg["car"]
+        car = self._cfg()["car"]
         identity, host, color = self.car_identity(), car["host"], self.cfg["color"]
         # 旧版本把地址也写进键；这台车换过接入地址或连接方式时，用档案里保存的
         # 各个地址都试着找一遍，不必重新标定。
-        profile = next((p for p in self.ctx.cfg.get("cars", [])
+        profile = next((p for p in self._cfg().get("cars", [])
                         if p.get("id") == car.get("profile_id")), {})
         keys = [self.key()]
         if car.get("profile_id"):
@@ -134,7 +140,7 @@ class TrackingPickControls:
             raise ValueError("请先把实时画面切换到 /image_raw 原始图像")
 
     def prepare(self):
-        if self.ctx.motion_in_use(exclude=self.owner):
+        if self.owner.motion_in_use_here():
             self.ctx.log("其他功能正在占用底盘，请先点击顶部「停止全部」")
             return
         if self.owner._busy:
@@ -143,7 +149,7 @@ class TrackingPickControls:
         try:
             self.require_camera()
             self.owner.stop_wheels()
-            targets = dict(self.pose(), gripper=self.ctx.cfg["servo"]["actions"]["open"])
+            targets = dict(self.pose(), gripper=self._cfg()["servo"]["actions"]["open"])
             if not self.ctx.publish_servo(targets, 1.0):
                 return
             self.prepared_at = time.monotonic()
@@ -201,7 +207,7 @@ class TrackingPickControls:
             self.ctx.log("追踪夹取启动失败：%s: %s" % (type(exc).__name__, exc))
 
     def _start(self):
-        if self.ctx.motion_in_use(exclude=self.owner):
+        if self.owner.motion_in_use_here():
             self.ctx.log("其他功能正在占用底盘，请先点击顶部「停止全部」")
             return
         if self.owner._busy:
@@ -211,7 +217,7 @@ class TrackingPickControls:
             self.require_camera()
             run_cfg = approach_config(self.cfg, self.distance_var.get())
             cal = validate_calibration(self.calibration(), self.car_identity(), self.cfg["color"], self.pose())
-            validate_servo_targets(self.ctx.cfg, dict(self.pose(), gripper=self.ctx.cfg["servo"]["actions"]["open"]))
+            validate_servo_targets(self._cfg(), dict(self.pose(), gripper=self._cfg()["servo"]["actions"]["open"]))
             self.owner.stop_wheels()
             if self.owner._motion_thread and self.owner._motion_thread.is_alive():
                 raise ValueError("请等待手动运动停止")
@@ -250,7 +256,7 @@ class TrackingPickControls:
         def bridge_of():
             getter = getattr(self.ctx, "bridge_for", None)
             return getter(target) if getter else self.ctx.bridge
-        self.runner = VisualPickRunner(run_cfg, cal, self.ctx.cfg["servo"]["actions"],
+        self.runner = VisualPickRunner(run_cfg, cal, self._cfg()["servo"]["actions"],
             self.tracker.snapshot,
             lambda: {"pose": state_of().get("pose"), "seen_at": state_of().get("pose_seen_at",0)} if state_of().get("pose") else None,
             drive,
@@ -265,7 +271,7 @@ class TrackingPickControls:
                 if owned_recording:
                     camera.start_record(self.record_dir)
                 self.status("设置视觉准备姿态")
-                if not runner._servo(dict(self.pose(),gripper=self.ctx.cfg["servo"]["actions"]["open"]),1.):
+                if not runner._servo(dict(self.pose(),gripper=self._cfg()["servo"]["actions"]["open"]),1.):
                     return
                 self.tracker.reset()
                 runner.run()
@@ -278,7 +284,7 @@ class TrackingPickControls:
                     if owned_recording:
                         camera.stop_record()
                     with open(os.path.join(self.record_dir,"运行记录.json"),"w",encoding="utf-8") as f:
-                        json.dump({"host":self.ctx.cfg["car"]["host"],"calibration":cal,
+                        json.dump({"host":self._cfg()["car"]["host"],"calibration":cal,
                                    "events":self.events,"trace":self.trace_entries,"result":runner.result,
                                    "approach_limits":{k:run_cfg[k] for k in ('max_distance','max_seconds','max_speed')},
                                    "vehicle_files_modified":[]},f,ensure_ascii=False,indent=2)
@@ -297,7 +303,11 @@ class TrackingPickControls:
         target = obs.get("target") if time.monotonic()-obs["seen_at"] <= self.cfg["frame_timeout"] else None
         cal = self.calibration()
         state.update(tracking_target=target, tracking_calibration=cal)
-        self.ctx.state.update(tracking_target=target, tracking_calibration=cal)
+        holder = getattr(self, "owner", None)
+        vid = getattr(holder, "task_vehicle_id", None) if holder is not None else None
+        setter = getattr(self.ctx, "state_for", None)
+        target_state = setter(vid) if callable(setter) else self.ctx.state
+        target_state.update(tracking_target=target, tracking_calibration=cal)
 
     def tick(self, state, *, refresh=True):
         # The standalone entry retains its old state-refresh behavior. Gripper

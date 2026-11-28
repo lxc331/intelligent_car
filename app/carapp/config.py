@@ -409,6 +409,40 @@ def effective_calibration(cfg, profile_id):
     return merged
 
 
+def effective_config(cfg, profile_id, *, profile=None, transport=None, host=None):
+    """某台车的**完整配置视图**，不修改传入的全局 cfg。
+
+    逐车标定只在这里生效（servo / traffic_light / junction），car 段补上这台车
+    自己的连接信息。多车并行时页面按 vehicle_id 取这份视图，而不是读全局
+    ``cfg["car"]`` / ``cfg["servo"]``——切车不再把任何一台车的参数写回全局，
+    旧车后台任务的舵机限位、SSH 目标、身份信息也就不会被新车覆盖。
+
+    ``profile`` 是工厂用的车辆档案（含 endpoints / sta_ssid / ssid）。
+    """
+    out = copy.deepcopy(cfg)
+    calibration = effective_calibration(cfg, profile_id)
+    servo = copy.deepcopy(calibration["servo"])
+    out["servo"] = normalize_servo_config({"servo": servo})["servo"]
+    out["traffic_light"] = copy.deepcopy(calibration["traffic_light"])
+    out["junction"] = copy.deepcopy(calibration["junction"])
+    car = dict(out.get("car") or {})
+    car["profile_id"] = profile_id or ""
+    if host:
+        car["host"] = str(host)
+    if transport:
+        car["transport"] = transport
+    if profile:
+        car["sta_ssid"] = profile.get("sta_ssid") or ""
+        if profile.get("ssid"):
+            car["ssid"] = profile["ssid"]
+        endpoints = profile.get("endpoints") or {}
+        for key in ("host", "wifi_host", "sta_host"):
+            if endpoints.get(key):
+                car[key] = endpoints[key]
+    out["car"] = car
+    return out
+
+
 def apply_calibration(cfg, profile_id=None):
     """按车辆档案套用逐车标定（方向/限位/动作/预设/红绿灯视角）。
 

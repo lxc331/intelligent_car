@@ -51,13 +51,13 @@ class AIAssistantFeature(Feature):
             notify=lambda text: self._events.put((self._runner_epoch, "runner", text, None)))
 
     def _car_identity(self):
-        car = self.ctx.cfg.get("car", {})
+        car = self.task_config().get("car", {})
         return (car.get("profile_id"), car.get("host"), car.get("transport"),
                 id(getattr(self.ctx.app, "camera", None)), id(getattr(self.ctx.app,"bridge",None)),
                 getattr(self.ctx.app,"_connection_generation",0))
 
     def _allowed(self):
-        return not self.closed and self._permit.is_set() and not self.ctx.motion_in_use(exclude=self)
+        return not self.closed and self._permit.is_set() and not self.motion_in_use_here()
 
     @property
     def motion_active(self):
@@ -250,12 +250,12 @@ class AIAssistantFeature(Feature):
             return
         if not text:self._set_status("请输入文字指令或使用语音输入。 ");return
         if not self._can_request():return
-        if execute and self.ctx.motion_in_use(exclude=self):
+        if execute and self.motion_in_use_here():
             self._set_status("其他功能正在执行动作，请先停止后再发送 AI 控制。 ");return
         if execute and (not self.ctx.state.get("ws_connected") or not self.ctx.state.get("cam_connected")):
             self._set_status("请先连接小车并等待实时画面；离线时可用“仅生成动作”。");return
         try:
-            client=AIClient(self._settings());prompt=build_system_prompt(self.ctx.cfg)
+            client=AIClient(self._settings());prompt=build_system_prompt(self.task_config())
         except (ValueError,TypeError) as exc:self._set_status(str(exc));return
         self._new_request();cancel=self._cancel
         self._append("你",text);self._set_status("正在理解指令并生成动作…")
@@ -295,7 +295,7 @@ class AIAssistantFeature(Feature):
         if not self._can_request():return
         if not self.cloud_voice.get():
             self._set_status("请展开并填写录音转写 API，或使用系统语音输入。 ");return
-        if self.ctx.motion_in_use(exclude=self):
+        if self.motion_in_use_here():
             self._set_status("其他功能正在执行动作，请先停止后再录音控制。 ");return
         if not self.ctx.state.get("ws_connected") or not self.ctx.state.get("cam_connected"):
             self._set_status("请先连接小车并等待画面；离线时可使用系统听写和仅生成动作。");return
@@ -350,7 +350,7 @@ class AIAssistantFeature(Feature):
             value,extra=data
             if kind=="test":self._set_status("API 已连接，可发送指令。");self._append("连接测试",value)
             elif kind=="plan":
-                try:self._plan=parse_plan(value,self.ctx.cfg)
+                try:self._plan=parse_plan(value,self.task_config())
                 except (ValueError,TypeError) as exc:
                     self._set_status("动作未执行："+str(exc));self._append("动作校验",str(exc));continue
                 self._plan_identity=self._car_identity()
@@ -370,7 +370,7 @@ class AIAssistantFeature(Feature):
 
     def on_tick(self,st):
         if self.closed:return
-        self.peer.config(text="当前车：%s · %s"%(self.ctx.cfg['car'].get('profile_id',''),self.ctx.cfg['car'].get('host','')))
+        self.peer.config(text="当前车：%s · %s"%(self.task_config()['car'].get('profile_id',''),self.task_config()['car'].get('host','')))
         if hasattr(self,"_voice_text"):
             self.command.delete("1.0","end");self.command.insert("1.0",self._voice_text);del self._voice_text
         if self._dirty:

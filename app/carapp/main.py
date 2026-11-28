@@ -18,8 +18,8 @@ APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from carapp.config import (apply_calibration, effective_calibration, load_config,
-                           normalize_servo_config, save_config)  # noqa: E402
+from carapp.config import (effective_calibration, effective_config, load_config,
+                           save_config)  # noqa: E402
 from carapp.core.discovery import scan as scan_net  # noqa: E402
 from carapp.core.connection import diagnose, require_wifi, search_prefixes  # noqa: E402
 from carapp.core.connection_profiles import (apply_connection, get_profile, plan_connection,
@@ -70,6 +70,8 @@ class App:
             on_message=self._on_session_message,
             identity_provider_factory=self._identity_provider,
             calibration_for=lambda profile_id: effective_calibration(self.cfg, profile_id),
+            config_for=lambda profile_id, profile, transport, host: effective_config(
+                self.cfg, profile_id, profile=profile, transport=transport, host=host),
             guard_factory=self._guard_for_profile)
         self._null_state = CarState()          # 没有任何会话时的只读占位
         self._null_queue = queue.Queue(maxsize=1)
@@ -252,6 +254,11 @@ class App:
                 self.registry.add(session)
             except ValueError as exc:
                 self.log("跳过 %s：%s" % (spec["name"], exc))
+        # 按 settings.json 记住的「上次选中的车」恢复 active，而不是永远取
+        # 档案列表第一台。找不到（该车没配地址 / 被注册表拒绝）时保持默认。
+        remembered = (self.cfg.get("car") or {}).get("profile_id") or ""
+        if remembered and self.registry.get(remembered) is not None:
+            self.registry.set_active(remembered)
         active = self.registry.active
         if active is not None:
             self._sync_active_config(active)
@@ -334,11 +341,12 @@ class App:
     def _connection_guard(self):
         """集成终端 / Wi-Fi 配置按「当前选中的车」取接入守卫。
 
-        多车改造后 guard 已由会话工厂按档案注入（guard_factory=
-        _guard_for_profile）；这两个页面仍是无参的旧入口，且都在发起连接
-        前校验过车辆身份未变，所以按 cfg["car"] 构造与之等价。
+        优先用 active 会话自己的 config 视图（逐车 transport / 档案），
+        假会话没注入 config 时回退全局 cfg，兼容离线测试与单车模式。
         """
-        car = self.cfg.get("car") or {}
+        active = self.registry.active
+        car = (active.config or {}).get("car") if active is not None else None
+        car = car or (self.cfg.get("car") or {})
         profile = get_profile(self.cfg, car.get("profile_id"))
         if profile is None:
             return None
@@ -557,9 +565,10 @@ class App:
                 self.topbar.sync_selection()
                 return False
 
+        # 只持久化"上次选中的车/接入方式"（下次启动按它恢复 active）。
+        # 逐车标定**不再写回全局 cfg**：每台会话在工厂里已持有自己的 config
+        # 视图，舵机限位、SSH 目标、身份校验都按 vehicle_id 取，切车不串参数。
         apply_connection(self.cfg, plan)
-        # 云台方向/限位按车不同，切换后必须换成本车的标定，否则会顶到机械限位。
-        normalize_servo_config(apply_calibration(self.cfg, plan["profile_id"] or None))
         save_config(self.cfg)
         self.registry.set_active(session.id)
         # 给所有会话注册逐车实时回调（不只 active），并清掉幂等键强制重绑：
@@ -727,7 +736,14 @@ class App:
         try:
             self.topbar.update_state(st)
             for feat in self.features:
-                feat.on_background_tick(st)
+                # 后台页面按自己锁定的车读状态：切车后旧车任务仍看到旧车的
+                # ws_connected / pose，不会被新车的连接状态误判或覆盖。
+                vid = getattr(feat, "motion_vehicle_id", None)
+                session = self.registry.get(vid) if vid else active
+                own = session.state.snapshot() if session is not None else st
+                own["vehicles"] = st["vehicles"]
+                own["active_id"] = st["active_id"]
+                feat.on_background_tick(own)
             if self._active_feature:
                 self._active_feature.on_tick(st)
         except Exception as exc:

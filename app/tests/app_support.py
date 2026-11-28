@@ -7,7 +7,7 @@ import time
 import types
 from unittest.mock import Mock
 
-from carapp.config import DEFAULTS
+from carapp.config import DEFAULTS, effective_config
 from carapp.core.vehicle_factory import VehicleSessionFactory
 from carapp.core.vehicle_registry import VehicleRegistry
 from carapp.core.vehicle_session import VehicleSession
@@ -23,6 +23,7 @@ class FakeBridge:
         self.on_message, self.on_status, self.log = on_message, on_status, log
         self.published = []
         self.subscriptions = []
+        self.unsubscribed = []
         self.services = []
         self.started = self.stopped = False
         self.connected = False
@@ -45,6 +46,13 @@ class FakeBridge:
     def subscribe(self, topic, throttle_ms=0, message_type=None):
         self.subscriptions.append((topic, throttle_ms, message_type))
         return True
+
+    def unsubscribe(self, topic):
+        self.unsubscribed.append(topic)
+        return True
+
+    def clear_subscriptions(self):
+        self.subscriptions.clear()
 
     def call_service(self, service, args=None, callback=None):
         self.services.append((service, args, callback))
@@ -150,7 +158,9 @@ def make_app(cfg=None, sessions=(), features=None):
         camera_topic=app.cfg["camera"].get("default_topic", "/image_raw"),
         camera_mode="jpeg", base_topic=app.cfg["base"].get("topic", "/controller/cmd_vel"),
         log=app.log, on_message=app._on_session_message,
-        bridge_factory=FakeBridge, camera_factory=FakeCamera)
+        bridge_factory=FakeBridge, camera_factory=FakeCamera,
+        config_for=lambda pid, profile, transport, host: effective_config(
+            app.cfg, pid, profile=profile, transport=transport, host=host))
     return app
 
 

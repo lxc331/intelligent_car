@@ -219,7 +219,7 @@ class CruiseFeature(Feature):
     def start(self):
         if not self.active or self.runner.running:
             return
-        if self.ctx.motion_in_use(exclude=self, vehicle_id=self.ctx.motion_target()):
+        if self.motion_in_use_here():
             self.ctx.log("请先停止这台车上的其他底盘或夹取动作")
             return
         if not self.apply_settings():
@@ -232,8 +232,8 @@ class CruiseFeature(Feature):
                 raise ValueError("请等待有效的新雷达数据后再启动巡航")
             if check[3]:
                 raise ValueError(check[2])
-            camera = self.ctx.app.camera
-            if not camera or not self.ctx.state.get("cam_connected"):
+            camera = self.task_camera()
+            if not camera or not self.task_state().get("cam_connected"):
                 raise ValueError("等待实时画面就绪后才能启动并记录巡航")
             self.record_dir = self.ctx.save_dir("自动巡航/"+datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
             self.record_camera, self.owns_recording = camera, not camera.recording
@@ -254,10 +254,11 @@ class CruiseFeature(Feature):
                 return
             scan = self.runner.policy.last_scan or self.monitor_for(
                 self.runner.target or self.ctx.active_vehicle_id).snapshot()
+            task_state = self.task_state()
             self.events.append(dict(time=time.time(), phase=text, raw_scan=scan,
                                     mode=self.runner.settings.mode, settings=asdict(self.runner.settings),
-                                    pose=self.ctx.state.get("pose"), base=self.ctx.state.get("base_cmd"),
-                                    lateral=self.ctx.state.get("base_vy"),
+                                    pose=task_state.get("pose"), base=task_state.get("base_cmd"),
+                                    lateral=task_state.get("base_vy"),
                                     decision=self.runner.policy.diagnostics))
             frame = getattr(getattr(self, "cam", None), "_last_frame", None)
             if frame:
@@ -287,7 +288,7 @@ class CruiseFeature(Feature):
                 self.record_camera.stop_record()
             path = self.record_dir
             settings = self.record_settings or asdict(self.runner.settings)
-            report = dict(host=self.ctx.cfg["car"]["host"], settings=settings,
+            report = dict(host=self.car_config().get("host", ""), settings=settings,
                           algorithm="vendor_lidar_controller", mode=settings["mode"],
                           events=self.events, result=self.runner.phase, vehicle_files_modified=[])
             try:
@@ -320,7 +321,7 @@ class CruiseFeature(Feature):
         status = dict(cruise_running=self.runner.running,
                       cruise_waiting=self.runner.running and self.runner.policy.waiting_for_scan)
         st.update(status)
-        self.ctx.state.update(**status)
+        self.task_state().update(**status)
         self._flush_frames()
         if self.record_dir and not self.runner.running:
             self._finish_record()
