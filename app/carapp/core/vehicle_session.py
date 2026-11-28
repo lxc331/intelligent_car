@@ -23,6 +23,7 @@ import time
 from carapp.core.camera import CameraStream
 from carapp.core.realtime_ros import RealtimeRosDelivery
 from carapp.core.rosbridge import RosBridge
+from carapp.core.vehicle_runtime import VehicleRuntime
 from carapp.model.state import CarState
 
 # 底盘指令上限；接车时由工厂按配置覆盖。超限直接拒绝而不是悄悄截断。
@@ -85,11 +86,14 @@ class VehicleSession:
         self.camera_mode = camera_mode
         self.base_topic = base_topic
         self.sta_ssid = sta_ssid or ""
-        # 该车的有效标定（servo/traffic_light/junction 等），不写回全局 cfg
+        # 该车的有效标定（servo/traffic_light/junction 等），不写回全局 cfg。
+        # 运行时以 session.config 为准；此字段仅保留给启动自检与旧测试。
         self.calibration = dict(calibration or {})
         # 该车的完整配置视图：页面按 vehicle_id 取它，而不是读全局 cfg。
         # 工厂没注入时为空，AppContext.config_for() 会回退到全局 cfg 兼容测试。
         self.config = dict(config) if isinstance(config, dict) else None
+        # 运行时容器：把这台车的配置/任务/联锁收在一起；由本会话独占。
+        self.runtime = VehicleRuntime(self, self.config)
 
         self.log = log or (lambda text: None)
         self.on_message = on_message      # (session, topic, msg, received_at)
@@ -201,6 +205,16 @@ class VehicleSession:
             kwargs["frame_handler"] = self.frame_handler
         return self._camera_factory(self.host, self.http_port, topic,
                                     self.camera_mode, self.frames, **kwargs)
+
+    def refresh_config(self, config):
+        """地址/档案变化后重算配置视图，不重建连接。
+
+        地址变化时 ``change_host`` 会直接重建会话；这里用于只改了 SSID、
+        档案名等不影响连接的情况，避免 ``config_for()`` 继续返回旧值。
+        """
+        self.config = dict(config) if isinstance(config, dict) else None
+        self.runtime.refresh_config(self.config)
+        return self.config
 
     def set_frame_handler(self, handler):
         """挂画面帧处理器（红绿灯检测）。

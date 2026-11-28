@@ -128,6 +128,11 @@ class AppContext:
         session = self._target_session(vehicle_id)
         return session.state if session is not None else self.state
 
+    def runtime(self, vehicle_id=None):
+        """目标车的运行时容器（配置/任务/联锁的归属）；没有会话时返回 None。"""
+        session = self._target_session(vehicle_id)
+        return getattr(session, "runtime", None) if session is not None else None
+
     def config_for(self, vehicle_id=None):
         """目标车的配置视图：逐车标定 + 这台车自己的连接信息。
 
@@ -136,8 +141,12 @@ class AppContext:
         否则切车后旧车后台任务会读到新车的标定。
         """
         session = self._target_session(vehicle_id)
-        cfg = getattr(session, "config", None) if session is not None else None
-        return cfg if isinstance(cfg, dict) else self.cfg
+        if session is not None:
+            runtime = getattr(session, "runtime", None)
+            cfg = getattr(runtime, "config", None) or getattr(session, "config", None)
+            if isinstance(cfg, dict):
+                return cfg
+        return self.cfg
 
     def car_config(self, vehicle_id=None):
         """目标车的 car 段；页面建 SSH / 校验身份时用它替代 ctx.cfg["car"]。"""

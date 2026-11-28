@@ -19,7 +19,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from carapp.config import (effective_calibration, effective_config, load_config,
-                           save_config)  # noqa: E402
+                           save_config, save_preferences)  # noqa: E402
 from carapp.core.discovery import scan as scan_net  # noqa: E402
 from carapp.core.connection import diagnose, require_wifi, search_prefixes  # noqa: E402
 from carapp.core.connection_profiles import (apply_connection, get_profile, plan_connection,
@@ -562,17 +562,18 @@ class App:
                 on_change()
 
         session_id = plan["profile_id"] or ("manual:%s" % plan["host"])
+        profile = {"id": session_id,
+                   "name": (get_profile(self.cfg, plan["profile_id"]) or {}).get("name") or plan["host"],
+                   "endpoints": {plan["transport"]: plan["host"]},
+                   "sta_ssid": plan["sta_ssid"]}
         session = self.registry.get(session_id)
-        if session is not None and session.transport != plan["transport"]:
-            # 同一台车换了接入方式（有线 ↔ STA ↔ 热点）：旧会话留着会继续用老
-            # 地址，而且会把 transport 写回配置。先拆掉，再按新方式重建。
+        if session is not None and (session.transport != plan["transport"]
+                                    or session.host != str(plan["host"])):
+            # 换接入方式或换地址：旧会话的 bridge/camera 都绑死在老地址上，
+            # 复用只会让界面显示新地址、实际仍连旧车。先拆掉再按新参数重建。
             self.registry.remove(session_id, stop=True)
             session = None
         if session is None:
-            profile = {"id": session_id,
-                       "name": (get_profile(self.cfg, plan["profile_id"]) or {}).get("name") or plan["host"],
-                       "endpoints": {plan["transport"]: plan["host"]},
-                       "sta_ssid": plan["sta_ssid"]}
             try:
                 session = self.factory.create(profile, transport=plan["transport"])
                 self.registry.add(session)
@@ -580,6 +581,10 @@ class App:
                 self.log("无法加入这台车：%s" % exc)
                 self.topbar.sync_selection()
                 return False
+        else:
+            # 同车同地址：轻量刷新配置视图（SSID/档案名等不影响连接的变化）。
+            session.refresh_config(self.factory.build_config(
+                session_id, profile, session.transport, session.host))
 
         # 只持久化"上次选中的车/接入方式"（下次启动按它恢复 active）。
         # 逐车标定**不再写回全局 cfg**：每台会话在工厂里已持有自己的 config

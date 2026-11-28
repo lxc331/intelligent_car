@@ -557,6 +557,32 @@ def validate_servo_targets(cfg, targets):
     return result
 
 
+def save_preferences(cfg, sections, path=None):
+    """只把调用方声明改过的段写回配置文件，其余段保持文件原样。
+
+    与整份 :func:`save_config` 的区别：内存里的 ``cfg`` 可能混入启动期标定、
+    测试注入的键或别的车的临时状态，整份 dump 会把这些一起写进现场文件。
+    这里读-改-写，只覆盖 ``sections`` 里列出的顶层段。
+    """
+    path = path or CONFIG_PATH
+    current = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                current = json.load(f)
+        except Exception:
+            current = {}
+    if not isinstance(current, dict):
+        current = {}
+    for key in sections:
+        if key in cfg:
+            current[key] = copy.deepcopy(cfg[key])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(current, f, ensure_ascii=False, indent=2)
+    return current
+
+
 def save_config(cfg, path=None):
     """写配置；``path`` 为空时用模块级 CONFIG_PATH（测试可重定向到临时文件）。
 

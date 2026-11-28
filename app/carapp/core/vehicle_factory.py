@@ -51,13 +51,23 @@ class VehicleSessionFactory:
         self.on_message = on_message
         self.identity_provider_factory = identity_provider_factory
         self.calibration_for = calibration_for
-        self.config_for = config_for
+        self._config_factory = config_for
         self.guard_factory = guard_factory
         self.bridge_factory = bridge_factory
         self.camera_factory = camera_factory
         self.delivery_factory = delivery_factory
         self.max_speed = max_speed
         self.max_turn = max_turn
+
+    def build_config(self, profile_id, profile, transport, host):
+        """按档案重算该车的配置视图。
+
+        创建会话时用一次；``change_host`` 复用会话时也用它刷新，避免
+        ``config_for()`` 继续返回旧 host。
+        """
+        if self._config_factory is None:
+            return None
+        return self._config_factory(profile_id, profile, transport, host) or None
 
     def create(self, profile, transport="sta", endpoint=None, camera_topic=None):
         profile = profile or {}
@@ -71,9 +81,7 @@ class VehicleSessionFactory:
         calibration = {}
         if self.calibration_for is not None:
             calibration = self.calibration_for(profile_id) or {}
-        config = None
-        if self.config_for is not None:
-            config = self.config_for(profile_id, profile, transport, host) or None
+        config = self.build_config(profile_id, profile, transport, host)
         identity_provider = None
         if self.identity_provider_factory is not None:
             identity_provider = self.identity_provider_factory(host, profile_id)
