@@ -46,7 +46,7 @@ _NAV_FIELDS = frozenset((
     "start_node", "goal_node", "route", "_record", "_last_frame", "_last_goal_state",
     "_reported_paths", "_stop_requested", "_map_label_text", "_status_text",
     "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
-    "drawn_line", "fitted_path", "snapped_path", "snapped_nodes",
+    "drawn_line", "fitted_path", "snapped_path", "snapped_nodes", "_initial_from_route",
 ))
 
 
@@ -103,7 +103,7 @@ class NavigationTask(VehicleTask):
         self._reported_paths = set()
         self._stop_requested = False
         self._map_label_text = "未导入地图"
-        self._status_text = "导入已保存的 map.yaml，再连接并启动定位；点选目标后开始导航。"
+        self._status_text = "导入地图后在地图上绘制一条路线，首尾自动作为起点与目标，即可开始导航。"
         self._status_error = False
         self.sandbox = SandboxNavigation(self)
         self.editor = None
@@ -113,6 +113,7 @@ class NavigationTask(VehicleTask):
         self.fitted_path = ()
         self.snapped_path = ()
         self.snapped_nodes = ()
+        self._initial_from_route = False
 
     @staticmethod
     def _identity_of(feature, vehicle_id):
@@ -534,9 +535,6 @@ class NavigationFeature(Feature):
         self._button(line, "断开", self.disconnect)
         self.btn_start = self._button(line, "启动导航定位", self.start, theme.OK)
         self._button(line, "结束导航服务", self.finish)
-        self._button(line, "标定当前位置 / 朝向",
-                     lambda: self._enter_temporary_mode(
-                         "initial", "请在地图上左键点一下并按住拖出车头方向；完成后自动回到绘制。"))
         tools = section("工程工具")
         line = tk.Frame(tools, bg=theme.PANEL)
         line.pack(fill="x", pady=2)
@@ -1132,6 +1130,30 @@ class NavigationFeature(Feature):
         self._notice("已请求结束导航服务，等待车端确认停止。")
 
     # -- 手绘路线：绘制 → 拟合 → 贴路网 → 发车 -------------------------------
+    def _route_ready(self):
+        """有规划线路就允许发车，不再要求用户额外标记目标。"""
+        return bool(self.snapped_path or self.fitted_path)
+
+    def _try_auto_initial_pose(self, notice=True):
+        """按绘制线起点自动标定 AMCL；起点/朝向都由线段本身给出。"""
+        if not self.start_pose or self._initial_from_route:
+            return False
+        remote = self.session.snapshot() if self.session else {}
+        if not self.engaged or not remote.get("running") or self.motion_in_use_here():
+            return False
+        try:
+            accepted = self.session.submit("initial_pose", *self.start_pose)
+        except Exception:
+            return False
+        if not accepted:
+            return False
+        self._initial_from_route = True
+        self._paint("set_initial", self.start_pose)
+        if notice:
+            self._notice("已按绘制路线起点自动标定当前位置（%.0f°），等待雷达定位确认。"
+                         % math.degrees(self.start_pose[2]))
+        return True
+
     def on_draw(self, points):
         """抬笔即完成拟合与规划：无需起点/目标/确认按钮。"""
         if self._busy():
@@ -1159,12 +1181,24 @@ class NavigationFeature(Feature):
         self.fitted_path = fitted
         self.snapped_path = snapped
         self.snapped_nodes = nodes
+        # 线段首尾即导航起点与目标；起始朝向取起始线段方向，不再让用户手动标定。
+        (x0, y0), (x1, y1) = stroke[0], stroke[1]
+        (xg, yg), (xp, yp) = stroke[-1], stroke[-2]
+        self.start_pose = (float(x0), float(y0), math.atan2(y1 - y0, x1 - x0))
+        self.goal = (float(xg), float(yg), math.atan2(yg - yp, xg - xp))
+        self._initial_from_route = False
         self._paint("set_drawn_line", stroke)
         self._paint("set_fitted", fitted)
         self._paint("set_snapped", snapped)
+        self._paint("set_start", self.start_pose)
+        self._paint("set_goal", self.goal)
+        self._paint("set_initial", self.start_pose)
+        auto_initial = self._try_auto_initial_pose(notice=False)
         detail = "，贴路网 %d 节点" % len(nodes) if nodes else "，未贴合路网（直接用拟合线）"
-        self._notice("已绘制 %.2f m：拟合 %d 点%s；点「▶ 开始导航」沿规划线行驶。"
-                     % (stroke_length(stroke), len(fitted), detail))
+        tail = ("；已按起点自动标定当前位置，可直接点「▶ 开始导航」" if auto_initial
+                else "；启动定位后会自动按起点标定，再点「▶ 开始导航」")
+        self._notice("已绘制 %.2f m：拟合 %d 点%s，目标 %.2f, %.2f m%s。"
+                     % (stroke_length(stroke), len(fitted), detail, xg, yg, tail))
         return True
 
     def _clear_route(self):
@@ -1179,6 +1213,7 @@ class NavigationFeature(Feature):
         self.route = ()
         self.start_pose = None
         self.start_node = self.goal_node = None
+        self._initial_from_route = False
         for name, value in (("set_drawn_line", ()), ("set_fitted", ()),
                             ("set_snapped", ()), ("set_plan", []),
                             ("set_route", ()), ("set_goal", None)):
@@ -1286,7 +1321,7 @@ class NavigationFeature(Feature):
         if not remote.get("running"):
             reasons.append("导航定位未启动（点“启动导航定位”）")
         elif not remote.get("ready"):
-            reasons.append("车端定位未就绪（等待雷达定位确认，或先标定当前位置）")
+            reasons.append("车端定位未就绪（等待按绘制路线起点自动标定后的雷达确认）")
         if not state.get("ws_connected"):
             reasons.append("ROS 未连接")
         # 「未显示，暂不拉流」是显示状态，不是故障：导航由车端 Nav2 自己跑，
@@ -1464,8 +1499,8 @@ class NavigationFeature(Feature):
             return
         if self._busy():
             text = ""
-        elif self.goal is None:
-            text = "开始导航不可用：先在路网上标记一个目标。"
+        elif not self._route_ready():
+            text = "开始导航不可用：请先在地图上绘制一条路线。"
         else:
             reasons = self.ready_blockers()
             text = ("开始导航暂不可用：" + "；".join(reasons) + "。") if reasons else ""
@@ -1480,7 +1515,8 @@ class NavigationFeature(Feature):
             if op == "initial_pose":
                 # A rejected initial pose never justifies cancelling a healthy
                 # session: the user only needs to click again once AMCL is up.
-                self._notice("标定位置未提交：%s；请稍候再点一次“标定当前位置 / 朝向”。" % error, True)
+                self._initial_from_route = False
+                self._notice("自动标定位置未提交：%s；可重绘路线或点「启用导航」重试。" % error, True)
                 return
             self._stop_vehicle()
             self._notice("%s 失败：%s" % (op, error), True)
@@ -1503,7 +1539,8 @@ class NavigationFeature(Feature):
         if op == "start":
             self.engaged = bool(result.get("running"))
             self._stop_requested = False
-            self._notice("导航定位已启动；请选择“标定当前位置 / 朝向”，在地图上按住拖出车头方向。")
+            if not self._try_auto_initial_pose():
+                self._notice("导航定位已启动；绘制路线后会自动按起点标定当前位置。")
         elif op == "connect":
             self._notice(result.get("detail", "检查完成，请导入地图并启动导航定位。"))
         elif op == "plan":
@@ -1522,7 +1559,7 @@ class NavigationFeature(Feature):
             if result.get("queued"):
                 self._notice("定位服务还在激活；初始位置已排队，激活后会自动提交，请稍等。")
             else:
-                self._notice("当前位置已提交；等待定位就绪后，标记目标。")
+                self._notice("当前位置已提交；等待雷达定位确认后即可开始导航。")
         elif op == "stop":
             self.engaged = False
             self._notice("导航服务已结束。")
@@ -1603,7 +1640,7 @@ class NavigationFeature(Feature):
         btn = self.__dict__.get("btn_import")
         if btn is not None and btn.winfo_exists():
             btn.config(state="disabled" if self._loading or self.engaged or self._busy() else "normal")
-        self.btn_navigate.config(state="normal" if self.goal and self._ready() and not self._busy() else "disabled")
+        self.btn_navigate.config(state="normal" if self._route_ready() and self._ready() and not self._busy() else "disabled")
         self._show_ready_hint()
         self.map_panel.on_tick(st)
         self.cam.on_tick(st)

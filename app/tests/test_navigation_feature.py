@@ -167,6 +167,8 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertIn("排队", self.feature._status_text)
 
     def test_missing_conditions_are_named_so_the_start_button_explains_itself(self):
+        # 新流程：有规划线路才进入就绪条件解释，不再看手动标记的目标。
+        self.feature.fitted_path = ((0., 0., 0.), (.1, 0., 0.))
         self.assertEqual(self.feature.ready_blockers(), [])
         self.session.state["running"] = False
         self.assertIn("导航定位未启动", " ".join(self.feature.ready_blockers()))
@@ -184,9 +186,9 @@ class NavigationFeatureTests(unittest.TestCase):
         self.feature._record = None
         self.feature._show_ready_hint()
         self.assertIn("开始导航暂不可用", self.feature.ready_label.cget("text"))
-        self.feature.goal = None
+        self.feature.fitted_path = ()
         self.feature._show_ready_hint()
-        self.assertIn("先", self.feature.ready_label.cget("text"))
+        self.assertIn("绘制一条路线", self.feature.ready_label.cget("text"))
 
     def test_hidden_page_maintains_permission_and_does_not_render(self):
         self.feature.on_deactivate()
@@ -640,9 +642,10 @@ class NavigationStartupTests(unittest.TestCase):
 
     def test_service_pose_and_road_tools_live_in_the_dialog(self):
         titles = NavigationStartupTests._buttons(self.feature.config_dialog)
-        for label in ("结束导航服务", "标定当前位置 / 朝向", "人工路网编辑",
-                      "返回绘制", "保存路网", "删除选中节点", "撤销上一条边", "取消选中"):
+        for label in ("结束导航服务", "人工路网编辑", "返回绘制",
+                      "保存路网", "删除选中节点", "撤销上一条边", "取消选中"):
             self.assertIn(label, titles)
+        self.assertNotIn("标定当前位置 / 朝向", titles, '初始位姿改由绘制线起点自动生成')
         main_titles = NavigationStartupTests._buttons(self.feature.main_panel)
         self.assertNotIn("保存路网", main_titles, '编辑工具条应已移进弹框')
 
@@ -872,6 +875,57 @@ class NavigationDrawnRouteTests(unittest.TestCase):
     def test_no_route_blocks_launch(self):
         self.assertFalse(self.feature.launch_route())
         self.assertFalse(self.session.calls)
+
+    def test_stroke_ends_become_start_and_goal_with_auto_heading(self):
+        self.draw()
+        first, second = self.feature.drawn_line[0], self.feature.drawn_line[1]
+        last, before = self.feature.drawn_line[-1], self.feature.drawn_line[-2]
+        self.assertAlmostEqual(self.feature.start_pose[0], first[0])
+        self.assertAlmostEqual(self.feature.start_pose[1], first[1])
+        self.assertAlmostEqual(self.feature.start_pose[2],
+                               math.atan2(second[1] - first[1], second[0] - first[0]))
+        self.assertAlmostEqual(self.feature.goal[0], last[0])
+        self.assertAlmostEqual(self.feature.goal[1], last[1])
+        self.assertAlmostEqual(self.feature.goal[2],
+                               math.atan2(last[1] - before[1], last[0] - before[0]))
+
+    def test_ready_hint_no_longer_asks_for_a_manual_goal(self):
+        self.draw()
+        self.feature._show_ready_hint()
+        text = self.feature.ready_label.cget("text")
+        self.assertNotIn("标记一个目标", text)
+        self.assertNotIn("先在路网上标记", text)
+
+    def test_start_button_enabled_after_drawing_when_ready(self):
+        self.draw()
+        with patch.object(self.feature, "ready_blockers", return_value=[]), \
+                patch.object(self.feature, "_busy", return_value=False):
+            self.feature.on_tick(self.state.snapshot())
+        self.assertEqual(str(self.feature.btn_navigate.cget("state")), "normal")
+
+    def test_drawing_auto_submits_initial_pose_from_stroke_start(self):
+        self.feature.session.state.update(running=True, ready=False)
+        self.feature.engaged = True
+        with patch.object(self.feature, "motion_in_use_here", return_value=False):
+            self.draw()
+        calls = [args for args, _kwargs in self.session.calls if args[0] == "initial_pose"]
+        self.assertEqual(len(calls), 1)
+        self.assertAlmostEqual(calls[0][1], self.feature.start_pose[0])
+        self.assertAlmostEqual(calls[0][2], self.feature.start_pose[1])
+        self.assertAlmostEqual(calls[0][3], self.feature.start_pose[2])
+        self.assertTrue(self.feature._initial_from_route)
+
+    def test_start_event_auto_submits_initial_pose_for_earlier_stroke(self):
+        self.feature.session.state.update(running=False, ready=False)
+        with patch.object(self.feature, "motion_in_use_here", return_value=False):
+            self.draw()
+        self.assertFalse(any(args[0] == "initial_pose" for args, _ in self.session.calls))
+        self.feature.session.state.update(running=True)
+        with patch.object(self.feature, "_accept_navigation_pose"), \
+                patch.object(self.feature, "motion_in_use_here", return_value=False):
+            self.feature._handle_event(dict(operation="start",
+                                            result=dict(running=True), error=None))
+        self.assertTrue(any(args[0] == "initial_pose" for args, _ in self.session.calls))
 
 
 if __name__ == "__main__":
