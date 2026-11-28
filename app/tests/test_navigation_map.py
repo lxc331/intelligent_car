@@ -250,5 +250,69 @@ class NavigationMapUITests(unittest.TestCase):
         self.assertFalse(self.selections)
 
 
+class NavigationMapDrawingTests(unittest.TestCase):
+    """左键按下→移动实时轨迹→抬笔回调，以及三层结果线的渲染与清理。"""
+
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.model = MapModel()
+        self.model.accept_map({"header": {"frame_id": "map"},
+                               "info": {"width": 4, "height": 3, "resolution": .1,
+                                        "origin": {"position": {"x": 2., "y": 3., "z": 0.},
+                                                   "orientation": {"x": 0., "y": 0.,
+                                                                   "z": math.sin(.35), "w": math.cos(.35)}}},
+                               "data": (0,) * 11 + (100,)}, 1.)
+        self.strokes = []
+        self.panel = NavigationMapPanel(self.root, self.model,
+                                        on_draw=lambda points: self.strokes.append(points))
+        self.panel.pack(fill="both", expand=True)
+        self.panel._zoom = 100.
+        self.panel.on_tick()
+
+    def tearDown(self):
+        self.panel.on_close()
+        self.root.destroy()
+
+    def event(self, col, row):
+        geometry = self.panel._geometry()
+        origin = self.model.snapshot()["grid"]["origin"]
+        c, s = math.cos(origin[2]), math.sin(origin[2])
+        x = origin[0] + c * col * .1 - s * row * .1
+        y = origin[1] + s * col * .1 + c * row * .1
+        px, py = self.panel._point(x, y, geometry)
+        return types.SimpleNamespace(x=px, y=py)
+
+    def test_press_move_release_show_live_track_then_callback(self):
+        start, middle, end = self.event(.5, .5), self.event(1.5, .5), self.event(2.5, .5)
+        self.panel._draw_start(start)
+        self.panel._draw_move(middle)
+        self.panel._draw_move(end)
+        self.assertGreaterEqual(len(self.panel._drawing), 2)
+        self.panel.on_tick()
+        self.assertTrue(self.panel.canvas.find_withtag("nav_draw"))
+        self.panel._draw_finish(end)
+        self.assertEqual(len(self.strokes), 1)
+        self.assertGreaterEqual(len(self.strokes[0]), 2)
+        self.assertEqual(self.panel._drawing, ())
+        self.panel.on_tick()
+        self.assertFalse(self.panel.canvas.find_withtag("nav_draw"))
+
+    def test_three_route_layers_render_and_clear(self):
+        line = [(2.05, 3.05), (2.15, 3.05), (2.25, 3.05)]
+        self.panel.set_drawn_line(line)
+        self.panel.set_fitted(line)
+        self.panel.set_snapped(line)
+        self.panel.on_tick()
+        for tag in ("nav_drawn", "nav_fitted", "nav_snapped"):
+            self.assertTrue(self.panel.canvas.find_withtag(tag))
+        self.panel.set_drawn_line(())
+        self.panel.set_fitted(())
+        self.panel.set_snapped(())
+        self.panel.on_tick()
+        for tag in ("nav_drawn", "nav_fitted", "nav_snapped"):
+            self.assertFalse(self.panel.canvas.find_withtag(tag))
+
+
 if __name__ == "__main__":
     unittest.main()

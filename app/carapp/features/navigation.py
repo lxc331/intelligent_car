@@ -13,8 +13,11 @@ from tkinter import filedialog, ttk
 
 from carapp.config import APP_DIR, DEFAULTS, avoid_settings, save_preferences
 from carapp.core.credentials import local_password
+from carapp.core.drawn_route import (clean_stroke, fit_stroke, snap_stroke,
+                                     stroke_length, validate_stroke)
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.map_data import MapModel
+from carapp.core.navigation_path import checked_path
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.navigation_map import load_navigation_map, valid_target
 from carapp.core.navigation_record import NavigationRecord
@@ -43,6 +46,7 @@ _NAV_FIELDS = frozenset((
     "start_node", "goal_node", "route", "_record", "_last_frame", "_last_goal_state",
     "_reported_paths", "_stop_requested", "_map_label_text", "_status_text",
     "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
+    "drawn_line", "fitted_path", "snapped_path", "snapped_nodes",
 ))
 
 
@@ -104,6 +108,11 @@ class NavigationTask(VehicleTask):
         self.sandbox = SandboxNavigation(self)
         self.editor = None
         self._edit_selected = None
+        # 手绘路线：原始线、曲线拟合线、贴路网规划线，三层都属于这一台车。
+        self.drawn_line = ()
+        self.fitted_path = ()
+        self.snapped_path = ()
+        self.snapped_nodes = ()
 
     @staticmethod
     def _identity_of(feature, vehicle_id):
@@ -342,6 +351,9 @@ class NavigationFeature(Feature):
         panel.set_goal(task.goal)
         panel.set_route(task.route)
         panel.set_plan(list(task.plan_points or ()))
+        panel.set_drawn_line(task.drawn_line)
+        panel.set_fitted(task.fitted_path)
+        panel.set_snapped(task.snapped_path)
         panel.set_start(task.start_pose,
                         task.start_node.id if task.start_node is not None else None)
         panel.set_initial(task.initial_pose)
@@ -380,18 +392,11 @@ class NavigationFeature(Feature):
         self.peer = tk.Label(row, text="当前车：%s" % self.car_config()["host"],
                              bg=theme.PANEL, fg=theme.ACCENT, font=theme.FONT_SMALL)
         self.peer.pack(side="left", padx=4)
+        self.mode = tk.StringVar(value="draw")
         row = tk.Frame(panel, bg=theme.PANEL)
         row.pack(fill="x", pady=2)
-        self.mode = tk.StringVar(value="goal")
-        for label, value in (("标记起点（路网）", "start"), ("标记目标", "goal"),
-                             ("标定当前位置 / 朝向", "initial"), ("平移地图", "pan"),
-                             ("人工路网（点节点+连线）", "network")):
-            tk.Radiobutton(row, text=label, variable=self.mode, value=value,
-                           command=self._mode_changed,
-                           bg=theme.PANEL, fg=theme.TEXT, selectcolor=theme.BG,
-                           activebackground=theme.PANEL, font=theme.FONT_SMALL).pack(side="left")
         self._button(row, "结束导航服务", self.finish)
-        # 运动相关控件单独一行：模式/工程按钮再多，也不会把「开始导航」挤出窗口。
+        # 运动相关控件单独一行：绘制按钮再多，也不会把「开始导航」挤出窗口。
         actions = tk.Frame(panel, bg=theme.PANEL)
         actions.pack(fill="x", pady=(2, 0))
         self.speed_picker = SpeedPicker(actions, label="速度（m/s）", low=.02, high=.15,
@@ -399,12 +404,13 @@ class NavigationFeature(Feature):
                                         presets=(.03, .06, .10, .15))
         self.speed_picker.pack(side="left", padx=(0, 6))
         self.speed = self.speed_picker.var
-        self.btn_plan = self._button(actions, "仅规划路径", self.plan)
-        self.btn_navigate = self._button(actions, "▶ 开始导航", self.navigate, theme.OK)
+        self.btn_redraw = self._button(actions, "重绘路径", self.redraw_path)
+        self.btn_navigate = self._button(actions, "▶ 开始导航", self.launch_route, theme.OK)
         self._button(actions, "■ 停止导航", self.stop_all, theme.ERR)
-        self.hint = tk.Label(panel, text="标定或目标模式：左键点选位置，按住拖动设置朝向；右键拖动平移，滚轮缩放。"
-                 "“人工路网”模式：左键点空处加节点、点两个节点连边；改完点“保存路网”写回工程。"
-                 "地图、工程与连接参数在「修改配置」里设置，保存后立即生效；「启用导航」可重新执行完整启动流程。",
+        self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
+                 "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶，"
+                 "点「重绘路径」清除后重画。右键拖动平移，滚轮缩放。"
+                 "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")
         self.status = tk.Label(panel, text=self._status_text, anchor="w", justify="left",
@@ -431,7 +437,8 @@ class NavigationFeature(Feature):
         self._edit_button(self.edit_bar, "取消选中", self.clear_edit_selection)
         split = ttk.Panedwindow(parent, orient="horizontal")
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
-        self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose)
+        self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose,
+                                            on_draw=self.on_draw)
         self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
         self.cam = VehicleVideo(split, self.ctx, panel_factory=MappingCamera)
         split.add(self.map_panel, weight=1)
@@ -1036,6 +1043,92 @@ class NavigationFeature(Feature):
         self.ctx.stop_base(target)
         self._motion_target = ""
         self._notice("已请求结束导航服务，等待车端确认停止。")
+
+    # -- 手绘路线：绘制 → 拟合 → 贴路网 → 发车 -------------------------------
+    def on_draw(self, points):
+        """抬笔即完成拟合与规划：无需起点/目标/确认按钮。"""
+        if self._busy():
+            return self._notice("导航正在运行，请先停止再绘制路线。", True)
+        # 重复绘制先清干净上一轮的线路与规划结果，避免叠加或旧结果串到本车。
+        self._clear_route()
+        try:
+            stroke = clean_stroke(points)
+        except ValueError as exc:
+            return self._notice("绘制线路无效：%s" % exc, True)
+        ok, reason = validate_stroke(stroke)
+        if not ok:
+            return self._notice(reason, True)
+        if not self.bundle:
+            return self._notice("请先导入地图，再绘制路线。", True)
+        for x, y in stroke:
+            if not valid_target(self.bundle, x, y):
+                return self._notice("绘制线路经过障碍或未知区域，请沿空闲区域重画。", True)
+        try:
+            fitted = fit_stroke(stroke)
+            snapped, nodes = snap_stroke(fitted, self.network)
+        except ValueError as exc:
+            return self._notice("路径拟合失败：%s" % exc, True)
+        self.drawn_line = stroke
+        self.fitted_path = fitted
+        self.snapped_path = snapped
+        self.snapped_nodes = nodes
+        self._paint("set_drawn_line", stroke)
+        self._paint("set_fitted", fitted)
+        self._paint("set_snapped", snapped)
+        detail = "，贴路网 %d 节点" % len(nodes) if nodes else "，未贴合路网（直接用拟合线）"
+        self._notice("已绘制 %.2f m：拟合 %d 点%s；点「▶ 开始导航」沿规划线行驶。"
+                     % (stroke_length(stroke), len(fitted), detail))
+        return True
+
+    def _clear_route(self):
+        """短线条/无效绘制/重绘共用：清掉本车全部线路与旧规划状态。"""
+        self.drawn_line = ()
+        self.fitted_path = ()
+        self.snapped_path = ()
+        self.snapped_nodes = ()
+        self.goal = None
+        self._planned_goal = None
+        self._navigate_after_plan = None
+        self.route = ()
+        self.start_pose = None
+        self.start_node = self.goal_node = None
+        for name, value in (("set_drawn_line", ()), ("set_fitted", ()),
+                            ("set_snapped", ()), ("set_plan", []),
+                            ("set_route", ()), ("set_goal", None)):
+            self._paint(name, value)
+        self._paint("set_start", None)
+
+    def redraw_path(self):
+        if self._busy():
+            return self._notice("导航正在运行，请先停止再重绘路线。", True)
+        self._clear_route()
+        self._notice("已清除绘制线路与规划结果，请在地图上重新绘制。")
+
+    def launch_route(self):
+        """「▶ 开始导航」：优先用贴路网规划线，无路网时退回曲线拟合线。"""
+        points = self.snapped_path or self.fitted_path
+        if not points:
+            return self._notice("请先在地图上绘制一条路线，再点开始导航。", True)
+        try:
+            points = checked_path(points)
+        except ValueError as exc:
+            return self._notice("规划线路无法下发：%s，请重绘。" % exc, True)
+        blockers = self.ready_blockers()
+        if blockers or self._busy():
+            return self._notice("导航尚未就绪：" + "；".join(blockers or ["请停止当前导航"]), True)
+        project = self.sandbox.project
+        if project is None:
+            return self._notice("请先导入沙盘工程，才能沿绘制路线行驶。", True)
+        nav_cfg = self.task_config().get("navigation", {})
+        cost = max(253, min(254, int(nav_cfg.get("sandbox_pass_cost", 254))))
+        verify = bool(nav_cfg.get("sandbox_verify_path", False))
+        self._stop_requested = False
+        if not self.session.submit("follow_path", points,
+                                   project_id=project.metadata.get("id"),
+                                   pass_cost=cost, verify_path=verify):
+            return self._notice("导航请求未提交，服务正忙；请重试。", True)
+        self._notice("已下发绘制路线（%d 点），车辆开始沿规划线行驶。" % len(points))
+        return True
 
     def select_pose(self, mode, x, y, yaw):
         if self._busy():

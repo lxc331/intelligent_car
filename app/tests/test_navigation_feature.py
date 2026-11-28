@@ -705,5 +705,108 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(self.feature._resolve_path(absolute), absolute)
 
 
+class NavigationDrawnRouteTests(unittest.TestCase):
+    """抬笔即拟合/规划、旧控件移除、重绘清理、发车使用规划结果。"""
+
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.state = CarState()
+        self.state.update(ws_connected=True, cam_connected=True)
+        self.app = types.SimpleNamespace(
+            cfg=copy.deepcopy(DEFAULTS), state=self.state, root=self.root,
+            features=[], frame_listeners=[], log=lambda *_: None,
+            camera=types.SimpleNamespace(recording=True, record_path="offline"),
+            bridge=types.SimpleNamespace(publish=lambda topic, msg: True))
+        self.feature = NavigationFeature(AppContext(self.app))
+        with patch("carapp.features.navigation.VehicleVideo", Preview), \
+                patch("carapp.features.navigation.local_password", return_value=""):
+            self.feature.build(self.root)
+        self.app.features = [self.feature]
+        grid = dict(header=dict(frame_id="map"), data=[0] * 16,
+            info=dict(width=4, height=4, resolution=.5,
+                origin=dict(position=dict(x=0., y=0.),
+                            orientation=dict(x=0., y=0., z=0., w=1.))))
+        self.feature.bundle = types.SimpleNamespace(
+            source_path=Path("offline.yaml"), grid_message=grid, width=4, height=4,
+            resolution=.5, origin=(0., 0., 0.),
+            as_upload=lambda: dict(yaml_text="image: map.pgm", image_bytes=b"P5"))
+        self.session = Session()
+        self.feature.session = self.session
+        self.addCleanup(self._close)
+
+    def _close(self):
+        self.feature.on_close()
+        self.root.destroy()
+
+    @staticmethod
+    def stroke():
+        return ((.2, .2), (.5, .2), (.9, .2), (1.3, .2))
+
+    def draw(self, points=None):
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            return self.feature.on_draw(self.stroke() if points is None else points)
+
+    def test_release_fits_and_plans_immediately_without_confirmation(self):
+        self.assertTrue(self.draw())
+        self.assertEqual(len(self.feature.drawn_line), 4)
+        self.assertGreater(len(self.feature.fitted_path), 5)
+        self.assertEqual(tuple(self.feature.map_panel.drawn), self.feature.drawn_line)
+        self.assertTrue(self.feature.map_panel.fitted)
+        self.assertFalse(self.session.calls, '抬笔只做规划，不应下发发车指令')
+
+    def test_old_controls_are_gone_from_main_panel(self):
+        titles = NavigationStartupTests._buttons(self.feature.main_panel)
+        for removed in ("仅规划路径", "标记起点（路网）", "标记目标"):
+            self.assertNotIn(removed, titles)
+        self.assertIn("▶ 开始导航", titles)
+        self.assertIn("重绘路径", titles)
+        self.assertEqual(self.feature.mode.get(), "draw")
+
+    def test_short_stroke_is_ignored_and_clears_previous_result(self):
+        self.draw()
+        self.assertFalse(self.draw(((.2, .2), (.25, .2))))
+        self.assertEqual(self.feature.drawn_line, ())
+        self.assertEqual(self.feature.fitted_path, ())
+        self.assertEqual(self.feature.map_panel.drawn, ())
+
+    def test_invalid_stroke_over_obstacle_is_rejected(self):
+        with patch("carapp.features.navigation.valid_target", return_value=False):
+            self.assertFalse(self.feature.on_draw(self.stroke()))
+        self.assertEqual(self.feature.drawn_line, ())
+        self.assertEqual(self.feature.fitted_path, ())
+
+    def test_redraw_clears_lines_and_planning_results(self):
+        self.draw()
+        self.feature.redraw_path()
+        for field in ("drawn_line", "fitted_path", "snapped_path", "snapped_nodes"):
+            self.assertEqual(getattr(self.feature, field), ())
+        self.assertEqual(self.feature.map_panel.drawn, ())
+        self.assertEqual(self.feature.map_panel.fitted, ())
+        self.assertEqual(self.feature.map_panel.snapped, ())
+
+    def test_redraw_then_draw_again_works(self):
+        self.draw()
+        first = self.feature.drawn_line
+        self.feature.redraw_path()
+        self.assertTrue(self.draw())
+        self.assertEqual(self.feature.drawn_line, first, '重绘后应能重新绘制并自动规划')
+
+    def test_launch_uses_planned_points_and_requires_project(self):
+        self.draw()
+        with patch.object(self.feature, "ready_blockers", return_value=[]):
+            self.assertFalse(self.feature.launch_route(), '没有工程时不能下发路径')
+            self.feature.sandbox.project = types.SimpleNamespace(metadata={"id": "p1"})
+            self.assertTrue(self.feature.launch_route())
+        args, kwargs = self.session.calls[-1]
+        self.assertEqual(args[0], "follow_path")
+        self.assertEqual(args[1], self.feature.fitted_path)
+        self.assertEqual(kwargs["project_id"], "p1")
+
+    def test_no_route_blocks_launch(self):
+        self.assertFalse(self.feature.launch_route())
+        self.assertFalse(self.session.calls)
+
+
 if __name__ == "__main__":
     unittest.main()

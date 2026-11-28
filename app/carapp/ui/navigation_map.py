@@ -13,8 +13,11 @@ class NavigationMapPanel(MapPanel):
     ``on_pose(mode, x, y, yaw)`` runs on Tk's thread after a complete selection.
     Setters store display data only; drawing is deferred to visible on_tick.
     """
-    def __init__(self, parent, model, on_pose=None):
+    def __init__(self, parent, model, on_pose=None, on_draw=None):
         self.on_pose = on_pose
+        self.on_draw = on_draw
+        # 左键绑定走 _draw_*（不看 mode）；这里的 mode 只服务仍被底层调用的
+        # _select_*，保留原默认值以免改变它们的既有语义。
         self.mode = "goal"
         self.goal = None
         self.start = None
@@ -28,6 +31,11 @@ class NavigationMapPanel(MapPanel):
         self._selection_error = ""
         self._localized = None
         self._localization_detail = ""
+        # 绘制线路 / 拟合线 / 贴路网线三层各自保留；_drawing 是抬笔前的实时轨迹。
+        self.drawn = ()
+        self.fitted = ()
+        self.snapped = ()
+        self._drawing = ()
         super().__init__(parent, model)
         pose_bar = tk.Frame(self, bg=theme.PANEL)
         pose_bar.pack(fill="x", before=self.canvas)
@@ -37,19 +45,21 @@ class NavigationMapPanel(MapPanel):
         self.center_button = tk.Button(pose_bar, text="定位小车", command=self.center_vehicle,
             bg=theme.PANEL_2, fg=theme.ACCENT, relief="flat", font=theme.FONT_SMALL)
         self.center_button.pack(side="right", padx=4)
-        self.canvas.bind("<ButtonPress-1>", self._select_start)
-        self.canvas.bind("<B1-Motion>", self._select_move)
-        self.canvas.bind("<ButtonRelease-1>", self._select_finish)
+        # 左键恒定用于绘制路线；右键/中键拖动仍然平移。旧的 _select_* 方法保留，
+        # 供底层调用（定位、路网编辑等入口后续再接）。
+        self.canvas.bind("<ButtonPress-1>", self._draw_start)
+        self.canvas.bind("<B1-Motion>", self._draw_move)
+        self.canvas.bind("<ButtonRelease-1>", self._draw_finish)
         for button in (2, 3):
             self.canvas.bind("<ButtonPress-%d>" % button, self._drag_start)
             self.canvas.bind("<B%d-Motion>" % button, self._drag_move)
             self.canvas.bind("<ButtonRelease-%d>" % button, self._pan_finish)
         for widget in self.winfo_children():
             if widget.winfo_class() == "Label" and "浅色" in widget.cget("text"):
-                widget.configure(text="浅色：空闲　深色：占用　灰色：未知　左键选点/拖出朝向　右键平移　滚轮缩放")
+                widget.configure(text="浅色：空闲　深色：占用　灰色：未知　左键按住绘制路线　右键平移　滚轮缩放")
 
     def set_mode(self, mode):
-        if mode not in ("goal", "start", "initial", "pan", "network"):
+        if mode not in ("draw", "goal", "start", "initial", "pan", "network"):
             raise ValueError("地图操作模式无效")
         self.mode = mode
         self._selection = None
@@ -71,6 +81,8 @@ class NavigationMapPanel(MapPanel):
         self.plan = ()
         self.route = ()
         self._start_id = None
+        self.drawn = self.fitted = self.snapped = ()
+        self._drawing = ()
         self.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
         self.reset_view()
 
@@ -127,6 +139,60 @@ class NavigationMapPanel(MapPanel):
     def set_route(self, ids):
         self.route = tuple(int(node_id) for node_id in ids)
 
+    @staticmethod
+    def _xy(points):
+        """统一 ``(x, y)`` / ``(x, y, yaw)`` 为可画线的二维点。"""
+        result = []
+        for point in points or ():
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                continue
+            try:
+                x, y = float(point[0]), float(point[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(x) and math.isfinite(y):
+                result.append((x, y))
+        return tuple(result)
+
+    def set_drawn_line(self, points):
+        self.drawn = self._xy(points)
+        self._render_key = None
+
+    def set_fitted(self, points):
+        self.fitted = self._xy(points)
+        self._render_key = None
+
+    def set_snapped(self, points):
+        self.snapped = self._xy(points)
+        self._render_key = None
+
+    def _draw_start(self, event):
+        point = self.canvas_to_world(event.x, event.y) if self._grid else None
+        self._drawing = (point,) if point else ()
+        self._render_key = None
+        return "break"
+
+    def _draw_move(self, event):
+        if not self._drawing or not self._grid:
+            return "break"
+        point = self.canvas_to_world(event.x, event.y)
+        if point and math.dist(point, self._drawing[-1]) >= .02:
+            self._drawing += (point,)
+            self._render_key = None
+        return "break"
+
+    def _draw_finish(self, event):
+        stroke, self._drawing = self._drawing, ()
+        self._render_key = None
+        if not stroke or not self._grid:
+            return "break"
+        point = self.canvas_to_world(event.x, event.y)
+        if point and math.dist(point, stroke[-1]) > 1e-6:
+            stroke += (point,)
+        if self.on_draw:
+            self.on_draw(stroke)
+        return "break"
+
     def canvas_to_world(self, x, y):
         if not self._grid:
             return None
@@ -182,6 +248,12 @@ class NavigationMapPanel(MapPanel):
             self.on_pose(self.mode, *point, yaw)
         return "break"
 
+    def _stroke(self, points, color, width, tag, geometry):
+        if len(points) < 2:
+            return
+        flat = [v for point in points for v in self._point(point[0], point[1], geometry)]
+        self.canvas.create_line(*flat, fill=color, width=width, tags=tag)
+
     def _marker(self, pose, color, label, tag, geometry):
         if pose is None:
             return
@@ -226,12 +298,19 @@ class NavigationMapPanel(MapPanel):
             visible = dict(snapshot, pose=None, trajectory=())
         super()._draw(visible)
         self.canvas.delete("nav_path", "nav_goal", "nav_initial", "nav_select",
-                           "nav_network", "nav_start")
+                           "nav_network", "nav_start", "nav_drawn",
+                           "nav_fitted", "nav_snapped", "nav_draw")
         if not self._grid:
             return
         geometry = self._geometry()
         if self.network is not None:
             self._draw_network(geometry)
+        # 原始绘制（细灰）→ 曲线拟合（橙）→ 贴路网规划（青色加粗）三层都在；
+        # nav_draw 是抬笔前的实时轨迹。
+        self._stroke(self.drawn, "#8aa0a6", 2, "nav_drawn", geometry)
+        self._stroke(self.fitted, "#f0a52b", 2, "nav_fitted", geometry)
+        self._stroke(self.snapped, theme.ACCENT, 3, "nav_snapped", geometry)
+        self._stroke(self._drawing, theme.WARN, 2, "nav_draw", geometry)
         if len(self.plan) > 1:
             points = [v for point in self.plan for v in self._point(*point, geometry)]
             self.canvas.create_line(*points, fill="#f0a52b", width=3, tags="nav_path")
