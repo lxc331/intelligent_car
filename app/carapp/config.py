@@ -363,7 +363,10 @@ def load_config(path=None):
             pass
     else:
         save_config(cfg, path)
-    return normalize_connection_config(normalize_servo_config(apply_calibration(cfg)))
+    # 逐车标定不再写进全局 cfg：每台车用 effective_config() 现场计算。
+    # 否则「上次选中车」的限位/视角会变成所有车的基线（未知车辆直接继承，
+    # 两车标定分化后可能顶到机械限位），并会被任意一次 save 落盘。
+    return normalize_connection_config(normalize_servo_config(cfg))
 
 
 def calibration_overrides(profile_id):

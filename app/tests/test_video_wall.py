@@ -112,19 +112,19 @@ class VideoModePolicyTests(unittest.TestCase):
         app._sync_streams()
         self.assertTrue(a.streaming)
         self.assertFalse(b.streaming)
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             self.assertTrue(app.set_video_mode(MODE_ALL))
         self.assertTrue(a.streaming and b.streaming, "全部车模式下每台车都要拉流")
         self.assertEqual(app.video_mode, MODE_ALL)
         self.assertEqual(app.cfg["camera"]["show_mode"], MODE_ALL)
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             app.set_video_mode(MODE_ACTIVE)
         self.assertTrue(a.streaming)
         self.assertFalse(b.streaming, "切回当前车模式后必须释放其它车")
 
     def test_toggle_flips_between_modes(self):
         _, _, app = self.build()
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             self.assertTrue(app.toggle_video_mode())
             self.assertEqual(app.video_mode, MODE_ALL)
             self.assertTrue(app.toggle_video_mode())
@@ -145,7 +145,7 @@ class VideoModePolicyTests(unittest.TestCase):
 
     def test_unknown_mode_falls_back_to_active(self):
         _, _, app = self.build()
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             app.set_video_mode("nonsense")
         self.assertEqual(app.video_mode, MODE_ACTIVE)
 

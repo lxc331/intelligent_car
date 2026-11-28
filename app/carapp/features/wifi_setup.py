@@ -7,7 +7,7 @@ import threading
 import tkinter as tk
 import weakref
 
-from carapp.config import APP_DIR, save_config
+from carapp.config import APP_DIR, save_preferences
 from carapp.core.connection import search_prefixes
 from carapp.core.connection_profiles import get_profile, TRANSPORT_LABELS
 from carapp.core.credentials import local_password
@@ -205,7 +205,7 @@ class WifiSetupDialog(tk.Toplevel):
             profile=get_profile(self.app.cfg,self.profile['id'])
             previous=copy.deepcopy(profile)
             profile.update(sta_host=result['ip'],sta_ssid=result['ssid'])
-            try:save_config(self.app.cfg)
+            try:save_preferences(self.app.cfg, ("cars", "car"))
             except OSError:
                 profile.clear();profile.update(previous)
                 self.status.set('小车已连接，但 App 地址保存失败：'+result['ip']);return

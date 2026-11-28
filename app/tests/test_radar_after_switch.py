@@ -75,7 +75,7 @@ class RadarAfterVehicleSwitchTests(unittest.TestCase):
     def test_switch_to_other_vehicle_keeps_radar_alive(self):
         app, a, b, feature = self.build()
         a.bridge.on_message('/scan_raw', message(1))
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             ok = app.change_host("192.168.167.136", "HW-A0857935", "sta")
         self.assertTrue(ok)
         self.assertEqual(app.registry.active_id, "HW-A0857935")
@@ -91,7 +91,7 @@ class RadarAfterVehicleSwitchTests(unittest.TestCase):
         """点当前车重复切换时 key 不变，也必须重新对齐连接状态。"""
         app, a, _b, feature = self.build()
         a.bridge.on_message('/scan_raw', message(1))
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             ok = app.change_host("192.168.167.118", "HW-10CCA58E", "sta")
         self.assertTrue(ok)
         self.assertTrue(app.registry.active.delivery._connected)
@@ -101,7 +101,7 @@ class RadarAfterVehicleSwitchTests(unittest.TestCase):
 
     def test_inactive_vehicle_scan_does_not_leak_to_pages(self):
         app, a, b, feature = self.build()
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             self.assertTrue(app.change_host("192.168.167.136", "HW-A0857935", "sta"))
         a.bridge.on_message('/scan_raw', message(3))
         self.assertTrue(app._ui_queue.empty())

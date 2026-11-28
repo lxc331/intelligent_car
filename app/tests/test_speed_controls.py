@@ -75,22 +75,22 @@ class PageSpeedTests(unittest.TestCase):
     def test_remote_speed_is_applied_and_saved(self):
         feature = RemoteFeature(self.ctx)
         feature.controller = Mock()
-        with patch("carapp.features.remote.save_config") as save:
+        with patch("carapp.features.remote.save_preferences") as save:
             feature.speed_changed(.10)
         feature.controller.set_speed.assert_called_with(.10, self.ctx.cfg["base"]["turn_speed"])
         self.assertEqual(self.ctx.cfg["base"]["speed"], .10)
-        save.assert_called_once_with(self.ctx.cfg)
+        save.assert_called_once_with(self.ctx.cfg, ("base",))
 
     def test_gripper_speed_overrides_the_level_menu_and_is_saved(self):
         feature = GripperFeature(self.ctx)
         feature.base_cfg = self.ctx.cfg["base"]
         feature.var_level = types.SimpleNamespace(get=lambda: "慢")
         self.assertEqual(feature._speed(), .06)
-        with patch("carapp.features.gripper.save_config") as save:
+        with patch("carapp.features.gripper.save_preferences") as save:
             feature.speed_changed(.12)
         self.assertEqual(feature._speed(), .12)
         self.assertEqual(self.ctx.cfg["base"]["speed"], .12)
-        save.assert_called_once_with(self.ctx.cfg)
+        save.assert_called_once_with(self.ctx.cfg, ("base",))
 
     def test_cruise_page_picks_speed_with_the_shared_control(self):
         root = make_widgets(self)
@@ -109,7 +109,7 @@ class PageSpeedTests(unittest.TestCase):
         self.addCleanup(feature.on_close)
         self.assertIs(feature.speed, feature.speed_picker.var)
         feature.speed_picker.set_value(.12)
-        with patch("carapp.features.cruise.save_config"):
+        with patch("carapp.features.cruise.save_preferences"):
             feature.apply_settings()
         self.assertEqual(app.cfg["cruise"]["speed"], .12)
 

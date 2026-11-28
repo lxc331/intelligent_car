@@ -157,7 +157,7 @@ class MappingFeatureTests(unittest.TestCase):
         self.feature.scope.set("小车宿主机")
         self.feature.map_name.set("沙盘A")
         original = copy.deepcopy(self.app.cfg["tracking_pick"])
-        with patch("carapp.features.mapping.save_config"):
+        with patch("carapp.features.mapping.save_preferences"):
             self.feature.save_map()
         args, kwargs = self.session.calls[-1]
         self.assertEqual(args[:3], ("save_map", "/home/pi/maps", "沙盘A"))

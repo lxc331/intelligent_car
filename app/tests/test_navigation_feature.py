@@ -219,7 +219,7 @@ class NavigationFeatureTests(unittest.TestCase):
     def test_start_sends_corridor_thresholds_with_the_map(self):
         self.session.state["running"] = False
         self.feature.speed.set("0.06")
-        with patch("carapp.features.navigation.save_config"), \
+        with patch("carapp.features.navigation.save_preferences"), \
                 patch.object(self.feature, "_start_record"):
             self.feature.start()
         start = next(call for call in self.session.calls if call[0][0] == "start")

@@ -6,7 +6,7 @@ import threading
 import time
 import tkinter as tk
 
-from carapp.config import save_config, validate_servo_targets
+from carapp.config import save_preferences, validate_servo_targets
 from carapp.core.motion_target import capture_target, target_is_current
 from carapp.core.color_tracker import COLORS, ColorTracker
 from carapp.core.pick_approach import approach_config
@@ -129,14 +129,20 @@ class TrackingPickControls:
         self.cfg["color"] = COLORS[name]
         self.tracker.reset(self.cfg["color"])
         self.prepared_at = 0
-        save_config(self.ctx.cfg)
+        save_preferences(self.ctx.cfg, ("tracking_pick",))
 
     def require_camera(self):
         if not self.available:
             raise ValueError("视觉追踪需要 Pillow，请先安装 Pillow 后重启 APP")
-        if not self.ctx.bridge.connected:
+        target = getattr(self.owner, "task_vehicle_id", None)
+        bridge = (self.ctx.bridge_for(target)
+                  if hasattr(self.ctx, "bridge_for") else self.ctx.bridge)
+        if not bridge or not getattr(bridge, "connected", False):
             raise ValueError("小车尚未连接")
-        if self.ctx.app.cam_topic != "/image_raw":
+        camera = (self.ctx.camera_for(target)
+                  if hasattr(self.ctx, "camera_for") else getattr(self.ctx.app, "camera", None))
+        topic = getattr(camera, "topic", None) or getattr(self.ctx.app, "cam_topic", None)
+        if topic and topic != "/image_raw":
             raise ValueError("请先把实时画面切换到 /image_raw 原始图像")
 
     def prepare(self):
@@ -177,7 +183,7 @@ class TrackingPickControls:
             cal.update(host=self.car_identity(), color=self.cfg["color"], pose=self.pose(),
                        created=time.strftime("%Y-%m-%d %H:%M:%S"), version=2, contact_confirmed=True)
             self.cfg["calibrations"][self.key()] = cal
-            save_config(self.ctx.cfg)
+            save_preferences(self.ctx.cfg, ("tracking_pick",))
             path = self.ctx.save_dir("追踪夹取/标定")
             if self.tracker.last_payload:
                 with open(os.path.join(path, "标定_%s.jpg" % time.strftime("%Y%m%d_%H%M%S")), "wb") as f:

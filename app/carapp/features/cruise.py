@@ -8,7 +8,7 @@ import tkinter as tk
 from datetime import datetime
 from dataclasses import asdict
 
-from carapp.config import save_config
+from carapp.config import save_preferences
 from carapp.core.cruise import CruisePolicy, CruiseRunner, CruiseSettings
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vendor_lidar import split_scan
@@ -234,7 +234,7 @@ class CruiseFeature(Feature):
             updated.pop("side_distance", None)
             self.ctx.cfg["cruise"] = updated
             try:
-                save_config(self.ctx.cfg)
+                save_preferences(self.ctx.cfg, ("cruise",))
             except OSError:
                 self.ctx.cfg["cruise"] = old
                 raise

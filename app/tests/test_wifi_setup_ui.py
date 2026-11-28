@@ -29,7 +29,7 @@ class WifiSetupUITests(unittest.TestCase):
         patch('carapp.features.wifi_setup.APP_DIR',str(Path(self.temp.name)/'app')).start()
         patch('carapp.features.wifi_setup.local_password',return_value='private-login').start()
         patch.object(tk.Toplevel,'grab_set').start()
-        self.save=patch('carapp.features.wifi_setup.save_config').start()
+        self.save=patch('carapp.features.wifi_setup.save_preferences').start()
         self.dialog=WifiSetupDialog(self.root,self.app,'new wifi')
         self.dialog.wifi_password.set('private-wifi')
 

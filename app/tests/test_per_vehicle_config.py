@@ -86,7 +86,7 @@ class ServoRoutingTests(unittest.TestCase):
             app = make_app(cfg=cfg, sessions=[make_session(ID_A, HOST_A, stream=False)])
             app.registry.set_active(ID_A)
             before = copy.deepcopy(cfg["servo"])
-            with patch("carapp.main.save_config"):
+            with patch("carapp.main.save_preferences"):
                 self.assertTrue(app.change_host(HOST_B, ID_B, "sta"))
             self.assertEqual(cfg["servo"], before, "切车不得改写全局云台参数")
 
@@ -215,7 +215,7 @@ class FrameHandlerSwapTests(unittest.TestCase):
         cameras = {s.id: s.camera for s in app.registry.all()}
         self.assertTrue(all(cameras.values()), "全部车模式下两路都应拉流")
 
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             self.assertTrue(app.change_host(HOST_B, ID_B, "sta"))
 
         for session in app.registry.all():

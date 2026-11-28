@@ -151,10 +151,21 @@ def plan_connection(cfg, host, profile_id=None, transport=None, sta_ssid=None):
 
 
 def apply_connection(cfg, plan):
-    """Apply a previously validated plan, preserving all unrelated settings."""
+    """Apply a previously validated plan, preserving all unrelated settings.
+
+    每种接入方式都把地址写回该车档案：否则用有线/热点改过地址后，下次从
+    下拉里选回这台车又会拿到旧地址。
+    """
     cfg.setdefault("car", {}).update(plan)
-    if plan["transport"] == "sta":
-        profile = get_profile(cfg, plan["profile_id"])
+    profile = get_profile(cfg, plan.get("profile_id")) if plan.get("profile_id") else None
+    if profile is None:
+        return cfg
+    transport = plan.get("transport")
+    if transport == "sta":
         profile["sta_host"] = plan["host"]
         profile["sta_ssid"] = plan["sta_ssid"]
+    elif transport == "wired":
+        profile["host"] = plan["host"]
+    elif transport == "wifi":
+        profile["wifi_host"] = plan["host"]
     return cfg

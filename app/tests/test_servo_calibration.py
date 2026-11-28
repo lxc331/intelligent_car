@@ -12,8 +12,8 @@ import tempfile
 import types
 import unittest
 
-from carapp.config import (CALIBRATIONS, DEFAULTS, apply_calibration, load_config,
-                           normalize_servo_config)
+from carapp.config import (CALIBRATIONS, DEFAULTS, apply_calibration, effective_config,
+                           load_config, normalize_servo_config)
 from carapp.core.teleop import TeleopController
 from carapp.features.base import AppContext
 from carapp.model.state import CarState
@@ -95,23 +95,33 @@ class LoadConfigTests(unittest.TestCase):
         self.addCleanup(os.unlink, path)
         return path
 
-    def test_settings_file_profile_selects_the_calibration(self):
+    def test_settings_file_profile_is_applied_per_vehicle_at_runtime(self):
         path = self.write({"car": {"profile_id": "HW-A0857935"}})
         cfg = load_config(path)
-        self.assertEqual(tuple(cfg["servo"]["limits"]["pitch"]), (1150, 2250))
-        self.assertEqual(cfg["servo"]["actions"]["look_forward"], 1500)
-        self.assertEqual(cfg["traffic_light"]["confirm_pitch"], 1720)
+        view = effective_config(cfg, "HW-A0857935")
+        self.assertEqual(tuple(view["servo"]["limits"]["pitch"]), (1150, 2250))
+        self.assertEqual(view["servo"]["actions"]["look_forward"], 1500)
+        self.assertEqual(view["traffic_light"]["confirm_pitch"], 1720)
 
-    def test_saved_old_car_two_values_are_replaced_by_the_calibration(self):
+    def test_saved_old_car_two_values_stay_in_global_until_per_vehicle_view(self):
+        """启动不再把某一台车的标定写进全局 cfg，只有按车取视图时才覆盖。
+
+        否则未知/手动地址的车会继承上一台车的限位，且任意一次保存都会把
+        这份「固化标定」写回 settings.json。
+        """
         path = self.write({"car": {"profile_id": "HW-A0857935"},
                            "servo": {"limits": {"pitch": [1150, 1800]},
                                      "actions": {"look_down": 1600}},
                            "traffic_light": {"confirm_pitch": 1380, "dip_pitch": 1600}})
         cfg = load_config(path)
-        self.assertEqual(tuple(cfg["servo"]["limits"]["pitch"]), (1150, 2250))
-        self.assertEqual(cfg["servo"]["actions"]["look_down"], 1300)
-        self.assertEqual(cfg["traffic_light"]["confirm_pitch"], 1720)
-        self.assertEqual(cfg["traffic_light"]["dip_pitch"], 1450)
+        self.assertEqual(tuple(cfg["servo"]["limits"]["pitch"]), (1150, 1800))
+        self.assertEqual(cfg["servo"]["actions"]["look_down"], 1600)
+        self.assertEqual(cfg["traffic_light"]["confirm_pitch"], 1380)
+        view = effective_config(cfg, "HW-A0857935")
+        self.assertEqual(tuple(view["servo"]["limits"]["pitch"]), (1150, 2250))
+        self.assertEqual(view["servo"]["actions"]["look_down"], 1300)
+        self.assertEqual(view["traffic_light"]["confirm_pitch"], 1720)
+        self.assertEqual(view["traffic_light"]["dip_pitch"], 1450)
 
     def test_calibration_table_only_lists_known_cars(self):
         self.assertEqual(set(CALIBRATIONS), {"HW-10CCA58E", "HW-A0857935"})

@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import ttk
 
-from carapp.config import APP_DIR, save_config
+from carapp.config import APP_DIR, save_preferences
 from carapp.core.credentials import local_password
 from carapp.core.map_data import MapModel
 from carapp.core.mapping_remote import MappingRemote
@@ -129,7 +129,7 @@ class MappingFeature(Feature):
     def _speed_changed(self, value):
         """Remember the mapping drive speed picked in the page's own controls."""
         self.ctx.cfg.setdefault("mapping", {})["speed"] = value
-        save_config(self.ctx.cfg)
+        save_preferences(self.ctx.cfg, ("mapping",))
         self.ctx.log("建图速度已保存：%.2f m/s" % value)
 
     def _notice(self, text, error=False):
@@ -241,7 +241,7 @@ class MappingFeature(Feature):
         self.ctx.cfg["mapping"] = dict(remote_dir=self.remote_dir.get().strip(), scope=scope,
                                        serialize=self.serialize.get())
         try:
-            save_config(self.ctx.cfg)
+            save_preferences(self.ctx.cfg, ("mapping",))
         except OSError as exc:
             self.ctx.cfg["mapping"] = old
             self.ctx.log("建图参数未写入配置：%s" % exc)

@@ -132,7 +132,7 @@ class SwitchStopsBeforeSwitchingTests(unittest.TestCase):
 
     def test_leftover_motion_does_not_block_switching(self):
         app, feature = self.build(stop_clears=True)
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             ok = app.change_host("192.168.167.136", "HW-A0857935", "sta")
         self.assertTrue(ok, "按键状态残留不应该让切车永久失败")
         self.assertEqual(app.registry.active_id, "HW-A0857935")
@@ -141,7 +141,7 @@ class SwitchStopsBeforeSwitchingTests(unittest.TestCase):
     def test_stuck_background_motion_no_longer_blocks_switch(self):
         # 旧车任务停不下来也不该阻塞切换（它们按 vehicle_id 继续跑）。
         app, feature = self.build(stop_clears=False)
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             ok = app.change_host("192.168.167.136", "HW-A0857935", "sta")
         self.assertTrue(ok)
         self.assertEqual(app.registry.active_id, "HW-A0857935")

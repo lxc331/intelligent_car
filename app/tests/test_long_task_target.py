@@ -116,7 +116,7 @@ class ParallelRoutingTests(unittest.TestCase):
         feature.motion_active = True
         feature.motion_vehicle_id = ID_A
         app.features = [feature]
-        with patch("carapp.main.save_config"):
+        with patch("carapp.main.save_preferences"):
             ok = app.change_host(HOST_B, ID_B, "sta")
         self.assertTrue(ok)
         self.assertEqual(app.registry.active_id, ID_B)

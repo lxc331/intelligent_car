@@ -74,7 +74,6 @@ class App:
                 self.cfg, profile_id, profile=profile, transport=transport, host=host),
             guard_factory=self._guard_for_profile)
         self._null_state = CarState()          # 没有任何会话时的只读占位
-        self._null_queue = queue.Queue(maxsize=1)
         self.cam_topic = None
         self.frame_listeners = []
         # 全局画面显示模式：active=只显示顶栏选中的车，all=所有已连接车辆同屏。
@@ -208,11 +207,6 @@ class App:
         active = self.registry.active
         return active.camera if active is not None else None
 
-    @property
-    def cam_q(self):
-        active = self.registry.active
-        return active.frames if active is not None else self._null_queue
-
     # ---------------- 画面帧分发 ----------------
     def add_frame_listener(self, cb):
         """接收"当前车"的帧（旧接口，单画面页面继续用）。"""
@@ -324,7 +318,7 @@ class App:
         self.video_mode = mode
         self.cfg.setdefault("camera", {})["show_mode"] = mode
         try:
-            save_config(self.cfg)
+            save_preferences(self.cfg, ("camera",))
         except Exception as exc:
             self.log("保存画面显示模式失败：%s" % exc)
         self._sync_streams()
@@ -590,7 +584,7 @@ class App:
         # 逐车标定**不再写回全局 cfg**：每台会话在工厂里已持有自己的 config
         # 视图，舵机限位、SSH 目标、身份校验都按 vehicle_id 取，切车不串参数。
         apply_connection(self.cfg, plan)
-        save_config(self.cfg)
+        save_preferences(self.cfg, ("car", "cars"))
         self.registry.set_active(session.id)
         # 给所有会话注册逐车实时回调（不只 active），并清掉幂等键强制重绑：
         # 点当前车重复切换时 key 不变会跳过 _wire_active。切车不清实时数据，

@@ -2,7 +2,7 @@
 import tkinter as tk
 
 from carapp.core.teleop import CONTROL_KEYS, TeleopController
-from carapp.config import save_config
+from carapp.config import save_preferences
 from carapp.features.base import Feature
 from carapp.ui import theme
 from carapp.ui.videoscreen import VehicleVideo
@@ -197,7 +197,7 @@ class RemoteFeature(Feature):
             return
         cfg["speed"] = value
         try:
-            save_config(self.ctx.cfg)
+            save_preferences(self.ctx.cfg, ("base",))
             self.ctx.log("遥控速度已保存：%.2f m/s" % value)
         except Exception:  # persistence must never break driving
             self.ctx.log("遥控速度已生效，但保存到配置失败")

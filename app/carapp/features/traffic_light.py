@@ -138,7 +138,13 @@ class TrafficLightControl:
     def guard_motion(self, publish):
         return self.controller.guard_motion(publish)
 
-    def guard_twist(self, vx, vy, wz, publish):
+    def guard_twist(self, vx, vy, wz, publish, vehicle_id=None):
+        """只对当前联锁车生效；别的车的指令原样放行。
+
+        否则 A 车后台巡航时，界面切到 B 车看到红灯会把 A 车一起刹停。
+        """
+        if vehicle_id and self.target and vehicle_id != self.target:
+            return publish(vx, vy, wz)
         return self.controller.guard_twist(vx, vy, wz, publish)
 
     def reset(self):

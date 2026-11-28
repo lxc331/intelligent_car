@@ -33,7 +33,7 @@ class STAAppTests(unittest.TestCase):
         self.app.cam_topic = '/image_raw'
 
     def test_three_modes_save_independent_endpoints(self):
-        with patch('carapp.main.save_config') as save:
+        with patch('carapp.main.save_preferences') as save:
             for mode, host in [('sta','192.168.137.192'),('wifi','192.168.149.1'),('wired','192.168.150.2')]:
                 self.assertTrue(self.app.change_host(host, 'HW-A0857935', mode))
                 self.assertEqual(self.cfg['car']['transport'], mode)
@@ -48,7 +48,7 @@ class STAAppTests(unittest.TestCase):
 
     def test_invalid_sta_has_no_session_side_effects(self):
         before = copy.deepcopy(self.cfg)
-        with patch('carapp.main.save_config') as save:
+        with patch('carapp.main.save_preferences') as save:
             self.assertFalse(self.app.change_host('http://wrong/path', 'HW-A0857935', 'sta'))
         self.assertEqual(self.cfg, before)
         self.feature.stop_all.assert_not_called()
@@ -59,7 +59,7 @@ class STAAppTests(unittest.TestCase):
     def test_public_motion_query_no_longer_blocks_switch(self):
         # 旧车后台任务仍占用底盘是正常状态，切车不再被全局互斥阻塞或拒绝。
         self.app.ctx.motion_in_use.return_value = True
-        with patch('carapp.main.save_config'):
+        with patch('carapp.main.save_preferences'):
             ok = self.app.change_host('192.168.137.192', 'HW-A0857935', 'sta')
         self.assertTrue(ok)
         self.assertEqual(self.app.registry.active_id, 'HW-A0857935')
@@ -69,7 +69,7 @@ class STAAppTests(unittest.TestCase):
 
     def test_switching_vehicle_moves_the_video_stream(self):
         # 只有当前显示的车拉流：切车后旧车必须立刻断流。
-        with patch('carapp.main.save_config'):
+        with patch('carapp.main.save_preferences'):
             self.assertTrue(self.app.change_host('192.168.167.118', 'HW-10CCA58E', 'sta'))
             first = self.app.registry.active
             self.assertTrue(first.streaming)
@@ -122,7 +122,7 @@ class STAAppTests(unittest.TestCase):
         self.app.change_host.assert_called_with('192.168.150.2', None, 'wired', sta_ssid=None)
 
     def test_switch_log_names_the_vehicle_profile(self):
-        with patch('carapp.main.save_config'):
+        with patch('carapp.main.save_preferences'):
             self.assertTrue(self.app.change_host('192.168.150.2', 'HW-A0857935', 'wired'))
         message = self.app.log.call_args.args[0]
         self.assertIn('2 号车', message)

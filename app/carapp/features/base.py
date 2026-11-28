@@ -285,7 +285,14 @@ class AppContext:
         control = getattr(self.app, "traffic_light", None)
         scene_guard = getattr(control, "guard_twist", None)
         if scene_guard:
-            return scene_guard(vx, vy, wz, lambda x, y, z: publish(command=(x, y, z)))
+            try:
+                return scene_guard(vx, vy, wz,
+                                   lambda x, y, z: publish(command=(x, y, z)),
+                                   vehicle_id)
+            except TypeError:
+                # 旧联锁实现没有 vehicle_id 参数。
+                return scene_guard(vx, vy, wz,
+                                   lambda x, y, z: publish(command=(x, y, z)))
         # Returning the actual zero-send result keeps a paused task alive;
         # it never reports a failed network send as a successful stop.
         return control.guard_motion(publish) if control else publish()

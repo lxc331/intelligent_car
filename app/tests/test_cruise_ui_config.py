@@ -113,7 +113,7 @@ class VendorCruiseWidgetTests(unittest.TestCase):
             feature.mode.set(mode)
             feature.detection_distance.set(".75")
             feature.speed.set(".09")
-            with patch("carapp.features.cruise.save_config"):
+            with patch("carapp.features.cruise.save_preferences"):
                 self.assertTrue(feature.apply_settings())
             expected = CruiseSettings(.75, .09, mode, 60., "G4")
             self.assertEqual(feature.runner.settings, expected)
@@ -130,7 +130,7 @@ class VendorCruiseWidgetTests(unittest.TestCase):
             self.assertEqual(feature.runner.settings, original)
             self.assertEqual(self.app.cfg["cruise"], original_cfg)
         feature.detection_distance.set(".9")
-        with patch("carapp.features.cruise.save_config", side_effect=OSError("disk unavailable")):
+        with patch("carapp.features.cruise.save_preferences", side_effect=OSError("disk unavailable")):
             self.assertFalse(feature.apply_settings())
         self.assertEqual(feature.runner.settings, original)
         self.assertEqual(self.app.cfg["cruise"], original_cfg)
@@ -150,7 +150,7 @@ class VendorCruiseWidgetTests(unittest.TestCase):
             feature.cam._last_frame = (0., b"frame", "jpeg")
             feature._notify(vid, "避障测试记录")
             feature.mode.set("follow")
-            with patch("carapp.features.cruise.save_config"), patch.object(feature.runner, "start") as start:
+            with patch("carapp.features.cruise.save_preferences"), patch.object(feature.runner, "start") as start:
                 feature._mode_changed()
             start.assert_not_called()
             self.assertFalse(feature.motion_active)
@@ -173,7 +173,7 @@ class VendorCruiseWidgetTests(unittest.TestCase):
     def test_guard_description_start_gate_and_vehicle_change_reset(self):
         feature = self.feature
         feature.mode.set("guard")
-        with patch("carapp.features.cruise.save_config"):
+        with patch("carapp.features.cruise.save_preferences"):
             feature._mode_changed()
         self.assertIn("只转向", feature.mode_help.cget("text"))
         feature.active = False
@@ -207,7 +207,7 @@ class VendorCruiseWidgetTests(unittest.TestCase):
         feature = self.feature
         self.app.cfg["cruise"].update(scan_angle=30., lidar_type="G4")
         feature.mode.set("follow")
-        with patch("carapp.features.cruise.save_config"):
+        with patch("carapp.features.cruise.save_preferences"):
             self.assertTrue(feature.apply_settings())
         message = dict(header=dict(frame_id="lidar_frame", stamp=dict(sec=101, nanosec=1)),
                        angle_min=0., angle_increment=math.tau/400, range_min=.1, range_max=10., ranges=[4.]*400)

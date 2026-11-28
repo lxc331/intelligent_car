@@ -11,7 +11,7 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, ttk
 
-from carapp.config import APP_DIR, avoid_settings, save_config
+from carapp.config import APP_DIR, avoid_settings, save_preferences
 from carapp.core.credentials import local_password
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.map_data import MapModel
@@ -542,7 +542,7 @@ class NavigationFeature(Feature):
             if not math.isfinite(speed) or not .02 <= speed <= .15:
                 raise ValueError("导航速度需在 0.02–0.15 m/s")
             self.ctx.cfg.setdefault("navigation", {})["speed"] = speed
-            save_config(self.ctx.cfg)
+            save_preferences(self.ctx.cfg, ("navigation",))
             upload = self.sandbox.project.upload() if self.sandbox.project else self.bundle.as_upload()
             self._start_record()
             if not self.session.submit("start", upload, speed=speed, avoid=avoid_settings(self.ctx.cfg)):
