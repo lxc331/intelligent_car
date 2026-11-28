@@ -89,6 +89,10 @@ class FakeCamera:
     def stop(self):
         self.stopped = True
 
+    def set_frame_handler(self, handler):
+        """与真实 CameraStream 一致：运行中替换处理器，不重建连接。"""
+        self.frame_handler = handler
+
     def stop_record(self):
         pass
 

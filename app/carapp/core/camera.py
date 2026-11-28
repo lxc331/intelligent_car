@@ -82,6 +82,15 @@ class CameraStream(threading.Thread):
         self.last_frame_at = 0.0
 
     # ---------- 统计 ----------
+    def set_frame_handler(self, handler):
+        """运行中替换帧处理器：只改“谁消费这一帧”，不重建视频连接。
+
+        红绿灯联锁按车切换 handler 时如果走重建，会让显示中的每一路画面
+        黑屏重连（“全部车”模式下尤其明显）。接收线程只读该属性，UI 线程
+        整体赋值在 CPython 下是原子的，不需要加锁。
+        """
+        self.frame_handler = handler
+
     def fps(self):
         dt = time.time() - self.t0
         return self.frames / dt if dt > 0 else 0.0

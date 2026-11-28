@@ -203,13 +203,22 @@ class VehicleSession:
                                     self.camera_mode, self.frames, **kwargs)
 
     def set_frame_handler(self, handler):
-        """挂画面帧处理器（红绿灯检测）。切换处理器时重建视频流。"""
+        """挂画面帧处理器（红绿灯检测）。
+
+        换处理器≠换视频连接：CameraStream 支持运行中替换，因此切车时给新
+        active 换 handler 不会让任何一路画面黑屏重连（“全部车”模式下尤其
+        明显）。只有不支持动态替换的旧相机实现才回退到 restart_camera。
+        """
         if handler is self.frame_handler:
             return False
         self.frame_handler = handler
-        if self.started and self.camera is not None:
-            return self.restart_camera()
-        return True
+        if self.camera is None:
+            return True
+        setter = getattr(self.camera, "set_frame_handler", None)
+        if callable(setter):
+            setter(handler)
+            return True
+        return self.restart_camera()
 
     # ------------------------------------------------------------ 画面按需拉流
     @property

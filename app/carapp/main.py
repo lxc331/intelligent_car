@@ -484,11 +484,20 @@ class App:
             control.reset()
 
     def _bind_interlock(self):
-        """红绿灯联锁只盯当前车的画面，避免两车帧混进同一个检测器。"""
+        """红绿灯联锁只盯当前车的画面，避免两车帧混进同一个检测器。
+
+        换 handler 走 CameraStream.set_frame_handler，不重建视频连接；否则每次
+        切车都会让显示中的画面黑屏重连，哪怕处于「全部车」模式。
+        """
         self.traffic_light.reset()
         active = self.registry.active
-        if active is not None:
-            active.set_frame_handler(self.traffic_light.frame_handler())
+        handler = self.traffic_light.frame_handler()
+        for session in self.registry.all():
+            if session is active:
+                session.set_frame_handler(handler)
+            elif session.frame_handler is not None:
+                # 非当前车的帧不再送进检测器：省 CPU，也避免旧车误触发联锁。
+                session.set_frame_handler(None)
 
     # ---------------- 主机切换 / 自动发现 ----------------
     def motion_holders(self):

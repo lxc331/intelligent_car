@@ -179,5 +179,50 @@ class VideoWallFactoryTests(unittest.TestCase):
             root.destroy()
 
 
+class FrameHandlerSwapTests(unittest.TestCase):
+    """换红绿灯帧处理器不得重建视频连接（切车时每一路画面会黑屏重连）。"""
+
+    def test_session_swap_keeps_the_same_camera(self):
+        session = make_session(ID_A, HOST_A)          # stream=True，已持有租约
+        camera = session.camera
+        self.assertIsNotNone(camera)
+        handler = (lambda *a, **k: None)
+        self.assertTrue(session.set_frame_handler(handler))
+        self.assertIs(session.camera, camera, "换 handler 不该重建 CameraStream")
+        self.assertIs(camera.frame_handler, handler)
+
+    def test_all_mode_switch_does_not_restart_any_stream(self):
+        from app_support import FakeInterlock
+
+        class FreshHandlerInterlock(FakeInterlock):
+            """模拟真实 TrafficLightController：每次返回新的闭包对象。"""
+
+            def frame_handler(self):
+                return lambda *a, **k: None
+
+        app = make_app(cfg=copy.deepcopy(DEFAULTS), sessions=[
+            make_session(ID_A, HOST_A, stream=False),
+            make_session(ID_B, HOST_B, stream=False)])
+        for session in app.registry.all():
+            session.bridge.on_status(True, "ws")
+        app.registry.set_active(ID_A)
+        app.video_mode = "all"
+        app.traffic_light = FreshHandlerInterlock()
+        app._sync_streams()
+        cameras = {s.id: s.camera for s in app.registry.all()}
+        self.assertTrue(all(cameras.values()), "全部车模式下两路都应拉流")
+
+        with patch("carapp.main.save_config"):
+            self.assertTrue(app.change_host(HOST_B, ID_B, "sta"))
+
+        for session in app.registry.all():
+            self.assertIs(session.camera, cameras[session.id],
+                          "全部车模式下切车不该重建任何一路视频流")
+            self.assertTrue(session.camera.started)
+        car_a, car_b = app.registry.get(ID_A), app.registry.get(ID_B)
+        self.assertIsNone(car_a.camera.frame_handler, "非当前车不再做红绿灯检测")
+        self.assertIs(car_b.camera.frame_handler, car_b.frame_handler)
+
+
 if __name__ == '__main__':
     unittest.main()
