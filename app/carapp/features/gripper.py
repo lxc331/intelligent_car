@@ -16,15 +16,40 @@
 import threading
 import time
 import tkinter as tk
-import types
 
 from carapp.config import save_preferences
 from carapp.core.motion_target import capture_target, target_is_current
+from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.ui import theme
 from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.speedpicker import SpeedPicker
 from carapp.features.tracking_pick import TrackingPickControls
+
+
+class GripperTask(VehicleTask):
+    """一台车的夹取动作状态：点动/序列/中止标志与当前运动线程。"""
+
+    def __init__(self, feature, vehicle_id):
+        self.feature = feature
+        self.ctx = feature.ctx
+        self.vehicle_id = vehicle_id
+        self.busy = False          # 舵机动作 / 序列占用中
+        self.abort = False         # 序列中断标志
+        self.jog_evt = None        # 当前点动线程停止事件
+        self.thread = None         # 当前运动线程
+        self.target = ""           # 运动线程锁定的控制目标
+
+    def active(self):
+        return bool(self.busy or self.target
+                    or (self.thread and self.thread.is_alive()))
+
+    def stop(self):
+        self.abort = True
+        feature = self.feature
+        if feature.tracking:
+            feature.tracking.cancel(self.vehicle_id)
+        feature.stop_wheels(self.vehicle_id)
 
 
 class GripperFeature(Feature):
@@ -40,7 +65,7 @@ class GripperFeature(Feature):
         # 每台车一份动作状态：busy / abort / jog_evt / thread / target。
         # 旧实现是页面级单例：1 号车在执行动作时切到 2 号车，2 号车的手动
         # 移动会被 _busy 挡住，「中止」也只停 1 号车。
-        self._tasks = {}
+        self._gripper = self.tasks("gripper", lambda vid: GripperTask(self, vid))
         self.tracking = None
         self._layout_timer = None
         self._layout_closed = False
@@ -48,16 +73,12 @@ class GripperFeature(Feature):
 
     # ---------- 按车的动作状态 ----------
     def _task_for(self, vehicle_id=None):
-        tasks = getattr(self, "_tasks", None)
-        if tasks is None:
-            tasks = self._tasks = {}
-        vid = vehicle_id or getattr(self.ctx, "active_vehicle_id", "") or ""
-        task = tasks.get(vid)
-        if task is None:
-            task = types.SimpleNamespace(busy=False, abort=False, jog_evt=None,
-                                         thread=None, target="")
-            tasks[vid] = task
-        return task
+        """按车取动作状态；registry 在首次使用时创建。"""
+        registry = getattr(self, "_gripper", None)
+        if registry is None:
+            registry = self._gripper = self.tasks(
+                "gripper", lambda vid: GripperTask(self, vid))
+        return registry.get(vehicle_id)
 
     @property
     def _busy(self):
@@ -98,16 +119,6 @@ class GripperFeature(Feature):
     @_motion_target.setter
     def _motion_target(self, value):
         self._task_for().target = value or ""
-
-    @property
-    def motion_active(self):
-        return bool(self.motion_vehicle_ids)
-
-    @property
-    def motion_vehicle_ids(self):
-        """所有正在动作的车；同一页面可以同时操作多台。"""
-        return {vid for vid, task in list(self._tasks.items())
-                if task.busy or (task.thread and task.thread.is_alive()) or task.target}
 
     @property
     def motion_vehicle_id(self):
@@ -617,25 +628,6 @@ class GripperFeature(Feature):
                              for k, v in targets.items() if k in self.names)
             self.lbl_now.config(text="当前目标：" + (text or "--"))
         self.cam.on_tick(st)
-
-    def stop_current(self, vehicle_id=None):
-        """只停当前车的动作；其它车的任务继续。"""
-        vid = vehicle_id or getattr(self.ctx, "active_vehicle_id", "") or ""
-        self._task_for(vid).abort = True
-        if self.tracking:
-            self.tracking.cancel(vid)
-        self.stop_wheels(vid)
-        self.ctx.log("已停止：车轮归零")
-
-    def stop_all(self):
-        """停所有车的动作；顶部「停止全部」与关闭程序时使用。"""
-        for vid in list(self._tasks):
-            self._task_for(vid).abort = True
-        if self.tracking:
-            self.tracking.cancel()
-        for vid in list(self._tasks):
-            self.stop_wheels(vid)
-        self.ctx.log("已停止：车轮归零")
 
     def on_deactivate(self):
         if self.motion_active:

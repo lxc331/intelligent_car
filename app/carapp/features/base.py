@@ -340,17 +340,20 @@ class Feature:
 
         ``factory(vehicle_id)`` 返回该车的任务实例（``active()`` / ``stop()``）。
         """
-        registry = self._task_registries.get(key)
+        registries = getattr(self, "_task_registries", None)
+        if registries is None:
+            registries = self._task_registries = {}
+        registry = registries.get(key)
         if registry is None:
             registry = VehicleTaskRegistry(factory, key=key)
-            self._task_registries[key] = registry
+            registries[key] = registry
         return registry
 
     @property
     def motion_vehicle_ids(self):
         """所有 registry 里正在占用的车；子类可覆盖。"""
         ids = set()
-        for registry in self._task_registries.values():
+        for registry in (getattr(self, "_task_registries", None) or {}).values():
             ids |= registry.ids(active_only=True)
         return ids
 
@@ -363,12 +366,12 @@ class Feature:
         """只停当前被控车（或指定车）的任务。"""
         vid = (vehicle_id if vehicle_id is not None
                else getattr(self.ctx, "active_vehicle_id", None))
-        for registry in self._task_registries.values():
+        for registry in (getattr(self, "_task_registries", None) or {}).values():
             registry.stop(vid)
 
     def stop_all(self):
         """停所有车的任务；顶部「停止全部」与关闭程序时使用。"""
-        for registry in self._task_registries.values():
+        for registry in (getattr(self, "_task_registries", None) or {}).values():
             registry.stop_all()
 
     @property

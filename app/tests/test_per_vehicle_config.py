@@ -313,7 +313,7 @@ class GripperPerVehicleTests(unittest.TestCase):
     def make_feature(app):
         feature = GripperFeature.__new__(GripperFeature)
         feature.ctx = app.ctx
-        feature._tasks = {}
+        feature._task_registries = {}
         feature.tracking = None
         return feature
 
