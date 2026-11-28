@@ -313,6 +313,14 @@ class NavigationMapDrawingTests(unittest.TestCase):
         for tag in ("nav_drawn", "nav_fitted", "nav_snapped"):
             self.assertFalse(self.panel.canvas.find_withtag(tag))
 
+    def test_pan_bindings_are_removed_but_zoom_and_drawing_remain(self):
+        for sequence in ("<ButtonPress-2>", "<B2-Motion>", "<ButtonRelease-2>",
+                         "<ButtonPress-3>", "<B3-Motion>", "<ButtonRelease-3>"):
+            self.assertEqual(self.panel.canvas.bind(sequence), "",
+                             '平移绑定应已移除：%s' % sequence)
+        self.assertTrue(self.panel.canvas.bind("<MouseWheel>"), '滚轮缩放应保留')
+        self.assertTrue(self.panel.canvas.bind("<ButtonPress-1>"), '左键绘制应保留')
+
 
 if __name__ == "__main__":
     unittest.main()

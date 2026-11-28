@@ -393,9 +393,6 @@ class NavigationFeature(Feature):
                              bg=theme.PANEL, fg=theme.ACCENT, font=theme.FONT_SMALL)
         self.peer.pack(side="left", padx=4)
         self.mode = tk.StringVar(value="draw")
-        row = tk.Frame(panel, bg=theme.PANEL)
-        row.pack(fill="x", pady=2)
-        self._button(row, "结束导航服务", self.finish)
         # 运动相关控件单独一行：绘制按钮再多，也不会把「开始导航」挤出窗口。
         actions = tk.Frame(panel, bg=theme.PANEL)
         actions.pack(fill="x", pady=(2, 0))
@@ -409,7 +406,7 @@ class NavigationFeature(Feature):
         self._button(actions, "■ 停止导航", self.stop_all, theme.ERR)
         self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
                  "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶，"
-                 "点「重绘路径」清除后重画。右键拖动平移，滚轮缩放。"
+                 "点「重绘路径」清除后重画。滚轮可缩放。"
                  "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")

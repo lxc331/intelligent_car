@@ -579,7 +579,8 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertIn("修改配置", titles)
         self.assertIn("启用导航", titles)
         for hidden in ("导入地图（YAML）", "导入沙盘工程", "配准 / 新建工程",
-                       "连接 / 检查", "启动导航定位", "导入路网（YAML）", "路网标注器…"):
+                       "连接 / 检查", "启动导航定位", "导入路网（YAML）", "路网标注器…",
+                       "结束导航服务"):
             self.assertNotIn(hidden, titles)
         dialog_titles = self._buttons(dialog)
         self.assertIn("浏览…", dialog_titles)
