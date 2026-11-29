@@ -429,12 +429,6 @@ class NavigationFeature(Feature):
         self.password = tk.StringVar(value=local_password())
         self.project_path = tk.StringVar(value=startup.get("project_path") or "")
         self.map_path = tk.StringVar(value=startup.get("map_path") or "")
-        # 两条路径都保留在配置里，同一时刻只加载「当前生效」那一项：改哪一项
-        # 就把队尾挪到哪一项，两项都改则按修改先后排队、最后改的生效。
-        self.load_source = tk.StringVar(value=self._startup_source(startup))
-        self._path_edits = []
-        self.project_path.trace_add("write", lambda *_: self._note_path_edit("project"))
-        self.map_path.trace_add("write", lambda *_: self._note_path_edit("map"))
         self.auto_start_enabled = tk.BooleanVar(value=bool(startup.get("enabled", False)))
         self._auto = dict(stage="idle", vehicle_id=None, since=0.)
         self._pending_after_stop = None
@@ -474,27 +468,9 @@ class NavigationFeature(Feature):
         path = Path(value)
         return str(path if path.is_absolute() else Path(APP_DIR) / path)
 
-    SOURCE_LABELS = {"project": "沙盘工程", "map": "地图 YAML"}
-
-    @staticmethod
-    def _startup_source(startup):
-        """队列队尾（当前生效项）：显式 source 优先，旧配置沿用工程优先。"""
-        source = str(startup.get("source") or "").strip()
-        if source in NavigationFeature.SOURCE_LABELS:
-            return source
-        if str(startup.get("project_path") or "").strip():
-            return "project"
-        if str(startup.get("map_path") or "").strip():
-            return "map"
-        return "project"
-
-    def _note_path_edit(self, name):
-        """记住两项路径的编辑先后，保存时用它排队（队尾生效）。"""
-        edits = self.__dict__.setdefault("_path_edits", [])
-        if edits[-1:] == [name]:
-            return
-        edits.append(name)
-        del edits[:-4]
+    # 载入顺序固定：地图是底图，也是「配准 / 新建工程」的实测定位图来源；
+    # 工程在它之上带路网与工程底图。两项都配置时按这个顺序依次执行。
+    LOAD_LABELS = {"map": "地图 YAML", "project": "沙盘工程"}
 
     def _config_hint(self, text, error=False):
         """弹框内的即时反馈；弹框挡住主界面状态栏，不能只写 _notice。"""
@@ -505,46 +481,20 @@ class NavigationFeature(Feature):
     def _save_startup_config(self, silent=False):
         cfg = self.ctx.cfg
         nav = cfg.setdefault("navigation", {})
-        saved = dict(nav.get("startup") or {})
         project = self.project_path.get().strip()
         map_file = self.map_path.get().strip()
-        paths = {"project": project, "map": map_file}
-        changed = {name: value != str(saved.get(name + "_path") or "").strip()
-                   for name, value in paths.items()}
-        # 自动链路的 load 阶段只有一项能真正载入（工程自带底图与路网，地图
-        # 只带底图），所以两项不是「叠加设置」而是「两个候选来源」。这里按
-        # 队列处理：本次改动过的项依次入队，队尾生效；另一项照样留在配置里
-        # 备用，不再为了切一次地图就把工程路径清掉。
-        queue = [name for name in self.__dict__.get("_path_edits", ()) if changed[name]]
-        for name in ("project", "map"):
-            if changed[name] and name not in queue:
-                queue.append(name)
-        queue = list(dict.fromkeys(queue))
-        source = queue[-1] if queue else (self.load_source.get() or "").strip()
-        if source not in self.SOURCE_LABELS:
-            source = self._startup_source(paths)
-        # 队尾指向空路径时退回另一项，避免存出一个载入不了的配置。
-        fallback = "map" if source == "project" else "project"
-        if not paths[source] and paths[fallback]:
-            source = fallback
-            fallback = "map" if source == "project" else "project"
-        label = self.SOURCE_LABELS
-        message = []
-        if len(queue) > 1:
-            message.append("两项都已排队：%s → %s" % (label[queue[0]], label[queue[-1]]))
-        message.append("当前生效：%s" % label[source])
-        if paths[fallback]:
-            message.append("%s 路径保留备用" % label[fallback])
-        message = "；".join(message) + "。"
+        # 两项都保留、都生效：先地图（底图 + 配准的实测定位图来源），后工程
+        # （路网 + 工程底图）。保存不再清空、也不再拒绝——那只会让用户为了
+        # 切一次地图丢掉另一项配置。
         nav["startup"] = dict(enabled=bool(self.auto_start_enabled.get()),
                               project_path=project,
                               map_path=map_file,
-                              source=source,
                               username=self.username.get().strip() or "pi")
         save_preferences(cfg, ("navigation",))
-        self.load_source.set(source)
-        self.__dict__["_path_edits"] = []
-        self._config_hint("已保存，" + message)
+        steps = [self.LOAD_LABELS[name]
+                 for name, path in (("map", map_file), ("project", project)) if path]
+        message = ("已保存：将依次载入 %s。" % " → ".join(steps)) if steps else "已保存：未指定地图或工程。"
+        self._config_hint(message)
         # 保存即生效：直接把队列送进自动链路，不再需要额外的「载入」步骤。
         self._restart_auto_start("配置变更")
         if not silent and not self._busy():
@@ -568,41 +518,31 @@ class NavigationFeature(Feature):
             box.pack(fill="x", pady=4)
             return box
 
-        def path_row(box, label, variable, title, filetypes, name):
+        def path_row(box, label, variable, title, filetypes):
             line = tk.Frame(box, bg=theme.PANEL)
             line.pack(fill="x", pady=2)
             tk.Label(line, text=label, width=10, anchor="w", bg=theme.PANEL,
                      fg=theme.TEXT_DIM, font=theme.FONT_SMALL).pack(side="left")
-            tk.Entry(line, textvariable=variable, width=40, bg=theme.PANEL_2, fg=theme.TEXT,
+            tk.Entry(line, textvariable=variable, width=42, bg=theme.PANEL_2, fg=theme.TEXT,
                      insertbackground=theme.TEXT, relief="flat").pack(side="left", padx=3)
-            tk.Radiobutton(line, text="当前生效", variable=self.load_source, value=name,
-                           command=lambda: self._config_hint(
-                               "已把%s设为当前生效，保存后立即切换。" % label),
-                           bg=theme.PANEL, fg=theme.TEXT_DIM, selectcolor=theme.PANEL_2,
-                           activebackground=theme.PANEL, activeforeground=theme.TEXT,
-                           font=theme.FONT_SMALL, bd=0,
-                           highlightthickness=0).pack(side="left", padx=(0, 4))
 
             def browse():
                 chosen = filedialog.askopenfilename(parent=dialog, title=title,
                     initialdir=str(Path(APP_DIR) / "savedMap"), filetypes=filetypes)
                 if chosen:
                     variable.set(chosen)
-                    # 选完立刻把队尾挪到这一项：现场的「换了地图还是旧图」
-                    # 就出在选了却没生效上。另一项保留在配置里，不清空。
-                    self.load_source.set(name)
-                    self._config_hint("已选择%s并设为当前生效；另一项路径保留备用。" % label)
+                    self._config_hint("已选择%s；保存后会按「地图 → 工程」的顺序载入。" % label)
 
             self._button(line, "浏览…", browse)
 
         cfg_box = section("启动配置（保存后立即生效）")
-        path_row(cfg_box, "沙盘工程", self.project_path, "选择沙盘工程 sandbox.json",
-                 [("沙盘工程", "sandbox.json")], "project")
         path_row(cfg_box, "地图 YAML", self.map_path, "选择已保存的地图 YAML",
-                 [("ROS 地图", "*.yaml *.yml")], "map")
-        tk.Label(cfg_box, text="两项路径可以都保留，但同一时刻只加载「当前生效」那一项："
-                              "改哪一项就自动切到哪一项；两项都改则按修改先后排队、最后改的生效；"
-                              "另一项留在配置里备用，切换时不用重新浏览。",
+                 [("ROS 地图", "*.yaml *.yml")])
+        path_row(cfg_box, "沙盘工程", self.project_path, "选择沙盘工程 sandbox.json",
+                 [("沙盘工程", "sandbox.json")])
+        tk.Label(cfg_box, text="两项可以同时配置，按「先地图、后工程」依次载入：地图是底图，也是"
+                              "「配准 / 新建工程」的实测定位图；工程在它之上带路网与工程底图。"
+                              "只配一项就只用那一项；工程载入失败时地图仍然保留。",
                  anchor="w", justify="left", bg=theme.PANEL, fg=theme.TEXT_DIM,
                  font=theme.FONT_SMALL, wraplength=560).pack(fill="x", pady=(2, 0))
         line = tk.Frame(cfg_box, bg=theme.PANEL)
@@ -666,17 +606,11 @@ class NavigationFeature(Feature):
             dialog = self.config_dialog
         dialog.deiconify()
         dialog.lift()
-        # 两项都有值时把「真正会加载的那一项」摆出来；旧配置没有 source
-        # 字段时按工程优先推断，和自动链路保持一致。
+        # 两项都填时把真正会执行的顺序说清楚：地图先、工程后。
         project = self.project_path.get().strip()
         map_file = self.map_path.get().strip()
         if project and map_file:
-            source = (self.load_source.get() or "").strip()
-            if source not in self.SOURCE_LABELS:
-                source = self._startup_source(dict(project_path=project, map_path=map_file))
-                self.load_source.set(source)
-            self._config_hint("两项路径都已保留；当前生效：%s。"
-                              "要切换就点另一行的「当前生效」再保存。" % self.SOURCE_LABELS[source])
+            self._config_hint("两项都已配置：保存后先载入地图 YAML，再载入沙盘工程（工程最后生效）。")
 
     def _close_config_dialog(self):
         dialog = self.__dict__.get("config_dialog")
@@ -858,37 +792,55 @@ class NavigationFeature(Feature):
         if stage == "load":
             project = self._resolve_path(cfg.get("project_path"))
             map_path = self._resolve_path(cfg.get("map_path"))
-            paths = {"project": project, "map": map_path}
-            source = self._startup_source(cfg)
-            # 队列只应用队尾那一项；另一项仅在队尾不可用时回退，避免
-            # 「保存成功却什么都没加载」再次变成静默失败。
-            order = [source] + [name for name in ("project", "map") if name != source]
-            for name in order:
-                path = paths[name]
-                if not path or not os.path.exists(path):
-                    continue
-                if name != source:
-                    self._notice("「%s」不可用，已回退到「%s」：%s" % (
-                        self.SOURCE_LABELS[source], self.SOURCE_LABELS[name], path))
-                if name == "project":
-                    self.sandbox.import_project(path)
+            # 原始流程就是「先导入地图、再导入工程」：地图是底图，也是配准
+            # 时的实测定位图；工程在它之上带路网。两项都配了就依次执行，
+            # 工程载入失败也还能留下地图，不至于什么都没加载。
+            pending = [(name, path) for name, path in
+                       (("map", map_path), ("project", project))
+                       if path and os.path.exists(path)]
+            if not pending:
+                auto["stage"] = "failed"
+                missing = [path for path in (map_path, project) if path]
+                if missing:
+                    self._notice("自动启动已跳过：配置的路径不存在（%s）。"
+                                 "请在「修改配置」重新选择。" % "；".join(missing), True)
                 else:
-                    self.import_map(path)
-                auto["stage"] = "wait_load"
+                    self._notice("自动启动已跳过：没有配置地图 YAML 或沙盘工程，"
+                                 "请在「修改配置」里选择。", True)
                 return
-            auto["stage"] = "failed"
-            if not project and not map_path:
-                self._notice("自动启动已跳过：没有配置沙盘工程或地图 YAML，"
-                             "请在「修改配置」里选择一个。", True)
-                return
-            missing = project or map_path
-            what = self.SOURCE_LABELS["project"] if project else self.SOURCE_LABELS["map"]
-            self._notice("自动启动已跳过：%s不存在（%s）。请在「修改配置」重新选择。"
-                         % (what, missing or "未配置"), True)
+            auto["pending"] = pending
+            auto["loaded"] = []
+            auto["skipped"] = []
+            auto["stage"] = "wait_load"
+            self._auto_load_next(auto)
             return
         if stage == "wait_load":
-            if self._loading or self.sandbox.busy or self.bundle is None:
+            waiting = auto.get("waiting")
+            if waiting:
+                busy = self._loading if waiting == "map" else self.sandbox.busy
+                if busy:
+                    return
+                # 载入成功一定会换成一个新对象；失败则原样不动。用对象身份
+                # 判断，既不用额外加标志位，也不会把上一项的残留当成本项成功。
+                before = auto.pop("before", None)
+                now = self.bundle if waiting == "map" else self.sandbox.project
+                if now is not None and now is not before:
+                    auto["loaded"].append(waiting)
+                else:
+                    auto["skipped"].append(waiting)
+                auto["waiting"] = None
+            if auto.get("pending"):
+                self._auto_load_next(auto)
                 return
+            if not auto.get("loaded"):
+                auto["stage"] = "failed"
+                self._notice("自动启动已跳过：地图和工程都没有载入成功，请检查路径与文件。", True)
+                return
+            skipped = auto.get("skipped") or []
+            if skipped:
+                detail = "、".join(self.LOAD_LABELS[name] for name in skipped)
+                tail = "；没有工程时只能查看地图，不能沿路网发车。" if "project" in skipped else "。"
+                self._notice("自动启动：%s 未载入成功，已跳过%s" % (detail, tail))
             self.connect()
             if self.session is not None:
                 auto["stage"] = "wait_connect"
@@ -900,7 +852,21 @@ class NavigationFeature(Feature):
                 return
             self.start()
             auto["stage"] = "done"
-            self._notice("启动配置已完成：载入工程 → 连接 / 检查 → 启动导航定位。")
+            self._notice("启动配置已完成：载入地图 → 载入工程 → 连接 / 检查 → 启动导航定位。")
+
+    def _auto_load_next(self, auto):
+        """按队列起下一项：地图先、工程后；两者都是异步载入。"""
+        pending = auto.get("pending") or []
+        if not pending:
+            return False
+        name, path = pending.pop(0)
+        auto["waiting"] = name
+        auto["before"] = self.bundle if name == "map" else self.sandbox.project
+        if name == "map":
+            self.import_map(path)
+        else:
+            self.sandbox.import_project(path)
+        return True
 
     @staticmethod
     def _button(parent, text, command, color=None):
