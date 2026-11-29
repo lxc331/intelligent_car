@@ -651,27 +651,79 @@ class NavigationFeature(Feature):
     # -- 首次打开导航页的自动链路 -------------------------------------------
     AUTO_TIMEOUT = 30.
 
-    def _restart_auto_start(self, reason="启动流程"):
-        """「启用导航」：服务未启用只启动；已启用则完整重启。
-
-        重启顺序：停止导航 → 清空地图绘制 → 结束导航服务 → 加载配置 → 启用导航。
-        加载配置与启用由自动状态机的 load → wait_load → wait_connect 完成后执行。
-        """
+    def _reset_for_fresh_start(self):
+        """清掉上一次导航/绘制留下的一切状态，等同首次打开本页。"""
+        self._clear_route()
         self._clear_error()
+        # 丢弃未消费的异步结果与延迟操作，避免重启后旧线/旧工程又回来。
+        self._load_generation += 1
+        self._loading = False
+        while True:
+            try:
+                self._loads.get_nowait()
+            except queue.Empty:
+                break
+        self.__dict__["_pending_after_stop"] = None
+        job = self.__dict__.get("_speed_job")
+        if job:
+            try:
+                self.ctx.root.after_cancel(job)
+            except (tk.TclError, AttributeError):
+                pass
+            self.__dict__["_speed_job"] = None
+        # 人工路网编辑态与临时点选模式一并退出。
+        self.editor = None
+        self._edit_selected = None
+        if hasattr(self, "mode") and self.mode.get() != "draw":
+            self.mode.set("draw")
+            self._mode_changed()
+        # 会话级缓存与定位显示复位；不保留上次的定位种子。
+        self.engaged = False
+        self._stop_requested = False
+        self._motion_target = ""
+        self._was_connected = False
+        self._navigate_after_plan = None
+        self._planned_goal = None
+        self._last_goal_state = ""
+        self._last_frame = None
+        self._reported_paths.clear()
+        self._reset_pose()          # 同时清掉 model 里的 pose / trajectory
+        self.monitor.reset()
+        # 沙盘绕行/路线记录与独立配准窗口；工程本身在 load 阶段重新载入。
+        sandbox = self.sandbox
+        sandbox.route = None
+        sandbox._blocked.clear()
+        sandbox.policy.reset()
+        dialog = getattr(sandbox, "dialog", None)
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            except (tk.TclError, AttributeError):
+                pass
+            sandbox.dialog = None
+
+    def _restart_auto_start(self, reason="启动流程"):
+        """「启用导航」：无论服务是否已启用，先回到首次打开页面的干净状态。
+
+        服务已启用时额外执行停止导航与结束导航服务；随后统一走
+        加载配置 → 启用导航（状态机 load → wait_load → wait_connect → start）。
+        """
         remote = self.session.snapshot() if self.session else {}
         running = bool(remote.get("running") or remote.get("busy"))
         if running:
-            # 车正在导航也不拒绝：重启流程自己负责先停运动再结束服务。
+            # 车正在导航也不拒绝：重启流程自己负责先停运动。
             self._stop_vehicle()
-            self._clear_route()
+        self._reset_for_fresh_start()
+        if running:
             self.finish()
         self._auto = dict(stage="stopping" if running else "load",
                           vehicle_id=self.ctx.active_vehicle_id,
                           since=time.monotonic())
         self._notice("已重新执行%s：%s" % (
             reason,
-            "停止导航 → 清空绘制 → 结束服务 → 重载配置 → 启动" if running
-            else "直接载入配置并启动"))
+            "停止导航 → 清空全部状态 → 结束服务 → 重载配置 → 启动" if running
+            else "清空全部状态 → 载入配置并启动"))
 
     def _auto_start_step(self):
         auto = self.__dict__.get("_auto")

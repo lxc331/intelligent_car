@@ -767,14 +767,14 @@ class NavigationStartupTests(unittest.TestCase):
     def test_enable_button_only_starts_when_service_is_off(self):
         self.feature.session = Session()
         self.feature.session.state.update(running=False, busy=False)
+        self.feature.drawn_line = ((0., 0.), (.3, 0.))
         with patch.object(self.feature, "_stop_vehicle") as stop, \
-                patch.object(self.feature, "finish") as finish, \
-                patch.object(self.feature, "_clear_route") as clear:
+                patch.object(self.feature, "finish") as finish:
             self.feature.btn_enable.invoke()
             stop.assert_not_called()
             finish.assert_not_called()
-            clear.assert_not_called()
         self.assertEqual(self.feature._auto["stage"], "load")
+        self.assertEqual(self.feature.drawn_line, (), '服务没启用也要清空旧状态')
 
     def test_enable_button_restarts_full_chain_when_service_is_on(self):
         self.feature.session = Session()
@@ -800,6 +800,47 @@ class NavigationStartupTests(unittest.TestCase):
             self.feature.btn_enable.invoke()
             stop.assert_called_once()
         self.assertEqual(self.feature._auto["stage"], "stopping")
+
+    def test_fresh_start_clears_every_leftover_state(self):
+        """点「启用导航」= 首次打开页面：上次会话的任何状态都不保留。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(running=False, busy=False)
+        self.feature.drawn_line = ((0., 0.), (.3, 0.))
+        self.feature.engaged = True
+        self.feature._last_goal_state = "succeeded"
+        self.feature._last_frame = object()
+        self.feature._reported_paths.add("old-path")
+        self.feature._navigate_after_plan = (.1, .1, 0.)
+        self.feature._motion_target = "old-vehicle"
+        self.feature._was_connected = True
+        self.feature.editor = object()
+        self.feature.mode.set("network")
+        self.feature._pending_after_stop = lambda: None
+        self.feature._loads.put((1, None, None))
+        self.feature.sandbox._blocked.add((1, 2))
+        self.feature.sandbox.route = object()
+        self.feature._notice("旧错误", True)
+        self.feature._reset_for_fresh_start()
+        self.assertEqual(self.feature.drawn_line, ())
+        self.assertEqual(self.feature.fitted_path, ())
+        self.assertIsNone(self.feature.start_pose, '不保留上次的定位种子')
+        self.assertIsNone(self.feature.goal)
+        self.assertFalse(self.feature.engaged)
+        self.assertFalse(self.feature._stop_requested)
+        self.assertIsNone(self.feature._navigate_after_plan)
+        self.assertEqual(self.feature._motion_target, "")
+        self.assertFalse(self.feature._was_connected)
+        self.assertEqual(self.feature._last_goal_state, "")
+        self.assertIsNone(self.feature._last_frame)
+        self.assertFalse(self.feature._reported_paths)
+        self.assertIsNone(self.feature.editor)
+        self.assertEqual(self.feature.mode.get(), "draw")
+        self.assertIsNone(self.feature.__dict__.get("_pending_after_stop"))
+        self.assertTrue(self.feature._loads.empty())
+        self.assertFalse(self.feature.sandbox._blocked)
+        self.assertIsNone(self.feature.sandbox.route)
+        self.assertEqual(self.feature._last_error, "")
+        self.assertEqual(self.feature.map_panel.initial, None)
 
     def test_auto_chain_loads_project_then_connects_then_starts(self):
         self.feature.bundle = types.SimpleNamespace()
