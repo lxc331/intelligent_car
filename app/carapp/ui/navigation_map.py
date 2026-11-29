@@ -270,8 +270,13 @@ class NavigationMapPanel(MapPanel):
         self._selection_error = ""
         self._render_key = None
         for tag in ("nav_drawn", "nav_fitted", "nav_snapped", "nav_path",
-                    "nav_goal", "nav_start", "nav_initial", "nav_draw", "nav_select"):
+                    "nav_goal", "nav_start", "nav_initial", "nav_draw",
+                    "nav_select", "nav_route", "nav_network"):
             self.canvas.delete(tag)
+        # 路网底图与高亮共用 nav_network；删完立即按空 route 重画底图，
+        # 既不残留青色高亮线，也不让底图出现一帧空白。
+        if self._grid and self.network is not None:
+            self._draw_network(self._geometry())
 
     def _stroke(self, points, color, width, tag, geometry):
         if len(points) < 2:
@@ -302,7 +307,8 @@ class NavigationMapPanel(MapPanel):
         for source, target in route:
             if source in points and target in points:
                 self.canvas.create_line(*points[source], *points[target],
-                                        fill=theme.ACCENT, width=3, tags="nav_network")
+                                        fill=theme.ACCENT, width=3,
+                                        tags=("nav_network", "nav_route"))
         on_route = set(self.route)
         for node in network:
             x, y = points[node.id]
@@ -323,7 +329,7 @@ class NavigationMapPanel(MapPanel):
             visible = dict(snapshot, pose=None, trajectory=())
         super()._draw(visible)
         self.canvas.delete("nav_path", "nav_goal", "nav_initial", "nav_select",
-                           "nav_network", "nav_start", "nav_drawn",
+                           "nav_network", "nav_route", "nav_start", "nav_drawn",
                            "nav_fitted", "nav_snapped", "nav_draw")
         if not self._grid:
             return

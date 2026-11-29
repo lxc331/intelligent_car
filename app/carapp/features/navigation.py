@@ -430,7 +430,7 @@ class NavigationFeature(Feature):
         self.password = tk.StringVar(value=local_password())
         self.project_path = tk.StringVar(value=startup.get("project_path") or "")
         self.map_path = tk.StringVar(value=startup.get("map_path") or "")
-        self.auto_start_enabled = tk.BooleanVar(value=bool(startup.get("enabled", True)))
+        self.auto_start_enabled = tk.BooleanVar(value=bool(startup.get("enabled", False)))
         self._auto = dict(stage="idle", vehicle_id=None, since=0.)
         self._pending_after_stop = None
         self._speed_ready = False
@@ -530,9 +530,6 @@ class NavigationFeature(Feature):
                  font=theme.FONT_SMALL).pack(side="left", padx=(8, 0))
         tk.Entry(line, textvariable=self.password, width=16, show="●", bg=theme.PANEL_2,
                  fg=theme.TEXT, insertbackground=theme.TEXT, relief="flat").pack(side="left", padx=3)
-        tk.Checkbutton(line, text="打开页面时自动连接并启动定位", variable=self.auto_start_enabled,
-                       bg=theme.PANEL, fg=theme.TEXT, selectcolor=theme.BG,
-                       activebackground=theme.PANEL, font=theme.FONT_SMALL).pack(side="left", padx=8)
         line = tk.Frame(cfg_box, bg=theme.PANEL)
         line.pack(fill="x", pady=4)
         self._button(line, "保存配置", self._save_startup_config, theme.OK)
@@ -653,17 +650,6 @@ class NavigationFeature(Feature):
 
     # -- 首次打开导航页的自动链路 -------------------------------------------
     AUTO_TIMEOUT = 30.
-
-    def _arm_auto_start(self):
-        auto = self.__dict__.get("_auto")
-        if auto is None or auto["stage"] != "idle":
-            return
-        if not self.auto_start_enabled.get():
-            return
-        auto["stage"] = "load"
-        auto["vehicle_id"] = self.ctx.active_vehicle_id
-        auto["since"] = time.monotonic()
-        self._notice("正在按启动配置载入工程并连接…")
 
     def _restart_auto_start(self, reason="启动流程"):
         """配置/参数变更或手动「启用导航」：服务在跑就先结束，再载入并重启。"""
@@ -1490,8 +1476,8 @@ class NavigationFeature(Feature):
             self.model.accept_odom(msg, received_at)
 
     def on_activate(self):
+        # 进入本页不再自动连接/启动定位；由主界面「启用导航」手动触发。
         self.active = True
-        self._arm_auto_start()
 
     def on_deactivate(self):
         self.active = False
@@ -1700,8 +1686,6 @@ class NavigationFeature(Feature):
     def on_tick(self, st):
         if self.closed:
             return
-        # 兜底：app 启动若直接落在本页，_tab_changed 不会触发 on_activate。
-        self._arm_auto_start()
         task = self._task()
         if not self.shows(task):
             self._bind_task(task)

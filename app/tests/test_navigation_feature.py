@@ -740,17 +740,18 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertFalse(startup["enabled"])
         self.assertNotIn("password", json.dumps(written))
 
-    def test_auto_start_arms_once_and_respects_the_switch(self):
+    def test_entering_page_does_not_auto_start(self):
         self.assertEqual(self.feature._auto["stage"], "idle")
         self.feature.on_activate()
-        self.assertEqual(self.feature._auto["stage"], "load")
-        self.feature._auto["stage"] = "done"
-        self.feature.on_activate()
-        self.assertEqual(self.feature._auto["stage"], "done", '自动流程每轮启动只跑一次')
-        self.feature._auto["stage"] = "idle"
-        self.feature.auto_start_enabled.set(False)
-        self.feature.on_activate()
         self.assertEqual(self.feature._auto["stage"], "idle")
+        self.feature.on_tick(self.state.snapshot())
+        self.assertEqual(self.feature._auto["stage"], "idle",
+                         '进入/显示本页都不得自动连接并启动定位')
+
+    def test_enable_button_starts_the_chain_manually(self):
+        self.assertEqual(self.feature._auto["stage"], "idle")
+        self.feature.btn_enable.invoke()
+        self.assertNotEqual(self.feature._auto["stage"], "idle")
 
     def test_auto_chain_loads_project_then_connects_then_starts(self):
         self.feature.bundle = types.SimpleNamespace()
@@ -1006,13 +1007,25 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertIsNone(self.feature.map_panel.initial)
         self.assertIsNone(self.feature.map_panel.goal)
         for tag in ("nav_drawn", "nav_fitted", "nav_snapped", "nav_path",
-                    "nav_goal", "nav_start", "nav_initial", "nav_draw"):
+                    "nav_goal", "nav_start", "nav_initial", "nav_draw",
+                    "nav_route"):
             self.assertFalse(self.feature.map_panel.canvas.find_withtag(tag))
         # 重绘后车端仍在回报旧 path，不得再画回来。
         self.feature._handle_event(dict(operation="status",
                                         result=dict(running=True, path=path), error=None))
         self.assertEqual(self.feature.map_panel.plan, ())
         self.assertFalse(self.feature.map_panel.canvas.find_withtag("nav_path"))
+
+    def test_redraw_removes_route_highlight_from_network_layer(self):
+        """青色高亮线与路网底图共用 nav_network，必须能单独即时清掉。"""
+        panel = self.feature.map_panel
+        panel.canvas.create_line(0, 0, 20, 20, fill="#00cfe9", width=3,
+                                 tags=("nav_network", "nav_route"))
+        self.assertTrue(panel.canvas.find_withtag("nav_route"))
+        with patch.object(self.feature, "_busy", return_value=False):
+            self.feature.redraw_path()
+        self.assertFalse(panel.canvas.find_withtag("nav_route"))
+        self.assertEqual(panel.route, ())
 
 
 if __name__ == "__main__":

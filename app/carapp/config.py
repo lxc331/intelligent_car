@@ -185,12 +185,13 @@ DEFAULTS = {
         "avoid_give_up_seconds": 0.,
         # 新路线首段与当前车头最大夹角，超过就是"要求掉头"，直接判无路
         "avoid_max_turn_degrees": 75.,
-        # 启动配置：首次打开导航页时固定加载这套工程并自动连接/启动定位。
+        # 启动配置：固定加载这套工程；连接/启动定位由「启用导航」手动触发，
+        # 进入本页不再自动执行（自动 arm 已移除）。
         # 工程自带地图与路网（SandboxNavigation.install 会一并装入），
         # map_path 留空即用工程自带地图；只有两者不在同一目录时才另填。
         # 密码不落盘：仍由 core.credentials.local_password() 从本地文件读取。
         "startup": {
-            "enabled": True,
+            "enabled": False,
             "project_path": "savedMap/sandbox_track_20261102/sandbox.json",
             "map_path": "",
             "username": "pi",
