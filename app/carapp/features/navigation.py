@@ -402,12 +402,11 @@ class NavigationFeature(Feature):
                                         presets=(.03, .06, .10, .15))
         self.speed_picker.pack(side="left", padx=(0, 6))
         self.speed = self.speed_picker.var
-        self.btn_redraw = self._button(actions, "重绘路径", self.redraw_path)
         self.btn_navigate = self._button(actions, "▶ 开始导航", self.launch_route, theme.OK)
         self._button(actions, "■ 停止导航", self.stop_all, theme.ERR)
         self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
-                 "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶，"
-                 "点「重绘路径」清除后重画。右键拖动平移，滚轮缩放。"
+                 "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶；"
+                 "要换路线直接再画一条，旧线会自动清除。右键拖动平移，滚轮缩放。"
                  "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")
@@ -418,7 +417,7 @@ class NavigationFeature(Feature):
                                     bg=theme.PANEL, fg=theme.WARN, font=theme.FONT_SMALL)
         self.ready_label.pack(fill="x")
         # 状态栏是单槽，错误会被随后的 cancel/status 提示冲掉；这里单独留一条，
-        # 点击可清除，重绘/成功发车也会清。
+        # 点击可清除，重新绘制/成功发车也会清。
         self._last_error = ""
         self.error_label = tk.Label(panel, text="", anchor="w", justify="left",
                                     bg=theme.PANEL, fg=theme.ERR, font=theme.FONT_SMALL,
@@ -1232,11 +1231,12 @@ class NavigationFeature(Feature):
         return True
 
     def on_draw(self, points):
-        """抬笔即完成拟合与规划：无需起点/目标/确认按钮。"""
+        """抬笔即完成拟合与规划：无需起点/目标/确认按钮。
+
+        再画一条即替换旧路线；过短/无效的绘制只提示，不毁掉已有路线。
+        """
         if self._busy():
             return self._notice("导航正在运行，请先停止再绘制路线。", True)
-        # 重复绘制先清干净上一轮的线路与规划结果，避免叠加或旧结果串到本车。
-        self._clear_route()
         try:
             stroke = clean_stroke(points)
         except ValueError as exc:
@@ -1254,6 +1254,9 @@ class NavigationFeature(Feature):
             snapped, nodes = snap_stroke(fitted, self.network)
         except ValueError as exc:
             return self._notice("路径拟合失败：%s" % exc, True)
+        # 新路线确认可用后才丢弃上一轮：避免误触短线条把已画好的路线清掉。
+        self._clear_route()
+        self._clear_error()
         self.drawn_line = stroke
         self.fitted_path = fitted
         self.snapped_path = snapped
@@ -1279,7 +1282,7 @@ class NavigationFeature(Feature):
         return True
 
     def _clear_route(self):
-        """短线条/无效绘制/重绘共用：清掉本车全部线路与旧规划状态。"""
+        """短线条重画/换工程/重置共用：清掉本车全部线路与旧规划状态。"""
         self.drawn_line = ()
         self.fitted_path = ()
         self.snapped_path = ()
@@ -1301,13 +1304,6 @@ class NavigationFeature(Feature):
         panel = self.__dict__.get("map_panel")
         if panel is not None:
             panel.clear_route_overlays()
-
-    def redraw_path(self):
-        if self._busy():
-            return self._notice("导航正在运行，请先停止再重绘路线。", True)
-        self._clear_route()
-        self._clear_error()
-        self._notice("已清除绘制线路与规划结果，请在地图上重新绘制。")
 
     def _launch_points(self, points):
         """把规划线接入车端当前定位，满足 _check_road 的首点校验。
@@ -1349,7 +1345,7 @@ class NavigationFeature(Feature):
         try:
             points = checked_path(points)
         except ValueError as exc:
-            return self._notice("规划线路无法下发：%s，请重绘。" % exc, True)
+            return self._notice("规划线路无法下发：%s，请重新绘制。" % exc, True)
         blockers = self.ready_blockers()
         if blockers or self._busy():
             return self._notice("导航尚未就绪：" + "；".join(blockers or ["请停止当前导航"]), True)
@@ -1639,7 +1635,7 @@ class NavigationFeature(Feature):
                 # A rejected initial pose never justifies cancelling a healthy
                 # session: the user only needs to click again once AMCL is up.
                 self._initial_from_route = False
-                self._notice("自动标定位置未提交：%s；可重绘路线或点「启用导航」重试。" % error, True)
+                self._notice("自动标定位置未提交：%s；可重新绘制路线或点「启用导航」重试。" % error, True)
                 return
             self._stop_vehicle()
             self._notice("%s 失败：%s" % (op, error), True)

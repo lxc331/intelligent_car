@@ -723,12 +723,6 @@ class NavigationStartupTests(unittest.TestCase):
         self.feature._clear_error()
         self.assertEqual(self.feature.error_label.cget("text"), "")
 
-    def test_redraw_clears_the_pinned_error(self):
-        self.feature._notice("某错误", True)
-        self.feature.redraw_path()
-        self.assertEqual(self.feature.error_label.cget("text"), "")
-        self.assertEqual(self.feature._last_error, "")
-
     def test_save_writes_only_navigation_section_and_never_the_password(self):
         import json
         import os
@@ -885,7 +879,7 @@ class NavigationStartupTests(unittest.TestCase):
 
 
 class NavigationDrawnRouteTests(unittest.TestCase):
-    """抬笔即拟合/规划、旧控件移除、重绘清理、发车使用规划结果。"""
+    """抬笔即拟合/规划、旧控件移除、再画替换旧线、发车使用规划结果。"""
 
     def setUp(self):
         self.root = tk.Tk()
@@ -936,40 +930,42 @@ class NavigationDrawnRouteTests(unittest.TestCase):
 
     def test_old_controls_are_gone_from_main_panel(self):
         titles = NavigationStartupTests._buttons(self.feature.main_panel)
-        for removed in ("仅规划路径", "标记起点（路网）", "标记目标"):
+        for removed in ("仅规划路径", "标记起点（路网）", "标记目标", "重绘路径"):
             self.assertNotIn(removed, titles)
         self.assertIn("▶ 开始导航", titles)
-        self.assertIn("重绘路径", titles)
         self.assertEqual(self.feature.mode.get(), "draw")
 
-    def test_short_stroke_is_ignored_and_clears_previous_result(self):
+    def test_short_stroke_is_ignored_and_keeps_previous_result(self):
         self.draw()
+        before = self.feature.drawn_line
         self.assertFalse(self.draw(((.2, .2), (.25, .2))))
-        self.assertEqual(self.feature.drawn_line, ())
-        self.assertEqual(self.feature.fitted_path, ())
-        self.assertEqual(self.feature.map_panel.drawn, ())
+        self.assertEqual(self.feature.drawn_line, before, '误触短线条不应毁掉已画好的路线')
+        self.assertTrue(self.feature.map_panel.drawn)
 
     def test_invalid_stroke_over_obstacle_is_rejected(self):
+        self.draw()
+        before = self.feature.drawn_line
         with patch("carapp.features.navigation.valid_target", return_value=False):
             self.assertFalse(self.feature.on_draw(self.stroke()))
-        self.assertEqual(self.feature.drawn_line, ())
-        self.assertEqual(self.feature.fitted_path, ())
+        self.assertEqual(self.feature.drawn_line, before)
+        self.assertTrue(self.feature.map_panel.drawn)
 
-    def test_redraw_clears_lines_and_planning_results(self):
-        self.draw()
-        self.feature.redraw_path()
-        for field in ("drawn_line", "fitted_path", "snapped_path", "snapped_nodes"):
-            self.assertEqual(getattr(self.feature, field), ())
-        self.assertEqual(self.feature.map_panel.drawn, ())
-        self.assertEqual(self.feature.map_panel.fitted, ())
-        self.assertEqual(self.feature.map_panel.snapped, ())
-
-    def test_redraw_then_draw_again_works(self):
+    def test_second_draw_replaces_previous_route(self):
         self.draw()
         first = self.feature.drawn_line
-        self.feature.redraw_path()
+        second = ((.2, 1.2), (.6, 1.2), (1.0, 1.2), (1.4, 1.2))
+        self.assertTrue(self.draw(second))
+        self.assertEqual(self.feature.drawn_line, second)
+        self.assertNotEqual(self.feature.drawn_line, first, '再画一条应替换旧路线')
+        self.assertEqual(len(self.feature.goal), 3)
+        self.assertAlmostEqual(self.feature.goal[0], 1.4)
+        self.assertEqual(tuple(self.feature.map_panel.drawn), second)
+
+    def test_successful_draw_clears_the_pinned_error(self):
+        self.feature._notice("上次发车失败", True)
         self.assertTrue(self.draw())
-        self.assertEqual(self.feature.drawn_line, first, '重绘后应能重新绘制并自动规划')
+        self.assertEqual(self.feature._last_error, "")
+        self.assertEqual(self.feature.error_label.cget("text"), "")
 
     def test_launch_uses_planned_points_and_requires_project(self):
         self.draw()
@@ -1081,16 +1077,15 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertEqual(tuple(self.feature.map_panel.plan),
                          tuple((p[0], p[1]) for p in path))
 
-    def test_redraw_after_navigation_clears_all_overlays_and_blocks_refill(self):
-        """复现：画线→导航→停止→重绘，旧线与车端 path 不得残留或回填。"""
+    def test_clear_route_after_navigation_removes_overlays_and_blocks_refill(self):
+        """画线→导航→停止→清路线，旧线与车端 path 不得残留或回填。"""
         self.draw()
         self.feature._planned_goal = self.feature.goal
         path = ((.2, .2, 0.), (.6, .2, 0.), (1.3, .2, 0.))
         self.feature._handle_event(dict(operation="status",
                                         result=dict(running=True, path=path), error=None))
         self.assertTrue(self.feature.map_panel.plan)
-        with patch.object(self.feature, "_busy", return_value=False):
-            self.feature.redraw_path()
+        self.feature._clear_route()
         for field in ("drawn", "fitted", "snapped", "plan", "route"):
             self.assertEqual(getattr(self.feature.map_panel, field), ())
         self.assertIsNone(self.feature.map_panel.initial)
@@ -1099,20 +1094,36 @@ class NavigationDrawnRouteTests(unittest.TestCase):
                     "nav_goal", "nav_start", "nav_initial", "nav_draw",
                     "nav_route"):
             self.assertFalse(self.feature.map_panel.canvas.find_withtag(tag))
-        # 重绘后车端仍在回报旧 path，不得再画回来。
+        # 清掉路线后车端仍在回报旧 path，不得再画回来。
         self.feature._handle_event(dict(operation="status",
                                         result=dict(running=True, path=path), error=None))
         self.assertEqual(self.feature.map_panel.plan, ())
         self.assertFalse(self.feature.map_panel.canvas.find_withtag("nav_path"))
 
-    def test_redraw_removes_route_highlight_from_network_layer(self):
+    def test_second_draw_after_navigation_leaves_no_stale_path(self):
+        """再画一条替换旧线后，车端仍在回报的旧 path 不得回填。"""
+        self.draw()
+        self.feature._planned_goal = self.feature.goal
+        path = ((.2, .2, 0.), (.6, .2, 0.), (1.3, .2, 0.))
+        self.feature._handle_event(dict(operation="status",
+                                        result=dict(running=True, path=path), error=None))
+        self.assertTrue(self.feature.map_panel.plan)
+        second = ((.2, 1.2), (.6, 1.2), (1.0, 1.2), (1.4, 1.2))
+        self.assertTrue(self.draw(second))
+        self.assertEqual(self.feature.map_panel.plan, ())
+        self.assertEqual(tuple(self.feature.map_panel.drawn), second)
+        self.feature._handle_event(dict(operation="status",
+                                        result=dict(running=True, path=path), error=None))
+        self.assertEqual(self.feature.map_panel.plan, ())
+        self.assertFalse(self.feature.map_panel.canvas.find_withtag("nav_path"))
+
+    def test_clear_route_removes_route_highlight_from_network_layer(self):
         """青色高亮线与路网底图共用 nav_network，必须能单独即时清掉。"""
         panel = self.feature.map_panel
         panel.canvas.create_line(0, 0, 20, 20, fill="#00cfe9", width=3,
                                  tags=("nav_network", "nav_route"))
         self.assertTrue(panel.canvas.find_withtag("nav_route"))
-        with patch.object(self.feature, "_busy", return_value=False):
-            self.feature.redraw_path()
+        self.feature._clear_route()
         self.assertFalse(panel.canvas.find_withtag("nav_route"))
         self.assertEqual(panel.route, ())
 
