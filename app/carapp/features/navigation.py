@@ -784,8 +784,10 @@ class NavigationFeature(Feature):
                 continue
             if time.monotonic() - auto["since"] > self.AUTO_TIMEOUT:
                 auto["stage"] = "failed"
+                blockers = self._run(task, self.ready_blockers) or []
+                detail = ("：" + "；".join(blockers)) if blockers else ""
                 self._run(task, self._notice,
-                          "自动启动超时；请在「修改配置」里手动连接并检查。", True)
+                          "自动启动超时%s。请检查车端后点「启用导航」重试。" % detail, True)
                 continue
             self._run(task, self._auto_step_for_task, auto)
 
@@ -851,17 +853,69 @@ class NavigationFeature(Feature):
                 tail = "；没有工程时只能查看地图，不能沿路网发车。" if "project" in skipped else "。"
                 self._notice("自动启动：%s 未载入成功，已跳过%s" % (detail, tail))
             self.connect()
-            if self.session is not None:
-                auto["stage"] = "wait_connect"
+            auto["stage"] = "wait_connect"
             return
         if stage == "wait_connect":
             remote = self.session.snapshot() if self.session else {}
             st = self.task_state().snapshot()
-            if not remote.get("connected") or not st.get("ws_connected") or not st.get("cam_connected"):
+            if not remote.get("connected"):
+                # 连不上就退避重连，而不是干等到整体超时才报错。连接本身在
+                # 会话线程里跑，busy 期间不能再起一次，否则会把在途连接踢掉。
+                if not remote.get("busy") and self._auto_retry(auto, "connect", 5.):
+                    self.connect()
                 return
-            self.start()
-            auto["stage"] = "done"
-            self._notice("启动配置已完成：载入地图 → 载入工程 → 连接 / 检查 → 启动导航定位。")
+            if not st.get("ws_connected") or not st.get("cam_connected"):
+                return
+            if remote.get("running"):
+                auto["stage"] = "done"
+                self._notice("启动配置已完成：载入地图 → 载入工程 → 连接 / 检查 → 启动导航定位。")
+                return
+            # 服务还没起来：车端偶尔回「地图与定位服务尚未激活」，重试即可。
+            # 底盘被别的功能占用时重试也起不来，先等它释放。
+            if self.motion_in_use_here():
+                return
+            if self._auto_retry(auto, "start", 5.):
+                self.start()
+            return
+
+    def _auto_retry(self, auto, name, interval):
+        """按间隔放行一次自动重试，并记录次数供界面显示。"""
+        now = time.monotonic()
+        ready_at = auto.setdefault("retry_at", {})
+        if now < ready_at.get(name, 0.):
+            return False
+        ready_at[name] = now + interval
+        tries = auto.setdefault("tries", {})
+        tries[name] = tries.get(name, 0) + 1
+        return True
+
+    def _auto_in_progress(self):
+        """自动链路是否正处在「正在启动」阶段（用于把报错降级成进度）。"""
+        try:
+            auto = self._auto or {}
+        except AttributeError:
+            return False
+        return auto.get("stage") in ("stopping", "load", "wait_load", "wait_connect")
+
+    # 自动标定的重试：5 s 一次、上限 12 次（约 60 s）。车端在 Nav2 完全起来
+    # 之前会拒绝初始位姿，重试就能收敛，不必让用户重画或重连。
+    POSE_RETRY_INTERVAL = 5.
+    POSE_RETRY_LIMIT = 12
+
+    def _retry_auto_initial_pose(self):
+        """补交一次按绘制起点算出的初始位姿；返回是否真的发起。"""
+        try:
+            auto = self._auto
+        except AttributeError:
+            return False
+        if auto.get("pose_tries", 0) >= self.POSE_RETRY_LIMIT:
+            return False
+        now = time.monotonic()
+        if now < auto.get("pose_retry_at", 0.):
+            return False
+        auto["pose_retry_at"] = now + self.POSE_RETRY_INTERVAL
+        auto["pose_tries"] = auto.get("pose_tries", 0) + 1
+        return self._try_auto_initial_pose()
 
     def _auto_load_next(self, auto):
         """按队列起下一项：地图先、工程后；两者都是异步载入。"""
@@ -1731,6 +1785,10 @@ class NavigationFeature(Feature):
             for event in self.session.drain():
                 self._handle_event(event)
         self.sandbox.on_background_tick()
+        # 服务已起来但定位还没按绘制起点标定：车端偶尔回「地图与定位服务
+        # 尚未激活」，隔几秒补一次，别让它变成一条一次性红字。
+        if self.engaged and not self._initial_from_route and self.start_pose:
+            self._retry_auto_initial_pose()
         if self._record and self._record.camera is not self.task_camera():
             self.finish()
             self._finish_record()
@@ -1770,6 +1828,12 @@ class NavigationFeature(Feature):
             text = ""
         elif not self._route_ready():
             text = "开始导航不可用：请先在地图上绘制一条路线。"
+        elif self._auto_in_progress():
+            # 正在自动重试时不要再把「未连接/未启动」当结论摆在界面上：
+            # 那是过程，不是最终错误，否则看起来像一直在报错。
+            tries = sum((self._auto.get("tries") or {}).values())
+            text = ("正在启用导航：" + ("已自动重试 %d 次，" % tries if tries else "")
+                    + "载入地图 / 工程 → 连接 → 启动定位…")
         else:
             reasons = self.ready_blockers()
             text = ("开始导航暂不可用：" + "；".join(reasons) + "。") if reasons else ""
@@ -1782,9 +1846,13 @@ class NavigationFeature(Feature):
         op, result, error = event["operation"], event.get("result") or {}, event.get("error")
         if error:
             if op == "initial_pose":
+                self._initial_from_route = False
+                if self.engaged and self.start_pose:
+                    # 后面还有自动重试兜底：别把「还没激活」写成一次性结论。
+                    self._notice("自动标定位置未提交（%s），稍后自动重试…" % error)
+                    return
                 # A rejected initial pose never justifies cancelling a healthy
                 # session: the user only needs to click again once AMCL is up.
-                self._initial_from_route = False
                 self._notice("自动标定位置未提交：%s；可重新绘制路线或点「启用导航」重试。" % error, True)
                 return
             if op in ("cancel", "stop"):
@@ -1805,6 +1873,18 @@ class NavigationFeature(Feature):
                                      % (self._status_failures, self.STATUS_RETRY_LIMIT))
                     return
                 self._status_failures = 0
+            if op == "connect" and self._auto_in_progress():
+                # 自动链路正在重试：退役这条连不上的会话让下一次 connect 重建，
+                # 失败本身只当进度，不再叠红字。
+                self._stop_vehicle()
+                self._notice("连接车端失败，正在自动重试：%s" % error)
+                return
+            if op == "start" and self._auto_in_progress():
+                # 车端偶尔回「地图与定位服务尚未激活」；重试期间不要走
+                # _stop_vehicle（那会再发一次 cancel），也不用红字刷屏。
+                self.engaged = False
+                self._notice("启动导航定位失败，正在自动重试：%s" % error)
+                return
             self._stop_vehicle()
             self._notice("%s 失败：%s" % (op, error), True)
             if op in ("start", "connect", "status"):
@@ -1832,6 +1912,12 @@ class NavigationFeature(Feature):
         if op == "start":
             self.engaged = bool(result.get("running"))
             self._stop_requested = False
+            # 新一次启动重新给自动标定重试计数。
+            try:
+                self._auto["pose_tries"] = 0
+                self._auto["pose_retry_at"] = 0.
+            except AttributeError:
+                pass
             if not self._try_auto_initial_pose():
                 self._notice("导航定位已启动；绘制路线后会自动按起点标定当前位置。")
         elif op == "connect":

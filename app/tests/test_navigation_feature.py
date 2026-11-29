@@ -1140,15 +1140,19 @@ class NavigationStartupTests(unittest.TestCase):
     def test_auto_chain_loads_project_then_connects_then_starts(self):
         self.feature.bundle = types.SimpleNamespace()
         self.feature.session = Session()
+        self.feature.session.state.update(running=False, ready=False)
 
         def install_project(path):
             # 模拟异步载入完成：wait_load 以「对象是否更换」判断这一项成功。
             self.feature.sandbox.project = types.SimpleNamespace(path=path)
 
+        def start_service(*args, **kwargs):
+            self.feature.session.state.update(running=True, ready=False)
+
         with patch.object(self.feature.sandbox, "import_project",
                           side_effect=install_project) as load, \
                 patch.object(self.feature, "connect") as connect, \
-                patch.object(self.feature, "start") as start:
+                patch.object(self.feature, "start", side_effect=start_service) as start:
             self.feature._auto = dict(stage="load",
                                       vehicle_id=self.feature.ctx.active_vehicle_id,
                                       since=time.monotonic())
@@ -1161,7 +1165,76 @@ class NavigationStartupTests(unittest.TestCase):
             self.assertEqual(self.feature._auto["stage"], "wait_connect")
             self.feature._auto_start_step()
             start.assert_called_once()
+            self.assertEqual(self.feature._auto["stage"], "wait_connect",
+                             "车端还没回报 running，不能提前声称启动完成")
+            self.feature._auto_start_step()
             self.assertEqual(self.feature._auto["stage"], "done")
+
+    def test_wait_connect_retries_a_failed_connection_with_backoff(self):
+        """连接失败不再干等到整体超时：按 5 s 退避自动重连。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(connected=False, busy=False, running=False)
+        auto = self.feature._auto = dict(stage="wait_connect",
+                                         vehicle_id=self.feature.ctx.active_vehicle_id,
+                                         since=time.monotonic())
+        with patch.object(self.feature, "connect") as connect:
+            self.feature._auto_step_for_task(auto)
+            connect.assert_called_once()
+            self.assertEqual(auto["tries"]["connect"], 1)
+            self.feature._auto_step_for_task(auto)
+            self.assertEqual(connect.call_count, 1, "退避期内不能连续重连")
+            auto["retry_at"]["connect"] = 0.
+            self.feature._auto_step_for_task(auto)
+            self.assertEqual(connect.call_count, 2)
+
+    def test_wait_connect_retries_start_until_the_service_runs(self):
+        """start 被拒（如「地图与定位服务尚未激活」）要重试，且不能提前算完成。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(connected=True, running=False, ready=False,
+                                          busy=False)
+        auto = self.feature._auto = dict(stage="wait_connect",
+                                         vehicle_id=self.feature.ctx.active_vehicle_id,
+                                         since=time.monotonic())
+        with patch.object(self.feature, "start") as start:
+            self.feature._auto_step_for_task(auto)
+            start.assert_called_once()
+            self.assertEqual(auto["stage"], "wait_connect")
+            self.feature.session.state.update(running=True, ready=False)
+            self.feature._auto_step_for_task(auto)
+        self.assertEqual(auto["stage"], "done")
+
+    def test_ready_hint_shows_progress_instead_of_failures_while_retrying(self):
+        self.feature.fitted_path = ((0., 0., 0.), (.1, 0., 0.))
+        self.feature._auto = dict(stage="wait_connect",
+                                  vehicle_id=self.feature.ctx.active_vehicle_id,
+                                  since=time.monotonic(), tries=dict(connect=2))
+        self.feature._show_ready_hint()
+        text = self.feature.ready_label.cget("text")
+        self.assertIn("正在启用导航", text)
+        self.assertIn("已自动重试 2 次", text)
+        self.assertNotIn("暂不可用", text)
+
+    def test_initial_pose_is_retried_after_a_transient_rejection(self):
+        """车端「地图与定位服务尚未激活」是暂时的：退避重试而不是只报一次。"""
+        self.feature.start_pose = (1., 2., .5)
+        self.feature._initial_from_route = False
+        with patch.object(self.feature, "_try_auto_initial_pose",
+                          return_value=False) as attempt:
+            self.feature._retry_auto_initial_pose()
+            attempt.assert_called_once()
+            self.feature._retry_auto_initial_pose()
+            self.assertEqual(attempt.call_count, 1, "退避期内不能连续补交")
+            self.feature._auto["pose_retry_at"] = 0.
+            self.feature._retry_auto_initial_pose()
+            self.assertEqual(attempt.call_count, 2)
+        self.assertEqual(self.feature._auto["pose_tries"], 2)
+
+    def test_initial_pose_retry_stops_at_the_limit(self):
+        self.feature.start_pose = (1., 2., .5)
+        self.feature._auto["pose_tries"] = NavigationFeature.POSE_RETRY_LIMIT
+        with patch.object(self.feature, "_try_auto_initial_pose") as attempt:
+            self.assertFalse(self.feature._retry_auto_initial_pose())
+        attempt.assert_not_called()
 
     def test_missing_project_fails_without_connecting(self):
         self.feature.ctx.cfg["navigation"]["startup"]["project_path"] = "no/such/sandbox.json"
