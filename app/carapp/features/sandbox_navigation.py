@@ -21,6 +21,10 @@ class SandboxNavigation:
         self.feature=feature;self.project=None;self.route=None;self.dialog=None
         self.events=queue.Queue();self.epoch=0;self.busy=False
         self._launch=False;self._running=False;self._blocked=set();self._retries=0
+        # 每次路线规划一个序号：重画后旧规划迟到，序号对不上就不再贴回地图。
+        self._plan_seq=0
+        # busy 同时被「载入工程」和「算路线」占用；作废路线时只释放规划那一份。
+        self._load_pending=False
         self._resend_at=-1e9;self._resend_count=0;self._resend_told=False
         cfg=getattr(getattr(feature,'ctx',None),'cfg',None)
         getter=getattr(feature,'task_config',None)
@@ -53,7 +57,7 @@ class SandboxNavigation:
         path=path or filedialog.askopenfilename(parent=self.feature.ctx.root,title='选择沙盘工程 sandbox.json',
             initialdir=str(Path(APP_DIR)/'savedMap'),filetypes=[('沙盘工程','sandbox.json')])
         if not path:return
-        self.epoch+=1;epoch=self.epoch;self.busy=True
+        self.epoch+=1;epoch=self.epoch;self.busy=True;self._load_pending=True
         def work():
             try:
                 project=load_project(path);model=MapModel();model.accept_map(project.localization.grid_message,0.)
@@ -83,7 +87,21 @@ class SandboxNavigation:
 
     def stop(self):
         self.epoch+=1;self._launch=self._running=False;self.busy=False;self.policy.reset()
+        self._resend_count=0;self._resend_told=False;self._load_pending=False
+
+    def invalidate_plan(self):
+        """丢弃上一轮路线规划：正在算的结果迟到后不得再贴回地图。
+
+        只淘汰路线，不动 epoch：同一时刻可能有一个工程载入在进行，那条
+        结果还得正常回来；busy 也只在没有载入时释放，否则会放开并发操作。
+        """
+        self._plan_seq+=1
+        self.route=None
+        self._launch=False
+        self.policy.reset()
         self._resend_count=0;self._resend_told=False
+        if not self._load_pending:
+            self.busy=False
 
     def plan(self,launch=False,preview_start=None,retry=False):
         f=self.feature
@@ -101,6 +119,7 @@ class SandboxNavigation:
         else:start=preview_start or actual
         if start is None:return f._notice('可先标记路网起点作离线检查；实车执行始终使用当前位置。',True)
         self.epoch+=1;epoch=self.epoch;self.busy=True;self._launch=bool(launch)
+        self._plan_seq+=1;seq=self._plan_seq
         if launch:f._stop_requested=False
         project=self.project;goal=f.goal_node.id;blocked=tuple(self._blocked)
         # 车体尺寸只读配置，提示留在界面线程：记录、状态栏都只有界面线程写，
@@ -109,8 +128,8 @@ class SandboxNavigation:
         f._notice('车体判定 %.2f×%.2f m（前 %.2f / 后 %.2f / 半宽 %.2f）' % (
             footprint[0]+footprint[1], footprint[2]*2, footprint[0], footprint[1], footprint[2]))
         def work():
-            try:self.events.put((epoch,'route',(plan_route(project,start,goal,blocked=blocked,footprint=footprint),start),None))
-            except Exception as exc:self.events.put((epoch,'route',None,str(exc)))
+            try:self.events.put((epoch,'route',(plan_route(project,start,goal,blocked=blocked,footprint=footprint),start,seq),None))
+            except Exception as exc:self.events.put((epoch,'route',(None,None,seq),str(exc)))
         threading.Thread(target=work,name='sandbox-road-plan',daemon=True).start()
         f._notice('正在检查道路宽度、整车扫掠区域并计算最短路网路径…')
         return True
@@ -202,13 +221,20 @@ class SandboxNavigation:
             try:epoch,op,result,error=self.events.get_nowait()
             except queue.Empty:return
             if epoch!=self.epoch:continue
-            self.busy=False;launch=self._launch;self._launch=False
             f=self.feature
+            if op=='load':
+                self._load_pending=False;self.busy=False
+                if error:f._notice(str(error),True);continue
+                self.install(*result);continue
+            route,start,seq=result
+            if seq!=self._plan_seq:
+                # 重画/重规划已作废这条结果：既不能贴回地图，也不能清掉
+                # 新一轮规划的 busy 标记。
+                continue
+            self.busy=False;launch=self._launch;self._launch=False
             if error:
                 if self.policy.state=='rerouting':self.policy.rerouted(False,time.monotonic())
                 f._notice(str(error),True);continue
-            if op=='load':self.install(*result);continue
-            route,start=result
             if launch and self._requires_turn(route,start):
                 if self.policy.state=='rerouting':self.policy.rerouted(False,time.monotonic())
                 f._notice('新路线要求掉头（超过 %.0f°），当前走道做不到；已停车等待障碍移开。'

@@ -268,7 +268,7 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(box._requires_turn(route, (0., 0., 0.)))
         self.assertFalse(box._requires_turn(types.SimpleNamespace(points=((0., 0., .3),)),
                                            (0., 0., 0.)))
-        box.events.put((box.epoch, 'route', (route, (0., 0., 0.)), None))
+        box.events.put((box.epoch, 'route', (route, (0., 0., 0.), box._plan_seq), None))
         box._launch = True
         box.on_background_tick()
         self.assertEqual(calls, [])
@@ -311,6 +311,74 @@ class SandboxTests(unittest.TestCase):
         self.assertIs(box.route, route)
         self.assertEqual(len(notices), 3)
         self.assertEqual({name for name, _ in notices}, {"MainThread"})
+
+    def test_stale_plan_result_never_reaches_the_map(self):
+        """重画/重新规划后，上一次规划的迟到结果不得贴回地图。"""
+        from carapp.config import DEFAULTS
+        from carapp.features.sandbox_navigation import SandboxNavigation
+
+        class Feature:
+            def __init__(self):
+                self.goal_node = types.SimpleNamespace(id=3)
+                self._stop_requested = False
+                self.goal = None
+                self.model = types.SimpleNamespace(snapshot=lambda: dict(pose=(0., 0., 0.), pose_stale=False))
+                self.ctx = types.SimpleNamespace(cfg=json.loads(json.dumps(DEFAULTS)))
+                self.map_panel = types.SimpleNamespace(set_route=Mock(), set_plan=Mock())
+            def _notice(self, text, error=False):
+                pass
+            def _ready(self):
+                return True
+            def _route_goal_pose(self, ids):
+                return (0., 0., 0.)
+
+        feature = Feature()
+        box = SandboxNavigation(feature)
+        box.project = types.SimpleNamespace(network=None, metadata={}, path=Path("offline"))
+        old = types.SimpleNamespace(points=((0., 0., 0.), (.1, 0., 0.)), nodes=(3,), length=.1)
+        seq = box._plan_seq
+        box.invalidate_plan()
+        box.events.put((box.epoch, 'route', (old, (0., 0., 0.), seq), None))
+        box.on_background_tick()
+        self.assertIsNone(box.route)
+        feature.map_panel.set_route.assert_not_called()
+        feature.map_panel.set_plan.assert_not_called()
+
+    def test_invalidate_plan_discards_an_inflight_planner(self):
+        """画完新线时作废在途规划；旧结果回来也不能把 busy 卡死。"""
+        import threading
+        from carapp.config import DEFAULTS
+        from carapp.features.sandbox_navigation import SandboxNavigation
+
+        class Feature:
+            def __init__(self):
+                self.goal_node = types.SimpleNamespace(id=7)
+                self._stop_requested = False
+                self.model = types.SimpleNamespace(snapshot=lambda: dict(pose=(0., 0., 0.), pose_stale=False))
+                self.ctx = types.SimpleNamespace(cfg=json.loads(json.dumps(DEFAULTS)))
+                self.map_panel = types.SimpleNamespace(set_route=Mock(), set_plan=Mock())
+            def _notice(self, text, error=False):
+                pass
+            def _ready(self):
+                return True
+            def _route_goal_pose(self, ids):
+                return (0., 0., 0.)
+
+        feature = Feature()
+        box = SandboxNavigation(feature)
+        box.project = types.SimpleNamespace(network=None, metadata={}, path=Path("offline"))
+        route = types.SimpleNamespace(points=((0., 0., 0.),), nodes=(7,), length=.1)
+        with patch("carapp.features.sandbox_navigation.plan_route", return_value=route):
+            self.assertTrue(box.plan(preview_start=(0., 0., 0.)))
+            box.invalidate_plan()
+            self.assertFalse(box.busy, '作废路线后必须放开重规划')
+            for _ in range(100):
+                box.on_background_tick()
+                if not box.busy:
+                    break
+                threading.Event().wait(.02)
+        self.assertIsNone(box.route)
+        feature.map_panel.set_route.assert_not_called()
 
     def test_project_checked_out_with_crlf_still_loads(self):
         """git on Windows rewrites YAML assets to CRLF; the manifest must survive it."""

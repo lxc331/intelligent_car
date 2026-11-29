@@ -1142,10 +1142,10 @@ class NavigationFeature(Feature):
         except Exception as exc:
             self._notice(str(exc), True)
 
-    def _reset_pose(self):
+    def _reset_pose(self, detail="请启动导航定位，并标定实际位置与朝向"):
         self.model.reset(keep_map=True)
         if hasattr(self, "map_panel"):
-            self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
+            self._paint("set_localization", False, detail)
 
     def disconnect(self):
         self._stop_vehicle()
@@ -1224,6 +1224,9 @@ class NavigationFeature(Feature):
         if not accepted:
             return False
         self._initial_from_route = True
+        # 旧位姿与旧轨迹属于标定前的坐标系；留着会和新的起点之间拉出一条
+        # 横穿地图的直线。清空后等雷达按新位姿重新确认。
+        self._reset_pose("已按绘制起点重新标定，等待雷达确认位置")
         self._paint("set_initial", self.start_pose)
         if notice:
             self._notice("已按绘制路线起点自动标定当前位置（%.0f°），等待雷达定位确认。"
@@ -1275,7 +1278,7 @@ class NavigationFeature(Feature):
         self._paint("set_initial", self.start_pose)
         auto_initial = self._try_auto_initial_pose(notice=False)
         detail = "，贴路网 %d 节点" % len(nodes) if nodes else "，未贴合路网（直接用拟合线）"
-        tail = ("；已按起点自动标定当前位置，可直接点「▶ 开始导航」" if auto_initial
+        tail = ("；已按起点自动标定，等雷达确认定位后点「▶ 开始导航」" if auto_initial
                 else "；启动定位后会自动按起点标定，再点「▶ 开始导航」")
         self._notice("已绘制 %.2f m：拟合 %d 点%s，目标 %.2f, %.2f m%s。"
                      % (stroke_length(stroke), len(fitted), detail, xg, yg, tail))
@@ -1283,6 +1286,8 @@ class NavigationFeature(Feature):
 
     def _clear_route(self):
         """短线条重画/换工程/重置共用：清掉本车全部线路与旧规划状态。"""
+        # 作废沙盘那条可能还没回来的规划：迟到结果不得再把旧路线贴回地图。
+        self.sandbox.invalidate_plan()
         self.drawn_line = ()
         self.fitted_path = ()
         self.snapped_path = ()
@@ -1655,6 +1660,10 @@ class NavigationFeature(Feature):
                         self.ctx.log("车端导航临时文件：" + path)
                 except OSError:
                     self._stop_vehicle()
+        if op in ("navigate", "follow_path"):
+            # 记住这次发车对应的目标：车端后续回报的 path 只属于它，
+            # 重画后 _planned_goal 被清空，旧 path 就不会再贴回来。
+            self._planned_goal = self.goal
         if op == "start":
             self.engaged = bool(result.get("running"))
             self._stop_requested = False
@@ -1695,10 +1704,10 @@ class NavigationFeature(Feature):
         if op == "status":
             self.sandbox.on_status(result)
         # goal/_planned_goal 同为 None 时原条件恒真，会把停止导航后的旧车端
-        # 路径反复画回地图；要求本次确实有绘制线路且规划目标有效才回填。
+        # 路径反复画回地图；只认「本轮确实发过车、目标未变」这一条，单看
+        # _busy() 会在重画后把上一次执行的 path 贴到新路线旁边。
         if ("path" in result and op == "status" and self._route_ready()
-                and (self._busy() or (self._planned_goal is not None
-                                      and self._planned_goal == self.goal))):
+                and self._planned_goal is not None and self._planned_goal == self.goal):
             self._paint("set_plan", result["path"])
         phase = result.get("goal_state")
         if phase and phase != self._last_goal_state:

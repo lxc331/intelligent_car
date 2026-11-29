@@ -167,13 +167,24 @@ class MapModelTests(unittest.TestCase):
         self.model.accept_tf(dict(transforms=[transform()]), 10.)
         self.model.accept_odom(odometry(x=1), 10.)
         self.assertEqual(self.model.snapshot(10.)["trajectory"], ((1., 0.),))
-        self.model.accept_odom(odometry(x=2), 15.)
+        self.model.accept_odom(odometry(x=1.5), 15.)
         stale = self.model.snapshot(15.)
         self.assertTrue(stale["pose_stale"])
         self.assertIn("过期", stale["pose_error"])
         self.assertEqual(stale["trajectory"], ((1., 0.),))
         self.model.accept_tf(dict(transforms=[transform()]), 15.)
-        self.assertEqual(self.model.snapshot(15.)["trajectory"], ((1., 0.), (2., 0.)))
+        self.assertEqual(self.model.snapshot(15.)["trajectory"], ((1., 0.), (1.5, 0.)))
+
+    def test_relocalization_jump_starts_a_new_trajectory(self):
+        """重新标定会瞬移：旧轨迹不能和新位置连成一条横穿地图的假线段。"""
+        self.model.accept_map(grid_message(), 10.)
+        self.model.accept_tf(dict(transforms=[transform()]), 10.)
+        self.model.accept_odom(odometry(x=1.), 10.)
+        self.assertEqual(self.model.snapshot(10.)["trajectory"], ((1., 0.),))
+        self.model.accept_odom(odometry(x=5.), 11.)
+        self.assertEqual(self.model.snapshot(11.)["trajectory"], ((5., 0.),))
+        self.model.accept_odom(odometry(x=5.03), 11.5)
+        self.assertEqual(self.model.snapshot(11.5)["trajectory"], ((5., 0.), (5.03, 0.)))
 
     def test_static_tf_does_not_expire_with_fresh_odometry(self):
         self.model.accept_map(grid_message(), 10.)

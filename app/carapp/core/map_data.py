@@ -83,6 +83,9 @@ class MapModel:
     MAX_SIDE = 8192
     MAX_TF = 512
     POSE_TIMEOUT = 2.0
+    # 两帧之间超过这个距离只可能是重新标定/AMCL 重收敛，不是真的开过去：
+    # 车最高 0.15 m/s，正常帧间隔下位移只有几毫米。
+    MAX_TRAJECTORY_JUMP = .6
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -306,6 +309,11 @@ class MapModel:
                 pose_error = "定位数据已过期（%.1f 秒）" % pose_age
             if pose is not None and not stale:
                 point = pose[:2]
+                if (self._trajectory and
+                        math.dist(point, self._trajectory[-1]) > self.MAX_TRAJECTORY_JUMP):
+                    # 重新标定后旧轨迹属于旧坐标系，和新位置连起来就是一条
+                    # 横穿地图的假线段；从新位置重新记。
+                    self._trajectory.clear()
                 if not self._trajectory or math.dist(point, self._trajectory[-1]) >= .02:
                     self._trajectory.append(point)
             return dict(grid=grid, pose=pose, error=self._map_error,

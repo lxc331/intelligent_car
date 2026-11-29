@@ -1043,6 +1043,19 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertAlmostEqual(calls[0][3], self.feature.start_pose[2])
         self.assertTrue(self.feature._initial_from_route)
 
+    def test_auto_initial_pose_clears_the_old_trajectory(self):
+        """重新标定后旧轨迹不能和新起点连成一条横穿地图的直线。"""
+        now = time.monotonic()
+        self.feature.model.accept_map(self.feature.bundle.grid_message, now)
+        self.assertTrue(self.feature.model.accept_map_pose((1.5, 1.5, 0.), now))
+        self.assertTrue(self.feature.model.snapshot(now)["trajectory"])
+        self.feature.session.state.update(running=True, ready=False)
+        self.feature.engaged = True
+        with patch.object(self.feature, "motion_in_use_here", return_value=False):
+            self.draw()
+        self.assertEqual(self.feature.model.snapshot(now)["trajectory"], (),
+                         '旧轨迹属于标定前的坐标系，必须清掉')
+
     def test_start_event_auto_submits_initial_pose_for_earlier_stroke(self):
         self.feature.session.state.update(running=False, ready=False)
         with patch.object(self.feature, "motion_in_use_here", return_value=False):
@@ -1098,6 +1111,26 @@ class NavigationDrawnRouteTests(unittest.TestCase):
                                         result=dict(running=True, path=path), error=None))
         self.assertEqual(tuple(self.feature.map_panel.plan),
                          tuple((p[0], p[1]) for p in path))
+
+    def test_status_path_ignored_until_this_route_is_launched(self):
+        """重画后车端还报 motion_active 时，上一次的 path 不得贴到新线旁边。"""
+        self.draw()
+        path = ((.2, .2, 0.), (.6, .2, 0.), (1.3, .2, 0.))
+        with patch.object(self.feature, "_busy", return_value=True):
+            self.feature._handle_event(dict(operation="status",
+                                            result=dict(running=True, motion_active=True, path=path),
+                                            error=None))
+        self.assertEqual(self.feature.map_panel.plan, (),
+                         '没发过车就不该把车端残留 path 画回地图')
+
+    def test_follow_path_event_records_the_goal_for_path_refill(self):
+        self.draw()
+        self.feature._handle_event(dict(operation="follow_path", result={}, error=None))
+        self.assertEqual(self.feature._planned_goal, self.feature.goal)
+        path = ((.2, .2, 0.), (.6, .2, 0.), (1.3, .2, 0.))
+        self.feature._handle_event(dict(operation="status",
+                                        result=dict(running=True, path=path), error=None))
+        self.assertTrue(self.feature.map_panel.plan)
 
     def test_clear_route_after_navigation_removes_overlays_and_blocks_refill(self):
         """画线→导航→停止→清路线，旧线与车端 path 不得残留或回填。"""
