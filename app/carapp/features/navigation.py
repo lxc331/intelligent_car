@@ -1698,8 +1698,10 @@ class NavigationFeature(Feature):
         if hasattr(self, "sandbox_label"):
             self.sandbox_label.config(text=self.sandbox.text)
         remote = self.session.snapshot() if self.session else {}
-        config_busy = (self._loading or self.engaged or self._busy()
-                       or remote.get("running") or remote.get("busy"))
+        # engaged / remote.running 是「定位服务已启动」的长期状态，不能拿来禁用
+        # 配置入口；只在车真的在动、载入中或车端正处理操作时短暂禁用。
+        config_busy = (self._loading or self._busy()
+                       or remote.get("motion_active") or remote.get("busy"))
         config_btn = self.__dict__.get("btn_config")
         if config_btn is not None and config_btn.winfo_exists():
             config_btn.config(state="disabled" if config_busy else "normal")

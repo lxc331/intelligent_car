@@ -617,12 +617,23 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(self.feature.ctx.cfg["navigation"]["startup"]["project_path"],
                          "savedMap/sandbox_nav_ready_20261101/sandbox.json")
 
-    def test_config_button_disabled_while_navigation_runs(self):
+    def test_config_button_disabled_only_while_vehicle_is_moving(self):
         self.feature.session = Session()
-        self.feature.session.state.update(running=True)
+        self.feature.session.state.update(running=True, motion_active=True)
         self.feature.on_tick(self.state.snapshot())
         self.assertEqual(str(self.feature.btn_config.cget("state")), "disabled")
-        self.feature.session.state.update(running=False, busy=False)
+        self.feature.session.state.update(running=True, motion_active=False, busy=False)
+        self.feature.on_tick(self.state.snapshot())
+        self.assertEqual(str(self.feature.btn_config.cget("state")), "normal",
+                         '车没动时配置按钮必须恢复可用')
+
+    def test_config_button_available_after_manual_enable(self):
+        """复现：点「启用导航」后服务长期 running，配置按钮不能一直黑。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True, ready=True,
+                                          motion_active=False, busy=False)
+        self.feature.engaged = True
+        self.feature.btn_enable.invoke()
         self.feature.on_tick(self.state.snapshot())
         self.assertEqual(str(self.feature.btn_config.cget("state")), "normal")
 
