@@ -22,6 +22,13 @@ MAP = dict(yaml_text='image: map.pgm\nmode: trinary\nresolution: 0.05\norigin: [
            image_bytes=b'P5\n2 2\n255\n\xfe\xfe\x00\xcd')
 
 
+class ChannelException(Exception):
+    """与 paramiko 同名同文本：触发通道不可用判定。"""
+
+    def __str__(self):
+        return "ChannelException(2, 'Connect failed')"
+
+
 class FakeRemote(NavigationRemote):
     def __init__(self):
         super().__init__('not-a-real-host.invalid','test',password='DO_NOT_PRINT')
@@ -235,6 +242,33 @@ class NavigationRemoteTests(unittest.TestCase):
         for _ in range(3):
             self.assertFalse(remote._heartbeat_round())
         remote._disallow.assert_called_once()
+
+    def test_channel_open_failure_retires_the_ssh_adapter(self):
+        """SSH 通道开不出来时不能继续复用：否则每次 stop/cancel 都再等 6 秒。"""
+        from carapp.core.mapping_remote import MappingRemote
+        remote = NavigationRemote('unused.invalid', 'user')
+        with patch.object(MappingRemote, "_execute",
+                          side_effect=ChannelException(2, "Connect failed")):
+            with self.assertRaises(ChannelException):
+                remote._execute("true")
+        self.assertTrue(remote._closed.is_set())
+        self.assertFalse(remote.connected)
+
+    def test_ordinary_remote_error_keeps_the_ssh_adapter(self):
+        from carapp.core.mapping_remote import MappingRemote
+        remote = NavigationRemote('unused.invalid', 'user')
+        with patch.object(MappingRemote, "_execute",
+                          side_effect=NavigationRemoteError("车端操作失败")):
+            with self.assertRaises(NavigationRemoteError):
+                remote._execute("true")
+        self.assertFalse(remote._closed.is_set())
+
+    def test_heartbeat_stops_retrying_after_the_transport_is_gone(self):
+        remote = NavigationRemote('unused.invalid', 'user')
+        remote._closed.set()
+        remote._lease_exists = True
+        self.assertFalse(remote._heartbeat_round())
+        self.assertTrue(remote._heartbeat_done.is_set())
 
     def test_two_vehicle_heartbeats_do_not_share_a_blocked_channel(self):
         """两台车并行导航：一台车的慢 SSH 不能把另一台的续租一起拖断。"""

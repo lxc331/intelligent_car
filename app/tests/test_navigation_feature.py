@@ -166,6 +166,68 @@ class NavigationFeatureTests(unittest.TestCase):
         self.feature._handle_event(dict(operation="initial_pose", result=dict(queued=True), error=None))
         self.assertIn("排队", self.feature._status_text)
 
+    def test_failed_cancel_retires_session_instead_of_retrying_forever(self):
+        """复现：cancel 失败 → _stop_vehicle 再 cancel → 失败，每秒数次死循环。"""
+        self.session.state.update(connected=True, motion_active=True)
+        with patch.object(self.feature, "_reset_pose") as reset:
+            self.feature._handle_event(dict(operation="cancel", result={},
+                error="ChannelException(2, 'Connect failed')"))
+        self.assertIsNone(self.feature.session)
+        self.assertTrue(self.session.closed)
+        self.assertFalse(self.session.cancels, "停止失败后不得再发一次 cancel")
+        self.assertTrue(reset.called)
+        text = self.feature.error_label.cget("text")
+        self.assertIn("无法结束导航", text)
+        self.assertIn("重新连接", text)
+        # 后续重复事件不得再触发网络操作，也不得抛异常。
+        self.feature._handle_event(dict(operation="cancel", result={},
+            error="ChannelException(2, 'Connect failed')"))
+        self.assertFalse(self.session.cancels)
+        # 没有新事件后，固定错误提示点一次就该消失（原来会被下一条写回）。
+        self.feature._clear_error()
+        self.assertEqual(self.feature.error_label.cget("text"), "")
+        self.assertFalse(self.session.cancels)
+
+    def test_stop_on_disconnected_session_retires_without_another_cancel(self):
+        self.session.state.update(connected=False, motion_active=True)
+        with patch.object(self.feature, "_reset_pose"):
+            self.feature._stop_vehicle()
+        self.assertIsNone(self.feature.session)
+        self.assertTrue(self.session.closed)
+        self.assertFalse(self.session.cancels)
+
+    def test_connect_replaces_a_disconnected_session_even_with_motion_reserved(self):
+        self.session.state.update(connected=False, motion_active=True)
+        created = []
+
+        class FakeSession:
+            def __init__(self, remote):
+                self.remote, self.calls = remote, []
+                self.state = dict(connected=False, running=False, ready=False,
+                                  busy=False, motion_active=False)
+                created.append(self)
+
+            def snapshot(self):
+                return dict(self.state)
+
+            def submit(self, *args, **kwargs):
+                self.calls.append(args)
+                return True
+
+            def request_cancel(self, stop=False):
+                return True
+
+            def close_async(self):
+                pass
+
+        with patch("carapp.features.navigation.NavigationRemote", return_value=object()), \
+                patch("carapp.features.navigation.NavigationSession", FakeSession), \
+                patch.object(self.feature, "_reset_pose"):
+            self.feature.connect()
+        self.assertIsNotNone(self.feature.session)
+        self.assertIsNot(self.feature.session, self.session)
+        self.assertIn(("connect",), created[0].calls)
+
     def test_missing_conditions_are_named_so_the_start_button_explains_itself(self):
         # 新流程：有规划线路才进入就绪条件解释，不再看手动标记的目标。
         self.feature.fitted_path = ((0., 0., 0.), (.1, 0., 0.))

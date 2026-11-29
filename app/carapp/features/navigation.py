@@ -1120,7 +1120,10 @@ class NavigationFeature(Feature):
         return True
 
     def connect(self):
-        if self._loading or self._busy() or self.motion_in_use_here():
+        remote = self.session.snapshot() if self.session else {}
+        # 已断开的会话不构成「正在导航」：如果它还挡着重连，「启用导航」会
+        # 一直停在等待连接直到 30 秒超时，用户再也回不到可用状态。
+        if self._loading or (self._busy() and remote.get("connected")) or self.motion_in_use_here():
             self._notice("请等待地图导入或停车完成，并停止其他运动后再连接。", True)
             return
         self.disconnect()
@@ -1495,12 +1498,44 @@ class NavigationFeature(Feature):
 
     def _stop_vehicle(self):
         """只停「当前操作那台车」的导航；别的车的导航继续。"""
+        session = self.session
+        if session is not None and not session.snapshot().get("connected"):
+            # 连接已断时再发 cancel 只会立刻失败一次，然后回到 _handle_event
+            # 又发一次（见 _abandon_navigation）；直接退役，等 2 秒运动租约。
+            return self._abandon_navigation("车端连接已断开", notice=False)
         self.sandbox.stop()
         self._navigate_after_plan = None
         self._stop_requested = True
-        if self.session:
-            self.session.request_cancel()
+        if session:
+            session.request_cancel()
         self.ctx.stop_base(self._motion_target or self.task_vehicle_id)
+
+    def _abandon_navigation(self, detail, *, notice=True):
+        """车端不可达时退役会话，不再重试停止。
+
+        停止/取消失败后如果继续走 ``_stop_vehicle``，会立刻再发一次 cancel；
+        失败后事件又回到 ``_handle_event``，再次调用 ``_stop_vehicle``，形成
+        每秒数次的死循环：会话里始终有 cancel 在飞，``submit()`` 拒绝所有后
+        续动作，固定错误提示刚被点掉又会被下一条同样的错误写回来。
+
+        车端运动许可是 2 秒租约，撤销失败后到期也会自行停车；这里退役会话、
+        发零速，让「启用导航」能用全新会话重连。
+        """
+        target = self._motion_target or self.task_vehicle_id
+        self.sandbox.stop()
+        self._navigate_after_plan = None
+        self._stop_requested = True
+        self.engaged = False
+        self.ctx.stop_base(target)
+        session, self.session = self.session, None
+        if session is not None:
+            session.close_async()
+            self._retired_sessions.append(session)
+        self._motion_target = ""
+        self._reset_pose("车端连接已断开；点「启用导航」重新连接后再标定位置")
+        if notice:
+            self._notice("无法结束导航（%s）。车端运动租约 2 秒后自动停车；"
+                         "点「启用导航」重新连接。" % detail, True)
 
     def stop_all(self):
         """停所有车的导航（顶部「停止全部」、关闭程序）。"""
@@ -1641,6 +1676,12 @@ class NavigationFeature(Feature):
                 # session: the user only needs to click again once AMCL is up.
                 self._initial_from_route = False
                 self._notice("自动标定位置未提交：%s；可重新绘制路线或点「启用导航」重试。" % error, True)
+                return
+            if op in ("cancel", "stop"):
+                # 停止/取消失败不能再走 _stop_vehicle：那会立刻再发一次 cancel，
+                # 失败后回到这里，形成每秒数次的死循环（现场日志 381 条
+                # 「cancel 失败：ChannelException(2, 'Connect failed')」）。
+                self._abandon_navigation("%s：%s" % (op, error))
                 return
             self._stop_vehicle()
             self._notice("%s 失败：%s" % (op, error), True)

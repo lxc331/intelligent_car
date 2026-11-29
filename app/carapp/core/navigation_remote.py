@@ -99,6 +99,24 @@ class NavigationRemote(MappingRemote):
         self._prepared = False
         self._clock_offset = None
 
+    def _execute(self, command, *args, **kwargs):
+        try:
+            return super()._execute(command, *args, **kwargs)
+        except Exception as exc:
+            # 通道都开不出来说明这条 SSH 连接已经不可用：继续复用它，每个
+            # stop/cancel 都要再等一个 6 秒超时，并反复报同一句 Connect failed。
+            # 标记断开后 cleanup 走「2 秒租约到期自停」的离线路径即可。
+            if self._transport_lost(exc):
+                self._closed.set()
+            raise
+
+    @staticmethod
+    def _transport_lost(exc):
+        return (type(exc).__name__ in ("ChannelException", "SSHException",
+                                       "NoValidConnectionsError")
+                or "Connect failed" in str(exc)
+                or "opening channel" in str(exc))
+
     def _remote(self, operation, scope='container', timeout=12, **values):
         if scope != 'container':
             raise ValueError('导航操作只在 ClawPi 容器中执行')
@@ -178,6 +196,12 @@ class NavigationRemote(MappingRemote):
             return True
         except Exception:
             self._heartbeat_misses = getattr(self,'_heartbeat_misses',0)+1
+            if not self.connected:
+                # 通道已经不可用，继续续租只是每 0.1 s 空转一次；2 秒租约
+                # 到期车端会自行停车，重新连接时会创建新的适配器。
+                self._heartbeat_misses = 0
+                self._heartbeat_done.set()
+                return False
             if self._heartbeat_misses>=3:
                 # Do not silently grant a previous goal after a successful
                 # later heartbeat. The next explicit goal needs a new epoch.
