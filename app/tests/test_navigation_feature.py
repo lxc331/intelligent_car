@@ -666,15 +666,6 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(self.feature.project_path.get(), "changed.json",
                          '弹框隐藏而非销毁，配置输入不该丢')
 
-    def test_dialog_warns_when_both_sources_are_filled(self):
-        """历史配置两项都有时，打开弹框就要说明地图为什么不生效。"""
-        self.feature.project_path.set("savedMap/sandbox_track_20261102/sandbox.json")
-        self.feature.map_path.set("D:/maps/new/map.yaml")
-        with patch.object(self.feature.config_dialog, "deiconify"), \
-                patch.object(self.feature.config_dialog, "lift"):
-            self.feature._open_config_dialog()
-        self.assertIn("只加载沙盘工程", self.feature.config_notice.cget("text"))
-
     def test_save_applies_config_immediately_without_extra_step(self):
         import os
         import tempfile
@@ -688,13 +679,14 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(self.feature.ctx.cfg["navigation"]["startup"]["project_path"],
                          "savedMap/sandbox_nav_ready_20261101/sandbox.json")
 
-    def test_saving_a_new_map_clears_the_project_so_the_map_is_loaded(self):
+    def test_saving_a_new_map_keeps_the_project_path_and_switches_the_source(self):
         """现场 bug：两者都填时自动链路只认工程，新选的地图被静默忽略。"""
         import os
         import tempfile
         startup = self.feature.ctx.cfg["navigation"]["startup"]
         startup.update(project_path="savedMap/sandbox_track_20261102/sandbox.json",
-                       map_path="")
+                       map_path="", source="project")
+        self.feature.load_source.set("project")
         self.feature.project_path.set(startup["project_path"])
         self.feature.map_path.set("")
         self.feature.map_path.set("D:/maps/new/map.yaml")
@@ -703,14 +695,17 @@ class NavigationStartupTests(unittest.TestCase):
                 patch.object(self.feature, "_restart_auto_start"):
             saved = self.feature._save_startup_config(silent=True)
         self.assertEqual(saved["map_path"], "D:/maps/new/map.yaml")
-        self.assertEqual(saved["project_path"], "", "工程路径必须让位给新地图")
-        self.assertEqual(self.feature.project_path.get(), "")
+        self.assertEqual(saved["project_path"], startup["project_path"],
+                         "工程路径要留下备用，不能为了切地图把它删掉")
+        self.assertEqual(saved["source"], "map", "改的是地图，就该按地图加载")
+        self.assertEqual(self.feature.project_path.get(), startup["project_path"])
 
-    def test_switching_to_a_project_clears_the_map_path(self):
+    def test_switching_to_a_project_keeps_the_map_path_and_switches_the_source(self):
         import os
         import tempfile
         startup = self.feature.ctx.cfg["navigation"]["startup"]
-        startup.update(project_path="", map_path="D:/maps/old/map.yaml")
+        startup.update(project_path="", map_path="D:/maps/old/map.yaml", source="map")
+        self.feature.load_source.set("map")
         self.feature.project_path.set("")
         self.feature.map_path.set(startup["map_path"])
         self.feature.project_path.set("savedMap/sandbox_track_20261102/sandbox.json")
@@ -720,25 +715,86 @@ class NavigationStartupTests(unittest.TestCase):
             saved = self.feature._save_startup_config(silent=True)
         self.assertEqual(saved["project_path"],
                          "savedMap/sandbox_track_20261102/sandbox.json")
-        self.assertEqual(saved["map_path"], "")
-        self.assertEqual(self.feature.map_path.get(), "")
+        self.assertEqual(saved["map_path"], "D:/maps/old/map.yaml", "地图路径要保留备用")
+        self.assertEqual(saved["source"], "project")
 
-    def test_changing_both_sources_is_rejected_instead_of_silently_saved(self):
+    def test_changing_both_sources_queues_them_and_the_last_edit_wins(self):
+        """两项不能同时生效，但也不必拒绝保存：按编辑先后排队，队尾生效。"""
         import os
         import tempfile
         startup = self.feature.ctx.cfg["navigation"]["startup"]
-        startup.update(project_path="old/sandbox.json", map_path="old/map.yaml")
+        startup.update(project_path="old/sandbox.json", map_path="old/map.yaml",
+                       source="project")
         self.feature.project_path.set("new/sandbox.json")
         self.feature.map_path.set("new/map.yaml")
         with patch("carapp.config.CONFIG_PATH",
                    os.path.join(tempfile.mkdtemp(), "settings.json")), \
-                patch.object(self.feature, "_restart_auto_start") as restart:
-            self.assertIsNone(self.feature._save_startup_config(silent=True))
-        restart.assert_not_called()
-        self.assertEqual(startup["project_path"], "old/sandbox.json")
-        self.assertEqual(startup["map_path"], "old/map.yaml")
-        self.assertTrue(self.feature.config_notice.cget("text"))
-        self.assertIn("只能选一个", self.feature.config_notice.cget("text"))
+                patch.object(self.feature, "_restart_auto_start"):
+            saved = self.feature._save_startup_config(silent=True)
+        self.assertEqual(saved["project_path"], "new/sandbox.json")
+        self.assertEqual(saved["map_path"], "new/map.yaml")
+        self.assertEqual(saved["source"], "map", "最后改的是地图")
+        self.assertIn("两项都已排队", self.feature.config_notice.cget("text"))
+
+    def test_queue_order_follows_the_edit_order_in_reverse(self):
+        import os
+        import tempfile
+        startup = self.feature.ctx.cfg["navigation"]["startup"]
+        startup.update(project_path="old/sandbox.json", map_path="old/map.yaml",
+                       source="map")
+        self.feature.map_path.set("new/map.yaml")
+        self.feature.project_path.set("new/sandbox.json")
+        with patch("carapp.config.CONFIG_PATH",
+                   os.path.join(tempfile.mkdtemp(), "settings.json")), \
+                patch.object(self.feature, "_restart_auto_start"):
+            saved = self.feature._save_startup_config(silent=True)
+        self.assertEqual(saved["source"], "project", "最后改的是工程")
+
+    def test_explicit_current_source_is_kept_when_paths_are_unchanged(self):
+        """只切换「当前生效」不改路径时，按单选结果保存。"""
+        import os
+        import tempfile
+        startup = self.feature.ctx.cfg["navigation"]["startup"]
+        startup.update(project_path="p/sandbox.json", map_path="m/map.yaml",
+                       source="project")
+        self.feature.project_path.set("p/sandbox.json")
+        self.feature.map_path.set("m/map.yaml")
+        self.feature.load_source.set("map")
+        with patch("carapp.config.CONFIG_PATH",
+                   os.path.join(tempfile.mkdtemp(), "settings.json")), \
+                patch.object(self.feature, "_restart_auto_start"):
+            saved = self.feature._save_startup_config(silent=True)
+        self.assertEqual(saved["source"], "map")
+        self.assertEqual(saved["project_path"], "p/sandbox.json")
+        self.assertEqual(saved["map_path"], "m/map.yaml")
+
+    def test_effective_source_falls_back_when_its_path_is_empty(self):
+        """单选指向空路径时不能存出一个载入不了的配置。"""
+        import os
+        import tempfile
+        startup = self.feature.ctx.cfg["navigation"]["startup"]
+        startup.update(project_path="p/sandbox.json", map_path="", source="project")
+        self.feature.project_path.set("p/sandbox.json")
+        self.feature.map_path.set("")
+        self.feature.load_source.set("map")
+        with patch("carapp.config.CONFIG_PATH",
+                   os.path.join(tempfile.mkdtemp(), "settings.json")), \
+                patch.object(self.feature, "_restart_auto_start"):
+            saved = self.feature._save_startup_config(silent=True)
+        self.assertEqual(saved["source"], "project")
+        self.assertIn("当前生效：沙盘工程", self.feature.config_notice.cget("text"))
+
+    def test_dialog_shows_which_source_is_effective(self):
+        """两项都填时打开弹框，要说清这次到底加载哪一个。"""
+        self.feature.project_path.set("savedMap/sandbox_track_20261102/sandbox.json")
+        self.feature.map_path.set("D:/maps/new/map.yaml")
+        self.feature.load_source.set("")
+        with patch.object(self.feature.config_dialog, "deiconify"), \
+                patch.object(self.feature.config_dialog, "lift"):
+            self.feature._open_config_dialog()
+        self.assertIn("当前生效", self.feature.config_notice.cget("text"))
+        self.assertIn("沙盘工程", self.feature.config_notice.cget("text"))
+        self.assertEqual(self.feature.load_source.get(), "project", "旧配置按工程优先推断")
 
     def test_auto_load_uses_the_map_when_no_project_is_configured(self):
         import os
@@ -754,6 +810,45 @@ class NavigationStartupTests(unittest.TestCase):
         with patch.object(self.feature, "import_map") as import_map:
             self.feature._auto_step_for_task(auto)
         import_map.assert_called_once_with(target)
+        self.assertEqual(auto["stage"], "wait_load")
+
+    def test_auto_load_follows_the_source_even_when_a_project_exists(self):
+        """两项都有值时按 source 加载，不再固定工程优先。"""
+        import os
+        import tempfile
+        folder = tempfile.mkdtemp()
+        target = os.path.join(folder, "map.yaml")
+        with open(target, "w", encoding="utf-8") as stream:
+            stream.write("image: map.pgm\n")
+        self.feature.ctx.cfg["navigation"]["startup"].update(
+            project_path="savedMap/sandbox_track_20261102/sandbox.json",
+            map_path=target, source="map")
+        auto = self.feature._auto = dict(stage="load",
+                                         vehicle_id=self.feature.ctx.active_vehicle_id,
+                                         since=time.monotonic())
+        with patch.object(self.feature.sandbox, "import_project") as load_project, \
+                patch.object(self.feature, "import_map") as import_map:
+            self.feature._auto_step_for_task(auto)
+        import_map.assert_called_once_with(target)
+        load_project.assert_not_called()
+        self.assertEqual(auto["stage"], "wait_load")
+
+    def test_auto_load_falls_back_when_the_effective_source_is_missing(self):
+        import os
+        import tempfile
+        folder = tempfile.mkdtemp()
+        target = os.path.join(folder, "map.yaml")
+        with open(target, "w", encoding="utf-8") as stream:
+            stream.write("image: map.pgm\n")
+        self.feature.ctx.cfg["navigation"]["startup"].update(
+            project_path="no/such/sandbox.json", map_path=target, source="project")
+        auto = self.feature._auto = dict(stage="load",
+                                         vehicle_id=self.feature.ctx.active_vehicle_id,
+                                         since=time.monotonic())
+        with patch.object(self.feature, "import_map") as import_map:
+            self.feature._auto_step_for_task(auto)
+        import_map.assert_called_once_with(target)
+        self.assertIn("回退", self.feature._status_text)
         self.assertEqual(auto["stage"], "wait_load")
 
     def test_config_button_disabled_only_while_vehicle_is_moving(self):
