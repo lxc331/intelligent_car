@@ -1093,6 +1093,40 @@ class NavigationDrawnRouteTests(unittest.TestCase):
             self.feature.on_tick(self.state.snapshot())
         self.assertEqual(str(self.feature.btn_navigate.cget("state")), "normal")
 
+    def test_single_status_timeout_keeps_navigation_alive(self):
+        """弱网下一次状态轮询超时不该停车，也不该把整页置为未启用。"""
+        self.feature.engaged = True
+        stopped = []
+        with patch.object(self.feature, "_stop_vehicle",
+                          side_effect=lambda: stopped.append(True)):
+            self.feature._handle_event(dict(operation="status", result={},
+                                            error="建图远端操作超时；不会自动重启"))
+        self.assertFalse(stopped, "单次超时不能停车")
+        self.assertTrue(self.feature.engaged)
+        self.assertEqual(self.feature._status_failures, 1)
+        self.assertEqual(self.feature.error_label.cget("text"), "",
+                         "单次超时不该占用固定错误条")
+
+    def test_status_timeouts_stop_navigation_only_after_the_retry_limit(self):
+        self.feature.engaged = True
+        stopped = []
+        with patch.object(self.feature, "_stop_vehicle",
+                          side_effect=lambda: stopped.append(True)):
+            for _ in range(self.feature.STATUS_RETRY_LIMIT):
+                self.feature._handle_event(dict(operation="status", result={},
+                                                error="建图远端操作超时；不会自动重启"))
+        self.assertEqual(len(stopped), 1, "只有连续失败到上限才按断线处理")
+        self.assertFalse(self.feature.engaged)
+        self.assertIn("status 失败", self.feature.error_label.cget("text"))
+        self.assertEqual(self.feature._status_failures, 0)
+
+    def test_successful_interaction_clears_the_status_timeout_streak(self):
+        self.feature._status_failures = 2
+        self.feature._handle_event(dict(operation="status",
+                                        result=dict(connected=True, running=True),
+                                        error=None))
+        self.assertEqual(self.feature._status_failures, 0)
+
     def test_drawing_auto_submits_initial_pose_from_stroke_start(self):
         self.feature.session.state.update(running=True, ready=False)
         self.feature.engaged = True

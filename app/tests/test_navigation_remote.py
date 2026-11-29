@@ -12,8 +12,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from carapp.core.navigation_config import LAUNCH_SOURCE, navigation_parameters
-from carapp.core.navigation_remote import (NavigationRemote, NavigationRemoteError,
-                                           remote_command, target_values, validate_bundle)
+from carapp.core.navigation_remote import (TRANSPORT_LOST_LIMIT, NavigationRemote,
+                                           NavigationRemoteError, remote_command,
+                                           target_values, validate_bundle)
 from carapp.core.navigation_remote_scripts import REMOTE_SCRIPT
 from carapp.core.navigation_runtime import NavigationRuntime
 
@@ -243,16 +244,49 @@ class NavigationRemoteTests(unittest.TestCase):
             self.assertFalse(remote._heartbeat_round())
         remote._disallow.assert_called_once()
 
-    def test_channel_open_failure_retires_the_ssh_adapter(self):
-        """SSH 通道开不出来时不能继续复用：否则每次 stop/cancel 都再等 6 秒。"""
+    def test_single_channel_open_failure_keeps_the_ssh_adapter(self):
+        """弱网下一次通道拒绝只是抖动，不能退役整条连接。"""
         from carapp.core.mapping_remote import MappingRemote
         remote = NavigationRemote('unused.invalid', 'user')
         with patch.object(MappingRemote, "_execute",
                           side_effect=ChannelException(2, "Connect failed")):
-            with self.assertRaises(ChannelException):
-                remote._execute("true")
+            for _ in range(TRANSPORT_LOST_LIMIT - 1):
+                with self.assertRaises(ChannelException):
+                    remote._execute("true")
+        self.assertFalse(remote._closed.is_set())
+
+    def test_repeated_channel_failures_retire_the_ssh_adapter(self):
+        """连续开不出通道（车端掉线/sshd 拒绝）才退役，不让调用方无限等待。"""
+        from carapp.core.mapping_remote import MappingRemote
+        remote = NavigationRemote('unused.invalid', 'user')
+        with patch.object(MappingRemote, "_execute",
+                          side_effect=ChannelException(2, "Connect failed")):
+            for _ in range(TRANSPORT_LOST_LIMIT):
+                with self.assertRaises(ChannelException):
+                    remote._execute("true")
         self.assertTrue(remote._closed.is_set())
         self.assertFalse(remote.connected)
+
+    def test_successful_execution_clears_the_channel_failure_streak(self):
+        """抖动与恢复交替时计数必须清零，否则偶发失败会累加成「断线」。"""
+        from carapp.core.mapping_remote import MappingRemote
+        remote = NavigationRemote('unused.invalid', 'user')
+        calls = []
+
+        def flaky(command, *args, **kwargs):
+            calls.append(command)
+            if len(calls) % 2:
+                raise ChannelException(2, "Connect failed")
+            return b""
+
+        with patch.object(MappingRemote, "_execute", side_effect=flaky):
+            for _ in range(2 * TRANSPORT_LOST_LIMIT):
+                try:
+                    remote._execute("true")
+                except ChannelException:
+                    pass
+        self.assertFalse(remote._closed.is_set())
+        self.assertEqual(remote._transport_lost_streak, 0)
 
     def test_ordinary_remote_error_keeps_the_ssh_adapter(self):
         from carapp.core.mapping_remote import MappingRemote

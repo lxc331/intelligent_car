@@ -22,6 +22,12 @@ class NavigationRemoteError(MappingRemoteError):
     pass
 
 
+# 弱网下 sshd 偶发拒绝一条新通道（MaxSessions 排队、丢包重传）并不代表
+# 整条连接已死。单次失败就退役适配器，会把「一次抖动」放大成「整页导航
+# 失效，只能重启」。连续失败到上限才判定断开；中间成功一次即清零。
+TRANSPORT_LOST_LIMIT = 3
+
+
 def remote_command(operation, **values):
     payload = dict(values, op=operation)
     if operation in ('preflight', 'start'):
@@ -98,17 +104,23 @@ class NavigationRemote(MappingRemote):
         self._heartbeat_misses = 0
         self._prepared = False
         self._clock_offset = None
+        self._transport_lost_streak = 0
 
     def _execute(self, command, *args, **kwargs):
         try:
-            return super()._execute(command, *args, **kwargs)
+            result = super()._execute(command, *args, **kwargs)
         except Exception as exc:
-            # 通道都开不出来说明这条 SSH 连接已经不可用：继续复用它，每个
-            # stop/cancel 都要再等一个 6 秒超时，并反复报同一句 Connect failed。
+            # 通道反复开不出来说明这条 SSH 连接已经不可用：继续复用它，每个
+            # stop/cancel 都要再等一个完整超时，并反复报同一句 Connect failed。
             # 标记断开后 cleanup 走「2 秒租约到期自停」的离线路径即可。
+            # 但弱网下偶发一次不算：连续失败到上限才退役。
             if self._transport_lost(exc):
-                self._closed.set()
+                self._transport_lost_streak += 1
+                if self._transport_lost_streak >= TRANSPORT_LOST_LIMIT:
+                    self._closed.set()
             raise
+        self._transport_lost_streak = 0
+        return result
 
     @staticmethod
     def _transport_lost(exc):
@@ -117,7 +129,7 @@ class NavigationRemote(MappingRemote):
                 or "Connect failed" in str(exc)
                 or "opening channel" in str(exc))
 
-    def _remote(self, operation, scope='container', timeout=12, **values):
+    def _remote(self, operation, scope='container', timeout=20, **values):
         if scope != 'container':
             raise ValueError('导航操作只在 ClawPi 容器中执行')
         values.setdefault('token',self.token)
@@ -189,8 +201,9 @@ class NavigationRemote(MappingRemote):
         the car latches motion off by itself.
         """
         try:
-            # 单次卡顿要明显短于 2 s 租约，失败后 0.1 s 就能补租；1.5 s 的
-            # 旧值一次就吃掉大半租约，车端会报「控制心跳中断约 1.4 秒」。
+            # 单次心跳必须明显短于 2 s 租约：超时值再大也只是让「失败」
+            # 晚一点被发现，并不会让晚到的心跳重新生效（车端按发出时刻
+            # 判过期）。弱网的容忍靠下面 3 次重试 + 2 s 租约兜底。
             self._remote('heartbeat',timeout=1.2,**self._intent())
             self._heartbeat_misses = 0
             return True
@@ -272,11 +285,11 @@ class NavigationRemote(MappingRemote):
                         if answer.get('written') != len(chunk):
                             raise NavigationRemoteError('导航文件上传未完成：'+name)
                     descriptors[name] = dict(size=len(raw),sha256=hashlib.sha256(raw).hexdigest())
-                return self._remote('start',timeout=38,files=descriptors,speed=speed,avoid=avoid)
+                return self._remote('start',timeout=55,files=descriptors,speed=speed,avoid=avoid)
             except Exception:
                 self._disallow()
                 try:
-                    self._remote('stop',timeout=12,**self._intent())
+                    self._remote('stop',timeout=20,**self._intent())
                 except Exception:
                     pass
                 self._lease_exists = False
@@ -302,7 +315,7 @@ class NavigationRemote(MappingRemote):
         with self._lock:
             self._disallow()
             return self._remote('initial_pose',values=target_values(x,y,yaw),
-                                epoch=self.capture_intent(),request_timeout=5,timeout=8)
+                                epoch=self.capture_intent(),request_timeout=8,timeout=14)
 
     def plan(self, x, y, yaw, *, start=None):
         """Preview the planner's path; ``start`` previews from a chosen node.
@@ -324,7 +337,7 @@ class NavigationRemote(MappingRemote):
             values['start'] = [origin['x'],origin['y'],origin['yaw']]
         with self._lock:
             return self._remote('plan',values=values,epoch=self.capture_intent(),
-                                request_timeout=18,timeout=21)
+                                request_timeout=25,timeout=30)
 
     def follow_path(self, points, *, project_id, intent_epoch=None, pass_cost=253, verify_path=False):
         from carapp.core.navigation_path import checked_path
@@ -357,11 +370,11 @@ class NavigationRemote(MappingRemote):
             try:
                 # Commit the new grant before submitting the action; the car
                 # must not observe the preceding idle lease as a cancellation.
-                self._remote('heartbeat',timeout=3,**self._intent())
+                self._remote('heartbeat',timeout=5,**self._intent())
                 with self._intent_lock:
                     if epoch != self._intent_epoch or not self._motion_allowed:
                         raise NavigationRemoteError('导航授权提交期间已取消')
-                result = self._remote('follow_path' if _route else 'navigate',values=_route or values,epoch=epoch,request_timeout=8,timeout=11)
+                result = self._remote('follow_path' if _route else 'navigate',values=_route or values,epoch=epoch,request_timeout=12,timeout=18)
                 with self._intent_lock:
                     if epoch != self._intent_epoch:
                         raise NavigationRemoteError('导航请求提交期间已取消')
@@ -381,7 +394,7 @@ class NavigationRemote(MappingRemote):
             return False
         def revoke():
             try:
-                self._remote('revoke',timeout=3,token=token,epoch=epoch,allow=False)
+                self._remote('revoke',timeout=6,token=token,epoch=epoch,allow=False)
             except Exception:
                 pass
         threading.Thread(target=revoke,name='navigation-emergency-revoke',daemon=True).start()
@@ -394,8 +407,8 @@ class NavigationRemote(MappingRemote):
                 return dict(connected=False,running=False,goal_state='canceled',canceled=False,
                             motion_stopped=False,motion_lease_seconds=2.)
             if self._lease_exists:
-                self._remote('revoke',timeout=3,epoch=epoch,allow=False)
-            return self._remote('cancel',epoch=epoch,request_timeout=8,timeout=11)
+                self._remote('revoke',timeout=6,epoch=epoch,allow=False)
+            return self._remote('cancel',epoch=epoch,request_timeout=12,timeout=18)
 
     def stop(self):
         self.request_cancel()
@@ -407,7 +420,7 @@ class NavigationRemote(MappingRemote):
                             motion_stopped=True,motion_lease_seconds=0.,
                             detail='SSH 未连接；车端运动租约最多 2 秒后失效，进程将在会话租约到期后结束')
             try:
-                return self._remote('stop',timeout=12,**self._intent())
+                return self._remote('stop',timeout=20,**self._intent())
             finally:
                 self._lease_exists = False
 

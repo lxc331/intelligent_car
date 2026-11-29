@@ -22,6 +22,10 @@ class NavigationSession:
     late responses before asking the remote adapter for serial confirmation.
     """
 
+    # 连续多少次后台状态查询超时才认定为断线。弱网下单次超时很常见，
+    # 阈值给了重试余地；车端 2 s 运动租约始终由适配器心跳独立维持。
+    STATUS_RETRY_LIMIT = 3
+
     def __init__(self, remote, *, heartbeat_interval=.5):
         self.remote = remote
         self.events = queue.Queue()
@@ -31,6 +35,7 @@ class NavigationSession:
                            busy=False, operation="", motion_active=False,
                            goal_state="idle", detail="未连接导航服务")
         self._epoch = 0
+        self._status_failures = 0
         self._active_operation = ""
         self._pending = None
         self._cancel_pending = None
@@ -134,6 +139,8 @@ class NavigationSession:
         for key in ("connected", "running", "ready", "owned"):
             if key in result:
                 self._state[key] = bool(result[key])
+        if operation == "status":
+            self._status_failures = 0
         if operation == "connect":
             self._state["connected"] = result.get("connected", True)
         if operation == "start":
@@ -184,18 +191,30 @@ class NavigationSession:
             if not stale and operation not in ("cancel", "stop") and result.get("connected") is False:
                 self.request_cancel()
         except Exception as exc:
+            retire_session = False
             with self._lock:
                 stale = epoch != self._epoch or self._closed.is_set()
                 if not stale:
                     self._state["detail"] = str(exc)
-                    if operation in ("connect", "status"):
+                    if operation == "connect":
                         self._state.update(connected=False, ready=False)
+                    elif operation == "status":
+                        # 弱网下单次查询超时不等于断线：保持 connected，让
+                        # 下一轮轮询自行恢复。只有连续失败，或适配器已把
+                        # transport 标记为断开，才翻转连接状态。
+                        self._status_failures += 1
+                        if (self._status_failures >= self.STATUS_RETRY_LIMIT
+                                or not getattr(self.remote, "connected", True)):
+                            self._state.update(connected=False, ready=False)
+                            retire_session = True
                     if operation == "start":
                         self._state.update(running=False, ready=False, owned=False)
                     self._drop_pending_locked("导航连接或操作失败，请重新确认后再操作")
             self.events.put(dict(operation=operation, result=getattr(exc, "partial", {}),
                                  error=str(exc), stale=stale, target=self._target(operation, args)))
-            if operation in ("start", "navigate", "follow_path", "status"):
+            # status 是只读轮询：它超时只说明这次没问到，车端目标仍在执行，
+            # 绝不能因此撤销运动许可或作废 epoch（原来一次抖动就取消导航）。
+            if operation in ("start", "navigate", "follow_path"):
                 # Revoke an uncertain action even when its response was lost.
                 try:
                     self.remote.request_cancel()
@@ -208,6 +227,10 @@ class NavigationSession:
                         pass
                 elif not stale:
                     self.request_cancel()
+            elif retire_session:
+                # 连续查询失败到上限：判定会话不可用，撤销运动许可。车端 2 s
+                # 租约到期会自停；这条 cancel 即使发不出去也不会重试。
+                self.request_cancel()
 
     def _run(self, request):
         while True:

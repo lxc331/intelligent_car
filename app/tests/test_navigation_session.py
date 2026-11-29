@@ -22,6 +22,7 @@ class Remote:
         self.running = False
         self.goal_state = "idle"
         self.motion_active = False
+        self.connected = True
 
     def connect(self):
         self.calls.append("connect")
@@ -204,20 +205,60 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertFalse(session.snapshot()["motion_active"])
         self.assertEqual(backend.calls.count("navigate"), 1)
 
-    def test_status_failure_revokes_motion_and_never_replays_goal_after_recovery(self):
+    def test_single_status_timeout_keeps_connection_and_motion(self):
+        """弱网下一次轮询超时不能停导航：车端目标仍在跑，心跳仍续租。"""
         session, backend = self.session()
         session.submit("navigate", 1., 2., 0.)
         wait_until(lambda: not session.snapshot()["busy"])
+
         def failure():
-            raise RuntimeError("SSH lost")
+            raise TimeoutError("建图远端操作超时；不会自动重启")
+
         backend.status = failure
         session.submit("status")
         wait_until(lambda: not session.snapshot()["busy"])
+        self.assertTrue(session.snapshot()["connected"])
+        self.assertTrue(session.snapshot()["ready"])
+        self.assertTrue(session.snapshot()["motion_active"])
+        self.assertEqual(backend.revoked, 0)
+        self.assertNotIn("cancel", backend.calls)
+        # 网络恢复后仍能继续查询，且绝不会重放旧目标。
+        backend.status = lambda: dict(connected=True, running=True, ready=True,
+                                      goal_state="active", motion_active=True)
+        session.submit("status")
+        wait_until(lambda: not session.snapshot()["busy"])
+        self.assertEqual(backend.calls.count("navigate"), 1)
+
+    def test_status_timeouts_retire_only_after_the_retry_limit(self):
+        session, backend = self.session()
+        session.submit("navigate", 1., 2., 0.)
+        wait_until(lambda: not session.snapshot()["busy"])
+
+        def failure():
+            raise TimeoutError("建图远端操作超时；不会自动重启")
+
+        backend.status = failure
+        for _ in range(NavigationSession.STATUS_RETRY_LIMIT):
+            self.assertTrue(session.submit("status"))
+            wait_until(lambda: not session.snapshot()["busy"])
         self.assertFalse(session.snapshot()["connected"])
         self.assertFalse(session.snapshot()["ready"])
         self.assertGreaterEqual(backend.revoked, 1)
         self.assertFalse(session.submit("navigate", 1., 2., 0.))
         self.assertEqual(backend.calls.count("navigate"), 1)
+
+    def test_status_timeout_with_a_dead_transport_flips_immediately(self):
+        """适配器已把 SSH 标成断开时，不用再等三次重试。"""
+        session, backend = self.session()
+        backend.connected = False
+
+        def failure():
+            raise RuntimeError("建图 SSH 未连接")
+
+        backend.status = failure
+        session.submit("status")
+        wait_until(lambda: not session.snapshot()["busy"])
+        self.assertFalse(session.snapshot()["connected"])
 
     def test_failed_cancel_keeps_uncertain_motion_reserved_until_cleanup(self):
         session, backend = self.session()

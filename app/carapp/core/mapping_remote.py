@@ -23,6 +23,18 @@ class MappingRemoteError(RuntimeError):
     """A bounded remote operation failed; its text contains no login password."""
 
 
+# 沙盘现场是弱 Wi-Fi：车端 sshd 排队、丢包、漫游切换都很常见。原来的
+# 6 s 建连 / 8 s banner / 8 s 认证只够「局域网一切正常」，一次丢包就抛
+# ChannelException(2, 'Connect failed')，上层再把它当成「连接已死」，
+# 整页导航随之失效。这里统一放宽，并集中在一处便于按现场再调。
+CONNECT_TIMEOUT = 12.          # TCP 建连（原 6 s）
+SSH_TIMEOUT = 12.              # 传输层握手（原 6 s）
+SSH_AUTH_TIMEOUT = 20.         # 认证往返（原 8 s）
+SSH_BANNER_TIMEOUT = 20.       # 等待 sshd banner（原 8 s）
+CHANNEL_OPEN_TIMEOUT = 12.     # 单条通道打开上限（原 6 s），仍受调用方 deadline 约束
+SSH_KEEPALIVE = 15             # 保活探测间隔秒（原 10 s）
+
+
 class MappingSaveError(MappingRemoteError):
     """A save failed or only one destination was completed."""
 
@@ -123,13 +135,14 @@ class MappingRemote:
                     ssh.save_host_keys(owner.known_hosts)
 
             client.set_missing_host_key_policy(RememberNewKey())
-            sock = socket.create_connection((self.host, self.port), timeout=6)
+            sock = socket.create_connection((self.host, self.port), timeout=CONNECT_TIMEOUT)
             alias = (self.profile_id + '@' if self.profile_id else '') + self.host
             try:
                 client.connect(alias, port=self.port, sock=sock, username=self.username,
                                password=self._password or None, look_for_keys=not bool(self._password),
-                               allow_agent=not bool(self._password), timeout=6, auth_timeout=8, banner_timeout=8)
-                client.get_transport().set_keepalive(10)
+                               allow_agent=not bool(self._password), timeout=SSH_TIMEOUT,
+                               auth_timeout=SSH_AUTH_TIMEOUT, banner_timeout=SSH_BANNER_TIMEOUT)
+                client.get_transport().set_keepalive(SSH_KEEPALIVE)
                 self.client = client
                 info = self._remote('preflight', _timeout=20, timeout=25)
                 info['connected'] = True
@@ -146,8 +159,8 @@ class MappingRemote:
         """Drain stdout and stderr together, with a wall deadline and byte caps.
 
         The deadline starts **before** ``open_session``: otherwise a slow sshd
-        can hold the caller for the transport's own 6 s channel timeout, which
-        is longer than the car's 2 s motion lease and shows up as
+        can hold the caller for the transport's own channel timeout, which
+        would be longer than the car's 2 s motion lease and shows up as
         「控制心跳中断约 6 秒」 even though the caller asked for 1.5 s.
         """
         self._guard()
@@ -156,7 +169,7 @@ class MappingRemote:
         started = time.monotonic()
         deadline = started + timeout
         channel = self.client.get_transport().open_session(
-            timeout=min(6., max(.1, deadline - started)))
+            timeout=min(CHANNEL_OPEN_TIMEOUT, max(.1, deadline - started)))
         output, error, count = bytearray(), bytearray(), 0
         guard_at = time.monotonic() + 3
         eof = set()

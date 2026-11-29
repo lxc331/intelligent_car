@@ -432,6 +432,8 @@ class NavigationFeature(Feature):
         self.auto_start_enabled = tk.BooleanVar(value=bool(startup.get("enabled", False)))
         self._auto = dict(stage="idle", vehicle_id=None, since=0.)
         self._pending_after_stop = None
+        # 连续的状态轮询超时计数；单次超时只提示，不判定定位失效。
+        self._status_failures = 0
         self._speed_ready = False
         self._speed_job = None
         self.speed.trace_add("write", self._on_speed_changed)
@@ -648,7 +650,12 @@ class NavigationFeature(Feature):
         self._restart_auto_start("速度变更")
 
     # -- 首次打开导航页的自动链路 -------------------------------------------
-    AUTO_TIMEOUT = 30.
+    # 弱网下「建连 + 检查 Nav2/定位/传感器 + 启动」经常要一分钟以上：
+    # TCP 12 s + SSH 认证 20 s + preflight 25 s + start 55 s。原来 30 s 会在
+    # 车端只是慢一点时直接判超时，用户只能反复点「启用导航」。
+    AUTO_TIMEOUT = 120.
+    # 状态轮询超时不再等同于定位失效（见 _handle_event）。
+    STATUS_RETRY_LIMIT = 3
 
     def _reset_for_fresh_start(self):
         """清掉上一次导航/绘制留下的一切状态，等同首次打开本页。"""
@@ -684,6 +691,7 @@ class NavigationFeature(Feature):
         self._navigate_after_plan = None
         self._planned_goal = None
         self._last_goal_state = ""
+        self._status_failures = 0
         self._last_frame = None
         self._reported_paths.clear()
         self._reset_pose()          # 同时清掉 model 里的 pose / trajectory
@@ -1683,6 +1691,18 @@ class NavigationFeature(Feature):
                 # 「cancel 失败：ChannelException(2, 'Connect failed')」）。
                 self._abandon_navigation("%s：%s" % (op, error))
                 return
+            if op == "status":
+                # 弱网下单次状态查询超时是常态：车端 docker exec 要排队，Wi-Fi
+                # 也会丢包。原实现在这里直接 _stop_vehicle 并把整页置为未启用，
+                # 一次抖动就等于一次「全面失效」。连续失败到上限才按断线处理，
+                # 期间车端 2 s 租约仍由心跳独立维持。
+                self._status_failures += 1
+                if self._status_failures < self.STATUS_RETRY_LIMIT:
+                    if self._status_failures > 1:
+                        self._notice("网络不稳定，正在重试状态查询（%d/%d）"
+                                     % (self._status_failures, self.STATUS_RETRY_LIMIT))
+                    return
+                self._status_failures = 0
             self._stop_vehicle()
             self._notice("%s 失败：%s" % (op, error), True)
             if op in ("start", "connect", "status"):
@@ -1690,6 +1710,8 @@ class NavigationFeature(Feature):
                 self.model.clear_map_pose()
                 self._paint("set_localization", False, "定位服务未启动或连接失效，请查看上方状态")
             return
+        # 任意一次成功的长连接交互都说明通道还活着：把偶发超时计数清掉。
+        self._status_failures = 0
         if self._record:
             paths = result.get("temporary_paths") or result.get("remote_files") or []
             paths = [path for path in paths if path not in self._reported_paths]
