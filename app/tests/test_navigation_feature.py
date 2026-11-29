@@ -764,6 +764,43 @@ class NavigationStartupTests(unittest.TestCase):
         self.feature.btn_enable.invoke()
         self.assertNotEqual(self.feature._auto["stage"], "idle")
 
+    def test_enable_button_only_starts_when_service_is_off(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=False, busy=False)
+        with patch.object(self.feature, "_stop_vehicle") as stop, \
+                patch.object(self.feature, "finish") as finish, \
+                patch.object(self.feature, "_clear_route") as clear:
+            self.feature.btn_enable.invoke()
+            stop.assert_not_called()
+            finish.assert_not_called()
+            clear.assert_not_called()
+        self.assertEqual(self.feature._auto["stage"], "load")
+
+    def test_enable_button_restarts_full_chain_when_service_is_on(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True, ready=True,
+                                          motion_active=False, busy=False)
+        self.feature.engaged = True
+        self.feature.drawn_line = ((0., 0.), (.3, 0.))
+        self.feature.map_panel.set_drawn_line(self.feature.drawn_line)
+        with patch.object(self.feature, "_stop_vehicle") as stop, \
+                patch.object(self.feature, "finish") as finish:
+            self.feature.btn_enable.invoke()
+            stop.assert_called_once()
+            finish.assert_called_once()
+        self.assertEqual(self.feature._auto["stage"], "stopping")
+        self.assertEqual(self.feature.drawn_line, ())
+        self.assertEqual(self.feature.fitted_path, ())
+        self.assertEqual(self.feature.map_panel.drawn, ())
+
+    def test_enable_button_restarts_even_while_vehicle_is_moving(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True, motion_active=True, busy=False)
+        with patch.object(self.feature, "_stop_vehicle") as stop:
+            self.feature.btn_enable.invoke()
+            stop.assert_called_once()
+        self.assertEqual(self.feature._auto["stage"], "stopping")
+
     def test_auto_chain_loads_project_then_connects_then_starts(self):
         self.feature.bundle = types.SimpleNamespace()
         self.feature.session = Session()

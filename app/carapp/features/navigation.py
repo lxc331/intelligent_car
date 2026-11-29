@@ -652,19 +652,26 @@ class NavigationFeature(Feature):
     AUTO_TIMEOUT = 30.
 
     def _restart_auto_start(self, reason="启动流程"):
-        """配置/参数变更或手动「启用导航」：服务在跑就先结束，再载入并重启。"""
+        """「启用导航」：服务未启用只启动；已启用则完整重启。
+
+        重启顺序：停止导航 → 清空地图绘制 → 结束导航服务 → 加载配置 → 启用导航。
+        加载配置与启用由自动状态机的 load → wait_load → wait_connect 完成后执行。
+        """
         self._clear_error()
-        if self._busy():
-            return self._notice("导航正在运行，请先停止再重新执行启动流程。", True)
         remote = self.session.snapshot() if self.session else {}
-        stopping = bool(remote.get("running") or remote.get("busy"))
-        if stopping:
+        running = bool(remote.get("running") or remote.get("busy"))
+        if running:
+            # 车正在导航也不拒绝：重启流程自己负责先停运动再结束服务。
+            self._stop_vehicle()
+            self._clear_route()
             self.finish()
-        self._auto = dict(stage="stopping" if stopping else "load",
+        self._auto = dict(stage="stopping" if running else "load",
                           vehicle_id=self.ctx.active_vehicle_id,
                           since=time.monotonic())
         self._notice("已重新执行%s：%s" % (
-            reason, "先结束导航服务，再载入并重启" if stopping else "直接载入配置并启动"))
+            reason,
+            "停止导航 → 清空绘制 → 结束服务 → 重载配置 → 启动" if running
+            else "直接载入配置并启动"))
 
     def _auto_start_step(self):
         auto = self.__dict__.get("_auto")
