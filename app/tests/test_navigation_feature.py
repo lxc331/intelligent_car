@@ -228,6 +228,48 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertIsNot(self.feature.session, self.session)
         self.assertIn(("connect",), created[0].calls)
 
+    def test_connect_replaces_a_session_whose_ssh_transport_died(self):
+        """会话还说 connected，但适配器已断开：不能让残废会话挡住重连。"""
+        self.session.state.update(connected=True, motion_active=True)
+        self.session.remote = types.SimpleNamespace(connected=False)
+        created = []
+
+        class FakeSession:
+            def __init__(self, remote):
+                self.remote, self.calls = remote, []
+                self.state = dict(connected=False, running=False, ready=False,
+                                  busy=False, motion_active=False)
+                created.append(self)
+
+            def snapshot(self):
+                return dict(self.state)
+
+            def submit(self, *args, **kwargs):
+                self.calls.append(args)
+                return True
+
+            def request_cancel(self, stop=False):
+                return True
+
+            def close_async(self):
+                pass
+
+        with patch("carapp.features.navigation.NavigationRemote", return_value=object()), \
+                patch("carapp.features.navigation.NavigationSession", FakeSession), \
+                patch.object(self.feature, "_reset_pose"):
+            self.feature.connect()
+        self.assertIsNotNone(self.feature.session)
+        self.assertIsNot(self.feature.session, self.session)
+        self.assertIn(("connect",), created[0].calls)
+
+    def test_start_reports_a_dead_ssh_instead_of_retrying_a_zombie(self):
+        self.feature.bundle = types.SimpleNamespace(source_path=Path("offline.yaml"))
+        self.feature.session.state.update(connected=True, running=False, ready=False)
+        self.feature.session.remote = types.SimpleNamespace(connected=False)
+        self.feature.start()
+        self.assertIn("SSH 连接已断开", self.feature._status_text)
+        self.assertIn("启用导航", self.feature._status_text)
+
     def test_missing_conditions_are_named_so_the_start_button_explains_itself(self):
         # 新流程：有规划线路才进入就绪条件解释，不再看手动标记的目标。
         self.feature.fitted_path = ((0., 0., 0.), (.1, 0., 0.))

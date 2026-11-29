@@ -260,6 +260,36 @@ class NavigationSessionTests(unittest.TestCase):
         wait_until(lambda: not session.snapshot()["busy"])
         self.assertFalse(session.snapshot()["connected"])
 
+    def test_adapter_death_is_reported_without_an_operation_in_flight(self):
+        """服务已停、没有轮询时，适配器断了也要立刻如实回报。"""
+        session, backend = self.session(running=False)
+        self.assertTrue(session.snapshot()["connected"])
+        backend.connected = False
+        state = session.snapshot()
+        self.assertFalse(state["connected"])
+        self.assertFalse(state["ready"])
+        self.assertIn("SSH", state["detail"])
+
+    def test_failed_operation_on_a_dead_transport_retires_the_connection(self):
+        """start 报「建图 SSH 已关闭」后不能再提交操作，否则只能重启应用。"""
+        session, backend = self.session(running=False)
+
+        def failure(*args, **kwargs):
+            backend.connected = False
+            raise RuntimeError("建图 SSH 已关闭")
+
+        backend.start = failure
+        self.assertTrue(session.submit("start", {}))
+        events, end = [], time.monotonic() + 2
+        while time.monotonic() < end and not events:
+            events = [event for event in session.drain()
+                      if event["operation"] == "start"]
+            time.sleep(.005)
+        self.assertTrue(events)
+        self.assertIn("建图 SSH 已关闭", events[0]["error"])
+        self.assertFalse(session.snapshot()["connected"])
+        self.assertFalse(session.submit("start", {}))
+
     def test_failed_cancel_keeps_uncertain_motion_reserved_until_cleanup(self):
         session, backend = self.session()
         session.submit("navigate", 1., 2., 0.)

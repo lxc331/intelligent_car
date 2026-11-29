@@ -46,7 +46,15 @@ class NavigationSession:
 
     def snapshot(self):
         with self._lock:
-            return dict(self._state)
+            state = dict(self._state)
+            if state["connected"] and not getattr(self.remote, "connected", True):
+                # 适配器已经断开，但可能没有任何在跑的操作去发现它（例如服务
+                # 已停、没有轮询）。这里如实回报，界面才不会长时间显示「已连接」
+                # 却点什么失败什么。
+                self._state.update(connected=False, ready=False,
+                                   detail="与车端的 SSH 连接已断开")
+                state = dict(self._state)
+            return state
 
     def submit(self, operation, *args, **kwargs):
         if operation not in _OPERATIONS:
@@ -209,6 +217,12 @@ class NavigationSession:
                             retire_session = True
                     if operation == "start":
                         self._state.update(running=False, ready=False, owned=False)
+                    if not getattr(self.remote, "connected", True):
+                        # 适配器已把 transport 判为断开（连续通道失败后 _closed，
+                        # 或已 close）。任何操作失败都必须翻转连接状态，否则
+                        # 会话变僵尸：界面仍显示已连接，「启用导航」也继续复用它，
+                        # 之后每个动作只会报「建图 SSH 已关闭」，只能重启应用。
+                        self._state.update(connected=False, ready=False)
                     self._drop_pending_locked("导航连接或操作失败，请重新确认后再操作")
             self.events.put(dict(operation=operation, result=getattr(exc, "partial", {}),
                                  error=str(exc), stale=stale, target=self._target(operation, args)))

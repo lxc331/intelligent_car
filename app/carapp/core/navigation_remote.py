@@ -145,6 +145,8 @@ class NavigationRemote(MappingRemote):
     def connect(self):
         # MappingRemote.connect calls this overridden _remote('preflight'), so
         # the common host key/authentication code never starts or probes SLAM.
+        # 新建连接重新计数：上一次会话残留的失败次数不能算到这条连接头上。
+        self._transport_lost_streak = 0
         return super().connect()
 
     def capture_intent(self):

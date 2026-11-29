@@ -1210,11 +1210,19 @@ class NavigationFeature(Feature):
             "旧路网仅作预览；实车沿道路行驶请先配准并导入沙盘工程。"))
         return True
 
+    def _session_transport_dead(self):
+        """会话还在，但适配器的 SSH 已经不可用（_closed 或 transport 失效）。"""
+        session = self.session
+        remote = getattr(session, "remote", None)
+        return remote is not None and not getattr(remote, "connected", True)
+
     def connect(self):
         remote = self.session.snapshot() if self.session else {}
         # 已断开的会话不构成「正在导航」：如果它还挡着重连，「启用导航」会
-        # 一直停在等待连接直到 30 秒超时，用户再也回不到可用状态。
-        if self._loading or (self._busy() and remote.get("connected")) or self.motion_in_use_here():
+        # 一直停在等待连接直到超时，用户再也回不到可用状态。除了「状态说断开」，
+        # 还要看适配器本身——会话可能仍报 connected，而 SSH 传输层已经死了。
+        alive = bool(remote.get("connected")) and not self._session_transport_dead()
+        if self._loading or (self._busy() and alive) or self.motion_in_use_here():
             self._notice("请等待地图导入或停车完成，并停止其他运动后再连接。", True)
             return
         self.disconnect()
@@ -1264,6 +1272,8 @@ class NavigationFeature(Feature):
         st = self.task_state().snapshot()
         if not self.bundle or self._loading:
             return self._notice("请先导入地图。", True)
+        if self._session_transport_dead():
+            return self._notice("与车端的 SSH 连接已断开，请点「启用导航」重新连接。", True)
         if not remote.get("connected") or not st.get("ws_connected"):
             return self._notice("请先连接 ROS 和导航服务。", True)
         if remote.get("running") or self._busy() or self.motion_in_use_here():
