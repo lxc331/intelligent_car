@@ -637,6 +637,28 @@ class NavigationStartupTests(unittest.TestCase):
         self.feature.on_tick(self.state.snapshot())
         self.assertEqual(str(self.feature.btn_config.cget("state")), "normal")
 
+    def test_background_status_poll_does_not_flicker_config_button(self):
+        """复现：绘制完路线后 status 每 0.5s 轮询，busy 脉冲不得让按钮闪。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True, ready=True, motion_active=False,
+                                          busy=True, operation="status")
+        self.feature.on_tick(self.state.snapshot())
+        self.assertEqual(str(self.feature.btn_config.cget("state")), "normal",
+                         '后台 status 轮询不算忙，配置按钮不能跟着闪')
+        # 前台操作（非 status）仍然应该短暂禁用
+        self.feature.session.state.update(busy=True, operation="initial_pose")
+        self.feature.on_tick(self.state.snapshot())
+        self.assertEqual(str(self.feature.btn_config.cget("state")), "disabled")
+
+    def test_unchanged_button_state_is_not_rewritten_every_tick(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True, motion_active=False, busy=False)
+        self.feature.on_tick(self.state.snapshot())
+        button = self.feature.btn_config
+        with patch.object(button, "config", wraps=button.config) as config:
+            self.feature.on_tick(self.state.snapshot())
+            config.assert_not_called()
+
     def test_enable_navigation_button_reruns_startup_chain(self):
         self.feature._auto["stage"] = "done"
         self.feature.btn_enable.invoke()

@@ -1754,19 +1754,28 @@ class NavigationFeature(Feature):
             self.sandbox_label.config(text=self.sandbox.text)
         remote = self.session.snapshot() if self.session else {}
         # engaged / remote.running 是「定位服务已启动」的长期状态，不能拿来禁用
-        # 配置入口；只在车真的在动、载入中或车端正处理操作时短暂禁用。
+        # 配置入口。remote.busy 只在车端正处理前台操作时才算忙——后台每 0.5s
+        # 一次的 status 轮询也会把 busy 置 True，照单全收按钮就会周期性变灰。
+        foreground_busy = bool(remote.get("busy")) and remote.get("operation") != "status"
         config_busy = (self._loading or self._busy()
-                       or remote.get("motion_active") or remote.get("busy"))
-        config_btn = self.__dict__.get("btn_config")
-        if config_btn is not None and config_btn.winfo_exists():
-            config_btn.config(state="disabled" if config_busy else "normal")
-        btn = self.__dict__.get("btn_import")
-        if btn is not None and btn.winfo_exists():
-            btn.config(state="disabled" if self._loading or self.engaged or self._busy() else "normal")
-        self.btn_navigate.config(state="normal" if self._route_ready() and self._ready() and not self._busy() else "disabled")
+                       or remote.get("motion_active") or foreground_busy)
+        self._set_button_state("btn_config", not config_busy)
+        self._set_button_state("btn_import",
+                               not (self._loading or self.engaged or self._busy()))
+        self._set_button_state("btn_navigate",
+                               self._route_ready() and self._ready() and not self._busy())
         self._show_ready_hint()
         self.map_panel.on_tick(st)
         self.cam.on_tick(st)
+
+    def _set_button_state(self, name, enabled):
+        """只在状态真正变化时改写按钮：每帧重设 state 在 Windows 上会闪。"""
+        button = self.__dict__.get(name)
+        if button is None or not button.winfo_exists():
+            return
+        state = "normal" if enabled else "disabled"
+        if str(button.cget("state")) != state:
+            button.config(state=state)
 
     def _ensure_frames(self):
         """每台车一条按车帧通道；导航录像的关键帧必须来自它自己那台车。"""
