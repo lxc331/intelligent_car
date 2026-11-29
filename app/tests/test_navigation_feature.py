@@ -561,6 +561,28 @@ class NavigationPerVehicleTests(unittest.TestCase):
         self.assertFalse(session_a.closed, "切车不能断开 1 号车的导航会话")
         self.assertIs(self.feature._task(ID_A).session, session_a)
 
+    def test_enabling_the_second_vehicle_keeps_the_first_chain_running(self):
+        """复现：1 号车点启用后切到 2 号车再启用，1 号车停在「定位未启动」。"""
+        a = self.feature._task(ID_A)
+        b = self.feature._task(ID_B)
+        self.switch(ID_A)
+        with patch.object(self.feature, "_auto_step_for_task"):
+            self.feature._restart_auto_start("测试")
+        first = a._auto
+        self.assertEqual(first["stage"], "load")
+        self.switch(ID_B)
+        with patch.object(self.feature, "_auto_step_for_task"):
+            self.feature._restart_auto_start("测试")
+        self.assertEqual(b._auto["stage"], "load")
+        self.assertIsNot(a._auto, b._auto, "两台车的自动链路必须是各自独立的")
+        self.assertIs(a._auto, first, "1 号车已排队的链路不能被 2 号车覆盖")
+        self.assertIn(a._auto["stage"], ("load", "wait_load"))
+        with patch.object(self.feature, "_auto_step_for_task") as step:
+            self.feature._auto_start_step()
+        advanced = [call.args[0] for call in step.call_args_list]
+        self.assertIn(a._auto, advanced, "后台 tick 要同时推进两台车的链路")
+        self.assertIn(b._auto, advanced)
+
 
 class NavigationBackgroundLeaseTests(unittest.TestCase):
     """两台车并行导航：后台车暂时没画面也不能被撤销运动租约。"""

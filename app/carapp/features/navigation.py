@@ -47,6 +47,7 @@ _NAV_FIELDS = frozenset((
     "_reported_paths", "_stop_requested", "_map_label_text", "_status_text",
     "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
     "drawn_line", "fitted_path", "snapped_path", "snapped_nodes", "_initial_from_route",
+    "_auto",
 ))
 
 
@@ -114,6 +115,8 @@ class NavigationTask(VehicleTask):
         self.snapped_path = ()
         self.snapped_nodes = ()
         self._initial_from_route = False
+        # 「启用导航」的自动链路按车存放：两台车可以同时各自在启动途中。
+        self._auto = dict(stage="idle", vehicle_id=vehicle_id, since=0.)
 
     @staticmethod
     def _identity_of(feature, vehicle_id):
@@ -430,7 +433,6 @@ class NavigationFeature(Feature):
         self.project_path = tk.StringVar(value=startup.get("project_path") or "")
         self.map_path = tk.StringVar(value=startup.get("map_path") or "")
         self.auto_start_enabled = tk.BooleanVar(value=bool(startup.get("enabled", False)))
-        self._auto = dict(stage="idle", vehicle_id=None, since=0.)
         self._pending_after_stop = None
         # 连续的状态轮询超时计数；单次超时只提示，不判定定位失效。
         self._status_failures = 0
@@ -759,7 +761,7 @@ class NavigationFeature(Feature):
         if running:
             self.finish()
         self._auto = dict(stage="stopping" if running else "load",
-                          vehicle_id=self.ctx.active_vehicle_id,
+                          vehicle_id=self.task_vehicle_id,
                           since=time.monotonic())
         self._notice("已重新执行%s：%s" % (
             reason,
@@ -767,18 +769,25 @@ class NavigationFeature(Feature):
             else "清空全部状态 → 载入配置并启动"))
 
     def _auto_start_step(self):
-        auto = self.__dict__.get("_auto")
-        if not auto or auto["stage"] in ("idle", "done", "failed"):
+        """推进每台车各自的自动链路。
+
+        链路状态必须按车存放：给 2 号车点「启用导航」时若把 1 号车还在
+        排队的 load/connect/start 覆盖掉，1 号车就会停在「导航定位未启动」，
+        而且没有任何提示。
+        """
+        registry = self.__dict__.get("_nav")
+        if registry is None:
             return
-        if time.monotonic() - auto["since"] > self.AUTO_TIMEOUT:
-            auto["stage"] = "failed"
-            return self._notice("自动启动超时；请在「修改配置」里手动连接并检查。", True)
-        try:
-            task = self._task(auto["vehicle_id"])
-        except Exception:
-            auto["stage"] = "failed"
-            return
-        self._run(task, self._auto_step_for_task, auto)
+        for _vid, task in registry.items():
+            auto = task.__dict__.get("_auto")
+            if not auto or auto.get("stage") in (None, "idle", "done", "failed"):
+                continue
+            if time.monotonic() - auto["since"] > self.AUTO_TIMEOUT:
+                auto["stage"] = "failed"
+                self._run(task, self._notice,
+                          "自动启动超时；请在「修改配置」里手动连接并检查。", True)
+                continue
+            self._run(task, self._auto_step_for_task, auto)
 
     def _auto_step_for_task(self, auto):
         stage = auto["stage"]
