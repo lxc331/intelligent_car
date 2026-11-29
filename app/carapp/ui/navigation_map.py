@@ -255,6 +255,24 @@ class NavigationMapPanel(MapPanel):
             self.on_pose(self.mode, *point, yaw)
         return "break"
 
+    def clear_route_overlays(self):
+        """立即清掉本次绘制/规划的全部覆盖层，不等下一帧重绘。
+
+        路网底图（nav_network）与小车位姿（vehicle）保留。
+        """
+        self.drawn = self.fitted = self.snapped = ()
+        self._drawing = ()
+        self.plan = ()
+        self.route = ()
+        self.goal = self.start = self.initial = None
+        self._start_id = None
+        self._selection = None
+        self._selection_error = ""
+        self._render_key = None
+        for tag in ("nav_drawn", "nav_fitted", "nav_snapped", "nav_path",
+                    "nav_goal", "nav_start", "nav_initial", "nav_draw", "nav_select"):
+            self.canvas.delete(tag)
+
     def _stroke(self, points, color, width, tag, geometry):
         if len(points) < 2:
             return

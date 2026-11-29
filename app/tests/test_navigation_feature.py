@@ -982,6 +982,38 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertIn("已对齐", note)
         self.assertEqual(points, self.feature.fitted_path)
 
+    def test_status_path_still_drawn_while_route_exists(self):
+        self.draw()
+        self.feature._planned_goal = self.feature.goal
+        path = ((.2, .2, 0.), (.6, .2, 0.), (1.3, .2, 0.))
+        self.feature._handle_event(dict(operation="status",
+                                        result=dict(running=True, path=path), error=None))
+        self.assertEqual(tuple(self.feature.map_panel.plan),
+                         tuple((p[0], p[1]) for p in path))
+
+    def test_redraw_after_navigation_clears_all_overlays_and_blocks_refill(self):
+        """复现：画线→导航→停止→重绘，旧线与车端 path 不得残留或回填。"""
+        self.draw()
+        self.feature._planned_goal = self.feature.goal
+        path = ((.2, .2, 0.), (.6, .2, 0.), (1.3, .2, 0.))
+        self.feature._handle_event(dict(operation="status",
+                                        result=dict(running=True, path=path), error=None))
+        self.assertTrue(self.feature.map_panel.plan)
+        with patch.object(self.feature, "_busy", return_value=False):
+            self.feature.redraw_path()
+        for field in ("drawn", "fitted", "snapped", "plan", "route"):
+            self.assertEqual(getattr(self.feature.map_panel, field), ())
+        self.assertIsNone(self.feature.map_panel.initial)
+        self.assertIsNone(self.feature.map_panel.goal)
+        for tag in ("nav_drawn", "nav_fitted", "nav_snapped", "nav_path",
+                    "nav_goal", "nav_start", "nav_initial", "nav_draw"):
+            self.assertFalse(self.feature.map_panel.canvas.find_withtag(tag))
+        # 重绘后车端仍在回报旧 path，不得再画回来。
+        self.feature._handle_event(dict(operation="status",
+                                        result=dict(running=True, path=path), error=None))
+        self.assertEqual(self.feature.map_panel.plan, ())
+        self.assertFalse(self.feature.map_panel.canvas.find_withtag("nav_path"))
+
 
 if __name__ == "__main__":
     unittest.main()

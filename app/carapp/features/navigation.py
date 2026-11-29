@@ -1248,9 +1248,14 @@ class NavigationFeature(Feature):
         self._initial_from_route = False
         for name, value in (("set_drawn_line", ()), ("set_fitted", ()),
                             ("set_snapped", ()), ("set_plan", []),
-                            ("set_route", ()), ("set_goal", None)):
+                            ("set_route", ()), ("set_goal", None),
+                            ("set_initial", None)):
             self._paint(name, value)
         self._paint("set_start", None)
+        # 立即删掉画布上的旧线，不等下一帧重绘。
+        panel = self.__dict__.get("map_panel")
+        if panel is not None:
+            panel.clear_route_overlays()
 
     def redraw_path(self):
         if self._busy():
@@ -1648,7 +1653,11 @@ class NavigationFeature(Feature):
             self._accept_navigation_pose(event)
         if op == "status":
             self.sandbox.on_status(result)
-        if "path" in result and op == "status" and (self._busy() or self._planned_goal == self.goal):
+        # goal/_planned_goal 同为 None 时原条件恒真，会把停止导航后的旧车端
+        # 路径反复画回地图；要求本次确实有绘制线路且规划目标有效才回填。
+        if ("path" in result and op == "status" and self._route_ready()
+                and (self._busy() or (self._planned_goal is not None
+                                      and self._planned_goal == self.goal))):
             self._paint("set_plan", result["path"])
         phase = result.get("goal_state")
         if phase and phase != self._last_goal_state:
