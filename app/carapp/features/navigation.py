@@ -468,19 +468,50 @@ class NavigationFeature(Feature):
         path = Path(value)
         return str(path if path.is_absolute() else Path(APP_DIR) / path)
 
+    def _config_hint(self, text, error=False):
+        """弹框内的即时反馈；弹框挡住主界面状态栏，不能只写 _notice。"""
+        label = self.__dict__.get("config_notice")
+        if label is not None and label.winfo_exists():
+            label.config(text=str(text), fg=theme.ERR if error else theme.OK)
+
     def _save_startup_config(self, silent=False):
         cfg = self.ctx.cfg
         nav = cfg.setdefault("navigation", {})
+        saved = nav.get("startup") or {}
+        project = self.project_path.get().strip()
+        map_file = self.map_path.get().strip()
+        # 自动链路的 load 阶段是 if 工程 elif 地图：两个都填时地图永远不生效。
+        # 现场「换了地图保存后还是旧图」就是这里静默吞掉了选择。以用户本次
+        # 真正改动的那一项为准，并清空另一项，不让保存看起来成功却没用。
+        if project and map_file:
+            project_changed = project != str(saved.get("project_path") or "").strip()
+            map_changed = map_file != str(saved.get("map_path") or "").strip()
+            if map_changed and not project_changed:
+                self.project_path.set("")
+                project = ""
+                dropped = "沙盘工程"
+            elif project_changed and not map_changed:
+                self.map_path.set("")
+                map_file = ""
+                dropped = "地图 YAML"
+            else:
+                message = "沙盘工程与地图 YAML 只能选一个：请清空其中一项再保存。"
+                self._config_hint(message, True)
+                self._notice(message, True)
+                return None
+            self._config_hint("已清空%s，按当前选择保存。" % dropped)
         nav["startup"] = dict(enabled=bool(self.auto_start_enabled.get()),
-                              project_path=self.project_path.get().strip(),
-                              map_path=self.map_path.get().strip(),
+                              project_path=project,
+                              map_path=map_file,
                               username=self.username.get().strip() or "pi")
         save_preferences(cfg, ("navigation",))
         # 保存即生效：直接把新配置送进自动链路，不再需要额外的「载入」步骤。
         # 运行中 _restart_auto_start 会自己给出提示，不在下面覆盖它。
         self._restart_auto_start("配置变更")
+        source = "沙盘工程" if project else ("地图 YAML" if map_file else "未指定路径")
+        self._config_hint("已保存：按%s加载。" % source)
         if not silent and not self._busy():
-            self._notice("启动配置已保存并立即生效。")
+            self._notice("启动配置已保存并立即生效（来源：%s）。" % source)
         return nav["startup"]
 
     def _build_config_dialog(self):
@@ -500,7 +531,7 @@ class NavigationFeature(Feature):
             box.pack(fill="x", pady=4)
             return box
 
-        def path_row(box, label, variable, title, filetypes):
+        def path_row(box, label, variable, title, filetypes, clear=None):
             line = tk.Frame(box, bg=theme.PANEL)
             line.pack(fill="x", pady=2)
             tk.Label(line, text=label, width=10, anchor="w", bg=theme.PANEL,
@@ -513,14 +544,23 @@ class NavigationFeature(Feature):
                     initialdir=str(Path(APP_DIR) / "savedMap"), filetypes=filetypes)
                 if chosen:
                     variable.set(chosen)
+                    if clear is not None and clear.get().strip():
+                        # 自动链路按「沙盘工程优先」加载，另一个路径留着会让
+                        # 这次选择被静默忽略（现场表现：换了地图还是旧图）。
+                        clear.set("")
+                        self._config_hint("已选择%s，另一项路径已清空。" % label)
 
             self._button(line, "浏览…", browse)
 
         cfg_box = section("启动配置（保存后立即生效）")
         path_row(cfg_box, "沙盘工程", self.project_path, "选择沙盘工程 sandbox.json",
-                 [("沙盘工程", "sandbox.json")])
+                 [("沙盘工程", "sandbox.json")], clear=self.map_path)
         path_row(cfg_box, "地图 YAML", self.map_path, "选择已保存的地图 YAML",
-                 [("ROS 地图", "*.yaml *.yml")])
+                 [("ROS 地图", "*.yaml *.yml")], clear=self.project_path)
+        tk.Label(cfg_box, text="沙盘工程与地图 YAML 二选一：选其中一个会自动清空另一个；"
+                              "两个都填时只加载沙盘工程。",
+                 anchor="w", justify="left", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                 font=theme.FONT_SMALL, wraplength=560).pack(fill="x", pady=(2, 0))
         line = tk.Frame(cfg_box, bg=theme.PANEL)
         line.pack(fill="x", pady=2)
         tk.Label(line, text="SSH 用户", bg=theme.PANEL, fg=theme.TEXT_DIM,
@@ -534,6 +574,11 @@ class NavigationFeature(Feature):
         line = tk.Frame(cfg_box, bg=theme.PANEL)
         line.pack(fill="x", pady=4)
         self._button(line, "保存配置", self._save_startup_config, theme.OK)
+        # 弹框会挡住主界面状态栏，保存结果必须在这儿也说一次。
+        self.config_notice = tk.Label(line, text="", anchor="w", justify="left",
+                                      bg=theme.PANEL, fg=theme.TEXT_DIM,
+                                      font=theme.FONT_SMALL, wraplength=420)
+        self.config_notice.pack(side="left", padx=8)
         conn = section("连接 / 服务")
         line = tk.Frame(conn, bg=theme.PANEL)
         line.pack(fill="x", pady=2)
@@ -577,6 +622,10 @@ class NavigationFeature(Feature):
             dialog = self.config_dialog
         dialog.deiconify()
         dialog.lift()
+        # 历史配置可能两项都有；这时自动链路只认工程，地图永远不生效。
+        # 打开弹框就把原因摆出来，别等用户保存两次才发现。
+        if self.project_path.get().strip() and self.map_path.get().strip():
+            self._config_hint("两项都填着，当前只加载沙盘工程；要换地图请重新浏览地图。", True)
 
     def _close_config_dialog(self):
         dialog = self.__dict__.get("config_dialog")
@@ -766,8 +815,10 @@ class NavigationFeature(Feature):
                 auto["stage"] = "wait_load"
             else:
                 auto["stage"] = "failed"
-                self._notice("自动启动已跳过：默认工程不存在（%s）。请在「修改配置」重新选择。"
-                             % (project or "未配置"), True)
+                missing = project or map_path
+                what = "沙盘工程" if project else ("地图 YAML" if map_path else "路径")
+                self._notice("自动启动已跳过：%s不存在（%s）。请在「修改配置」重新选择。"
+                             % (what, missing or "未配置"), True)
             return
         if stage == "wait_load":
             if self._loading or self.sandbox.busy or self.bundle is None:
