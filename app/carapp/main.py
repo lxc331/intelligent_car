@@ -66,6 +66,7 @@ class App:
             http_port=int(cfg["car"]["http_port"]),
             camera_topic=cfg["camera"].get("default_topic", "/image_raw"),
             camera_mode="jpeg" if HAS_PIL else "png",
+            camera_width=cfg["camera"].get("width") or 0,
             base_topic=cfg["base"].get("topic", "/controller/cmd_vel"),
             log=self.log,
             on_message=self._on_session_message,
@@ -334,6 +335,45 @@ class App:
 
     def toggle_video_mode(self):
         return self.set_video_mode(MODE_ACTIVE if self.video_mode == MODE_ALL else MODE_ALL)
+
+    @property
+    def camera_width(self):
+        return max(0, int(self.cfg.get("camera", {}).get("width") or 0))
+
+    def set_camera_width(self, width):
+        """所有车同时切换拉流分辨率（0=原始）。
+
+        值存进配置并同步给会话工厂，之后新连上的车也按这个分辨率拉流；
+        已经在拉流的车只重建视频流，ROS 连接和导航不受影响。
+        """
+        try:
+            width = max(0, int(width or 0))
+        except (TypeError, ValueError):
+            return False
+        if width > 4096:
+            self.log("分辨率上限 4096 像素")
+            return False
+        if width == self.camera_width:
+            return False
+        self.cfg.setdefault("camera", {})["width"] = width
+        try:
+            save_preferences(self.cfg, ("camera",))
+        except Exception as exc:
+            self.log("保存画面分辨率失败：%s" % exc)
+        self.factory.camera_width = width
+        applied = 0
+        for session in self.registry.all():
+            try:
+                if session.set_camera_width(width):
+                    applied += 1
+            except Exception as exc:
+                self.log("%s 切换分辨率失败：%s" % (session.name, exc))
+        update = getattr(self.topbar, "update_camera_width_button", None)
+        if update:
+            update()
+        self.log("画面分辨率：%s（已应用到 %d 台车，新连接的车同样生效）"
+                 % ("原始" if not width else "%d px 宽（高度按比例）" % width, applied))
+        return True
 
     def _guard_for_profile(self, profile):
         """AP 热点模式必须确认连的是这台车的热点；STA/有线不需要。"""

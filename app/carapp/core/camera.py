@@ -52,12 +52,15 @@ def parse_size(payload, mode):
 class CameraStream(threading.Thread):
     RETRY_SECONDS = 3
     def __init__(self, host, http_port, topic, mode, frame_q, log=None, connection_guard=None,
-                 frame_handler=None):
+                 frame_handler=None, width=0):
         super().__init__(daemon=True, name="camera")
         self.host = host
         self.http_port = http_port
         self.topic = topic
         self.mode = mode
+        # 画面宽度（像素）；0 表示不缩放，直接用相机原始分辨率。
+        # web_video_server 支持 width/-1 的组合：只给宽度，高度按原始比例算。
+        self.width = max(0, int(width or 0))
         self.frame_q = frame_q
         self.log = log or (lambda text: None)
         self.connection_guard = connection_guard
@@ -65,6 +68,8 @@ class CameraStream(threading.Thread):
 
         self.url = "http://%s:%d/stream?topic=%s&type=%s" % (
             host, http_port, topic, "mjpeg" if mode == "jpeg" else "png")
+        if self.width:
+            self.url += "&width=%d&height=-1" % self.width
 
         self._halt = threading.Event()
         self._resp = None

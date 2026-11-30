@@ -34,7 +34,7 @@ class VehicleSessionFactory:
     """按档案造会话。所有可选依赖都有默认值，便于逐步接入。"""
 
     def __init__(self, *, ws_port=9090, http_port=8080,
-                 camera_topic="/image_raw", camera_mode="jpeg",
+                 camera_topic="/image_raw", camera_mode="jpeg", camera_width=0,
                  base_topic="/controller/cmd_vel",
                  log=None, on_message=None,
                  identity_provider_factory=None, calibration_for=None,
@@ -46,6 +46,8 @@ class VehicleSessionFactory:
         self.http_port = int(http_port)
         self.camera_topic = camera_topic
         self.camera_mode = camera_mode
+        # 画面宽度（0=原始）：新建会话也沿用当前设置，切车/加车不会掉回原分辨率。
+        self.camera_width = max(0, int(camera_width or 0))
         self.base_topic = base_topic
         self.log = log or (lambda text: None)
         self.on_message = on_message
@@ -95,6 +97,7 @@ class VehicleSessionFactory:
             ws_port=self.ws_port, http_port=self.http_port,
             camera_topic=camera_topic or self.camera_topic,
             camera_mode=self.camera_mode,
+            camera_width=self.camera_width,
             base_topic=self.base_topic,
             sta_ssid=profile.get("sta_ssid", "") if transport == "sta" else "",
             calibration=calibration,

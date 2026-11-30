@@ -107,6 +107,9 @@ DEFAULTS = {
     "camera": {
         # 画面显示模式：active=只显示顶栏选中的车；all=所有已连接车辆同屏。
         "show_mode": "active",
+        # 拉流宽度（像素，0=相机原始分辨率）；高度按原始比例由车端算。
+        # 这项对所有车同时生效，弱网时降到 640/480 能明显减少空口占用。
+        "width": 0,
         "default_topic": "/image_raw",
         "topics": [
             "/image_raw",

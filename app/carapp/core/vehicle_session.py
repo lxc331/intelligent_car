@@ -81,7 +81,7 @@ class VehicleSession:
 
     def __init__(self, profile_id, host, *, name="", transport="sta",
                  ws_port=9090, http_port=8080, camera_topic="/image_raw",
-                 camera_mode="jpeg", base_topic="/controller/cmd_vel",
+                 camera_mode="jpeg", camera_width=0, base_topic="/controller/cmd_vel",
                  sta_ssid="", calibration=None, config=None, log=None, on_message=None,
                  max_speed=DEFAULT_MAX_SPEED, max_turn=DEFAULT_MAX_TURN,
                  identity_provider=None, connection_guard=None, frame_handler=None,
@@ -96,6 +96,8 @@ class VehicleSession:
         self.http_port = int(http_port)
         self.camera_topic = camera_topic
         self.camera_mode = camera_mode
+        # 画面宽度（0=原始）；换分辨率只重建视频流，不碰 ROS 连接。
+        self.camera_width = max(0, int(camera_width or 0))
         self.base_topic = base_topic
         self.sta_ssid = sta_ssid or ""
         # 该车的有效标定（servo/traffic_light/junction 等），不写回全局 cfg。
@@ -212,7 +214,7 @@ class VehicleSession:
         return self._bridge_factory(self.host, self.ws_port, **kwargs)
 
     def _make_camera(self, topic):
-        kwargs = {"log": self.log}
+        kwargs = {"log": self.log, "width": self.camera_width}
         if self.frame_handler is not None:
             kwargs["frame_handler"] = self.frame_handler
         return self._camera_factory(self.host, self.http_port, topic,
@@ -330,6 +332,19 @@ class VehicleSession:
                 pass
         new.start()
         self.state.update(cam_connected=False, cam_size=None, cam_fps=0.0)
+        return True
+
+    def set_camera_width(self, width):
+        """切换画面分辨率：只重建这一路视频流，ROS 连接与导航都不受影响。
+
+        没在拉流时只记下新值，等真正显示时按新分辨率建流。
+        """
+        width = max(0, int(width or 0))
+        if width == self.camera_width:
+            return False
+        self.camera_width = width
+        if self.started:
+            self.restart_camera()
         return True
 
     # ---------------------------------------------------------------- 回调（后台线程）

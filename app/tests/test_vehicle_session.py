@@ -46,8 +46,10 @@ class FakeBridge:
 
 
 class FakeCamera:
-    def __init__(self, host, port, topic, mode, frames, log=None):
+    def __init__(self, host, port, topic, mode, frames, log=None, width=0):
         self.args = (host, port, topic, mode)
+        self.topic = topic
+        self.width = width
         self.frames = frames
         self.connected = False
         self.size = None

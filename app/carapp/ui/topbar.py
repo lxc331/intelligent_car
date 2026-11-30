@@ -155,6 +155,14 @@ class TopBar(tk.Frame):
         self.btn_video.pack(side="right", padx=2)
         self.update_video_button()
 
+        # 拉流分辨率：一个按钮同时调所有车（值存在 camera.width，新连的车也生效）。
+        self.btn_cam_size = tk.Button(right, text="", command=self._choose_camera_width,
+                                      bg=theme.PANEL_2, fg=theme.TEXT_DIM, relief="flat",
+                                      activebackground=theme.BORDER,
+                                      font=theme.FONT_SMALL, padx=8)
+        self.btn_cam_size.pack(side="right", padx=2)
+        self.update_camera_width_button()
+
         self.btn_traffic_light = tk.Button(right, text="红绿灯功能：关闭",
             command=lambda: app.traffic_light.toggle(), bg=theme.PANEL_2, fg=theme.TEXT_DIM,
             relief="flat", activebackground=theme.BORDER, font=theme.FONT_SMALL, padx=8)
@@ -182,6 +190,33 @@ class TopBar(tk.Frame):
         showing_all = mode == "all"
         self.btn_video.config(text="画面：全部车" if showing_all else "画面：当前车",
                               fg=theme.ACCENT if showing_all else theme.TEXT_DIM)
+
+    # 可选宽度（像素）；0 表示不缩放，用相机原始分辨率。
+    CAMERA_WIDTHS = ((0, "原始分辨率"), (1280, "1280 宽"), (960, "960 宽"),
+                     (640, "640 宽"), (480, "480 宽"), (320, "320 宽"))
+
+    def update_camera_width_button(self):
+        """按当前设置刷新分辨率按钮文案（App.set_camera_width 调用）。"""
+        width = max(0, int(getattr(self.app, "camera_width", 0) or 0))
+        self.btn_cam_size.config(text="分辨率：%s" % (width or "原始"),
+                                 fg=theme.ACCENT if width else theme.TEXT_DIM)
+
+    def _choose_camera_width(self):
+        """弹出分辨率菜单；选择后对所有车同时生效。"""
+        menu = tk.Menu(self, tearoff=False, bg=theme.PANEL_2, fg=theme.TEXT,
+                       activebackground=theme.BORDER, activeforeground=theme.TEXT,
+                       font=theme.FONT_SMALL)
+        current = max(0, int(getattr(self.app, "camera_width", 0) or 0))
+        pick = tk.IntVar(value=current)
+        for width, label in self.CAMERA_WIDTHS:
+            menu.add_radiobutton(label=label, variable=pick, value=width,
+                                 command=lambda w=width: self.app.set_camera_width(w))
+        x = self.btn_cam_size.winfo_rootx()
+        y = self.btn_cam_size.winfo_rooty() + self.btn_cam_size.winfo_height()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
 
     def sync_selection(self):
         car = self.app.cfg["car"]
