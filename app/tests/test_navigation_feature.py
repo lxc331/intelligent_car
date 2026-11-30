@@ -1,7 +1,11 @@
 """Navigation page integration without SSH, camera recording or vehicle motion."""
 import copy
+import json
 import math
+import os
 from pathlib import Path
+import shutil
+import tempfile
 import time
 import tkinter as tk
 import types
@@ -1411,6 +1415,56 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertIn("正在启用导航", self.feature._status_text)
         self.feature._auto["stage"] = "done"
         self.assertTrue(self.draw(), "链路走完后要恢复绘制")
+
+    def saved_dir(self):
+        """存档写进临时目录，别污染仓库里的 捕获/。"""
+        tmp = tempfile.mkdtemp(prefix="routes-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.cfg["camera"]["save_dir"] = tmp
+        return self.feature._routes_dir()
+
+    def test_saved_route_round_trips_through_the_same_pipeline(self):
+        self.saved_dir()
+        self.assertTrue(self.draw())
+        first = self.feature.drawn_line
+        with patch("carapp.features.navigation.simpledialog.askstring", return_value="测试线"):
+            self.assertTrue(self.feature.save_route())
+        routes = self.feature.saved_routes()
+        self.assertEqual([item["name"] for item in routes], ["测试线"])
+        self.feature._clear_route()
+        self.assertEqual(self.feature.drawn_line, ())
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.load_route(routes[0]["path"]))
+        self.assertEqual(len(self.feature.drawn_line), len(first))
+        self.assertAlmostEqual(self.feature.drawn_line[0][0], first[0][0], places=3)
+        self.assertGreater(len(self.feature.fitted_path), 5)
+        self.assertIsNotNone(self.feature.start_pose)
+        self.assertIn("已加载", self.feature._status_text)
+
+    def test_save_without_a_route_is_refused(self):
+        self.saved_dir()
+        self.assertFalse(self.feature.save_route("空"))
+        self.assertIn("先画一条", self.feature._status_text)
+
+    def test_route_from_another_map_is_refused(self):
+        folder = self.saved_dir()
+        path = os.path.join(folder, "other.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(dict(version=1, name="别的图", map="/tmp/other-map.yaml",
+                           stroke=[[0., 0.], [.5, 0.]]), handle)
+        self.assertFalse(self.feature.load_route(path))
+        self.assertIn("另一张地图", self.feature._status_text)
+        self.assertEqual(self.feature.drawn_line, ())
+
+    def test_saved_routes_only_list_the_current_map(self):
+        folder = self.saved_dir()
+        current = self.feature._route_map_key()
+        for name, map_path in (("本图", current), ("别图", "/tmp/other-map.yaml")):
+            with open(os.path.join(folder, name + ".json"), "w", encoding="utf-8") as handle:
+                json.dump(dict(version=1, name=name, map=map_path,
+                               stroke=[[0., 0.], [.5, 0.]]), handle)
+        names = [item["name"] for item in self.feature.saved_routes()]
+        self.assertEqual(names, ["本图"])
 
     def test_release_fits_and_plans_immediately_without_confirmation(self):
         self.assertTrue(self.draw())

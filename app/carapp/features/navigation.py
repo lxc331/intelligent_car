@@ -1,4 +1,5 @@
 """Import a saved map, localize, preview a path and explicitly navigate to a goal."""
+import json
 import math
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import threading
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import filedialog, ttk
+from tkinter import filedialog, simpledialog, ttk
 
 from carapp.config import APP_DIR, DEFAULTS, avoid_settings, save_preferences
 from carapp.core.credentials import local_password
@@ -407,7 +408,11 @@ class NavigationFeature(Feature):
         self.speed = self.speed_picker.var
         self.btn_navigate = self._button(actions, "▶ 开始导航", self.launch_route, theme.OK)
         self._button(actions, "■ 停止导航", self.stop_all, theme.ERR)
+        # 路线存档：手绘和加载存档走同一条校验链路，见 _apply_stroke。
+        self.btn_save_route = self._button(actions, "保存路线", self.save_route)
+        self.btn_load_route = self._button(actions, "加载路线…", self._choose_route)
         self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
+                 "也可点「加载路线…」用回之前存下的线。"
                  "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶；"
                  "要换路线直接再画一条，旧线会自动清除。右键拖动平移，滚轮缩放。"
                  "「启用导航」进行中不能绘制，等它跑完再画。"
@@ -1480,6 +1485,10 @@ class NavigationFeature(Feature):
             stroke = clean_stroke(points)
         except ValueError as exc:
             return self._notice("绘制线路无效：%s" % exc, True)
+        return self._apply_stroke(stroke)
+
+    def _apply_stroke(self, stroke, label="已绘制"):
+        """手绘与加载存档共用的一条链路：校验 → 拟合 → 贴路网 → 标定。"""
         ok, reason = validate_stroke(stroke)
         if not ok:
             return self._notice(reason, True)
@@ -1516,9 +1525,125 @@ class NavigationFeature(Feature):
         detail = "，贴路网 %d 节点" % len(nodes) if nodes else "，未贴合路网（直接用拟合线）"
         tail = ("；已按起点自动标定，等雷达确认定位后点「▶ 开始导航」" if auto_initial
                 else "；启动定位后会自动按起点标定，再点「▶ 开始导航」")
-        self._notice("已绘制 %.2f m：拟合 %d 点%s，目标 %.2f, %.2f m%s。"
-                     % (stroke_length(stroke), len(fitted), detail, xg, yg, tail))
+        self._notice("%s %.2f m：拟合 %d 点%s，目标 %.2f, %.2f m%s。"
+                     % (label, stroke_length(stroke), len(fitted), detail, xg, yg, tail))
         return True
+
+    # -- 路线存档 ---------------------------------------------------------------
+    ROUTE_VERSION = 1
+
+    def _routes_dir(self):
+        return self.ctx.save_dir("导航路线")
+
+    def _route_map_key(self):
+        """存档按地图区分：换图后不会把另一张图的线套上来。"""
+        path = str(getattr(self.bundle, "source_path", "") or "")
+        return os.path.abspath(path) if path else ""
+
+    def save_route(self, name=None):
+        """把当前路线存成一份可复用的档案（点 + 起点/目标，按地图区分）。"""
+        if not self._route_ready():
+            return self._notice("还没有路线，先画一条再保存。", True)
+        if name is None:
+            default = "路线 %s" % datetime.now().strftime("%m%d_%H%M")
+            try:
+                name = simpledialog.askstring("保存路线", "路线名称：", initialvalue=default,
+                                              parent=self.ctx.root)
+            except Exception:
+                name = default
+        name = str(name or "").strip()
+        if not name:
+            return self._notice("已取消保存路线。")
+        payload = dict(
+            version=self.ROUTE_VERSION, name=name, map=self._route_map_key(),
+            vehicle=self.task_vehicle_id,
+            created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            length=round(stroke_length(self.drawn_line), 3),
+            stroke=[[round(float(x), 4), round(float(y), 4)] for x, y in self.drawn_line])
+        safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in name).strip() or "route"
+        path = os.path.join(self._routes_dir(), safe + ".json")
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=1)
+        except OSError as exc:
+            return self._notice("保存路线失败：%s" % exc, True)
+        self.ctx.log("路线已存档：%s" % path)
+        self._notice("路线已保存：%s（%.2f m）。" % (name, payload["length"]))
+        return True
+
+    def saved_routes(self):
+        """列出与当前地图匹配的存档；换图后旧图的线不会出现在菜单里。"""
+        folder = self._routes_dir()
+        current = self._route_map_key()
+        routes = []
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return routes
+        for filename in names:
+            if not filename.endswith(".json"):
+                continue
+            path = os.path.join(folder, filename)
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or len(data.get("stroke") or []) < 2:
+                continue
+            if current and data.get("map") and os.path.abspath(data["map"]) != current:
+                continue
+            routes.append(dict(path=path, name=str(data.get("name") or filename[:-5]),
+                               when=str(data.get("created_at") or ""),
+                               length=float(data.get("length") or 0.)))
+        routes.sort(key=lambda item: item["when"], reverse=True)
+        return routes
+
+    def _choose_route(self):
+        """弹出存档菜单；选中即按当前地图重新校验、拟合、贴路网。"""
+        routes = self.saved_routes()
+        if not routes:
+            return self._notice("还没有可选路线：先画一条并点「保存路线」。", True)
+        menu = tk.Menu(self.btn_load_route, tearoff=False, bg=theme.PANEL_2, fg=theme.TEXT,
+                       activebackground=theme.BORDER, activeforeground=theme.TEXT,
+                       font=theme.FONT_SMALL)
+        for item in routes:
+            label = item["name"]
+            if item["length"]:
+                label += "  %.2f m" % item["length"]
+            if item["when"]:
+                label += "  %s" % item["when"][5:16]
+            menu.add_command(label=label, command=lambda p=item["path"]: self.load_route(p))
+        try:
+            menu.tk_popup(self.btn_load_route.winfo_rootx(),
+                          self.btn_load_route.winfo_rooty() + self.btn_load_route.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def load_route(self, path):
+        """加载一条存档，走和手绘完全相同的校验/拟合/贴路网/标定链路。"""
+        if self._auto_in_progress():
+            return self._notice("正在启用导航，等流程完成后再加载路线。", True)
+        if self._busy():
+            return self._notice("导航正在运行，请先停止再加载路线。", True)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            return self._notice("读取路线失败：%s" % exc, True)
+        if not isinstance(data, dict) or len(data.get("stroke") or []) < 2:
+            return self._notice("这条路线没有有效的绘制点。", True)
+        saved_map = str(data.get("map") or "")
+        current = self._route_map_key()
+        if saved_map and current and os.path.abspath(saved_map) != current:
+            return self._notice("这条路线是在另一张地图上画的（%s），请先载入那张地图。"
+                                % os.path.basename(saved_map), True)
+        try:
+            stroke = tuple((float(point[0]), float(point[1])) for point in data["stroke"])
+        except (TypeError, ValueError, IndexError):
+            return self._notice("路线文件格式不正确。", True)
+        self.ctx.log("加载路线：%s" % path)
+        return self._apply_stroke(stroke, label="已加载")
 
     def _clear_route(self):
         """短线条重画/换工程/重置共用：清掉本车全部线路与旧规划状态。"""
