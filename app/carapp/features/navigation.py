@@ -1487,8 +1487,12 @@ class NavigationFeature(Feature):
             return self._notice("绘制线路无效：%s" % exc, True)
         return self._apply_stroke(stroke)
 
-    def _apply_stroke(self, stroke, label="已绘制"):
-        """手绘与加载存档共用的一条链路：校验 → 拟合 → 贴路网 → 标定。"""
+    def _apply_stroke(self, stroke, label="已绘制", snap=True):
+        """手绘与加载存档共用的一条链路：校验 → 拟合 → 贴路网 → 标定。
+
+        ``snap=False`` 时跳过贴路网，直接用拟合线：存档里记着这条线本来
+        就没贴路网（例如刻意拉直、只想穿路口），加载时不该被重新吸附。
+        """
         ok, reason = validate_stroke(stroke)
         if not ok:
             return self._notice(reason, True)
@@ -1499,7 +1503,10 @@ class NavigationFeature(Feature):
                 return self._notice("绘制线路经过障碍或未知区域，请沿空闲区域重画。", True)
         try:
             fitted = fit_stroke(stroke)
-            snapped, nodes = snap_stroke(fitted, self.network)
+            if snap:
+                snapped, nodes = snap_stroke(fitted, self.network)
+            else:
+                snapped, nodes = (), ()
         except ValueError as exc:
             return self._notice("路径拟合失败：%s" % exc, True)
         # 新路线确认可用后才丢弃上一轮：避免误触短线条把已画好的路线清掉。
@@ -1559,6 +1566,7 @@ class NavigationFeature(Feature):
             vehicle=self.task_vehicle_id,
             created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             length=round(stroke_length(self.drawn_line), 3),
+            snap=bool(self.snapped_path),
             stroke=[[round(float(x), 4), round(float(y), 4)] for x, y in self.drawn_line])
         safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in name).strip() or "route"
         path = os.path.join(self._routes_dir(), safe + ".json")
@@ -1643,7 +1651,7 @@ class NavigationFeature(Feature):
         except (TypeError, ValueError, IndexError):
             return self._notice("路线文件格式不正确。", True)
         self.ctx.log("加载路线：%s" % path)
-        return self._apply_stroke(stroke, label="已加载")
+        return self._apply_stroke(stroke, label="已加载", snap=bool(data.get("snap", True)))
 
     def _clear_route(self):
         """短线条重画/换工程/重置共用：清掉本车全部线路与旧规划状态。"""

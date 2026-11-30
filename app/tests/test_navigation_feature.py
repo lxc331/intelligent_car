@@ -1441,6 +1441,31 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertIsNotNone(self.feature.start_pose)
         self.assertIn("已加载", self.feature._status_text)
 
+    def test_route_marked_without_snap_is_not_resnapped(self):
+        """存档里标了 snap=false 的线（例如刻意拉直穿路口），加载时不能被吸附。"""
+        folder = self.saved_dir()
+        path = os.path.join(folder, "直线.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(dict(version=1, name="直线", map=self.feature._route_map_key(),
+                           snap=False, stroke=[[.2, .2], [.5, .2], [.9, .2]]), handle)
+        with patch("carapp.features.navigation.snap_stroke") as snap, \
+                patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.load_route(path))
+        snap.assert_not_called()
+        self.assertEqual(self.feature.snapped_path, ())
+        self.assertGreater(len(self.feature.fitted_path), 2)
+
+    def test_route_without_the_flag_still_tries_to_snap(self):
+        folder = self.saved_dir()
+        path = os.path.join(folder, "默认.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(dict(version=1, name="默认", map=self.feature._route_map_key(),
+                           stroke=[[.2, .2], [.5, .2], [.9, .2]]), handle)
+        with patch("carapp.features.navigation.snap_stroke", return_value=((), ())) as snap, \
+                patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.load_route(path))
+        snap.assert_called_once()
+
     def test_save_without_a_route_is_refused(self):
         self.saved_dir()
         self.assertFalse(self.feature.save_route("空"))
