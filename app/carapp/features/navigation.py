@@ -697,6 +697,9 @@ class NavigationFeature(Feature):
         """清掉上一次导航/绘制留下的一切状态，等同首次打开本页。"""
         self._clear_route()
         self._clear_error()
+        # 上一次导航的录像在这里收尾：不关掉的话，下一次 start() 会复用它，
+        # 把新一次导航写进旧目录。
+        self._finish_record()
         # 丢弃未消费的异步结果与延迟操作，避免重启后旧线/旧工程又回来。
         self._load_generation += 1
         self._loading = False
@@ -867,15 +870,27 @@ class NavigationFeature(Feature):
             if not st.get("ws_connected") or not st.get("cam_connected"):
                 return
             if remote.get("running"):
+                if self._record is None:
+                    # 服务在跑但录像没建起来（上一次 start 被并发操作撞掉）：
+                    # 补一条，否则「开始导航」永远被「导航录像未开始」挡住。
+                    self._start_record()
                 auto["stage"] = "done"
                 self._notice("启动配置已完成：载入地图 → 载入工程 → 连接 / 检查 → 启动导航定位。")
                 return
+            # 有操作在飞（start / connect / initial_pose）时不插队：会话会直接
+            # 拒绝，「导航服务正在处理操作」那条报错就是这么来的。
+            if remote.get("busy"):
+                return
+            submitted_at = auto.get("start_at")
+            if submitted_at and time.monotonic() - submitted_at < self.START_WAIT:
+                return                       # 已提交 start，等事件回报结果
             # 服务还没起来：车端偶尔回「地图与定位服务尚未激活」，重试即可。
             # 底盘被别的功能占用时重试也起不来，先等它释放。
             if self.motion_in_use_here():
                 return
             if self._auto_retry(auto, "start", 5.):
-                self.start()
+                if self.start():
+                    auto["start_at"] = time.monotonic()
             return
 
     def _auto_retry(self, auto, name, interval):
@@ -901,6 +916,8 @@ class NavigationFeature(Feature):
     # 之前会拒绝初始位姿，重试就能收敛，不必让用户重画或重连。
     POSE_RETRY_INTERVAL = 5.
     POSE_RETRY_LIMIT = 12
+    # 提交 start 之后等车端回执的上限；超过就允许重新提交（事件可能丢了）。
+    START_WAIT = 30.
 
     def _retry_auto_initial_pose(self):
         """补交一次按绘制起点算出的初始位姿；返回是否真的发起。"""
@@ -1331,18 +1348,31 @@ class NavigationFeature(Feature):
             self._finish_record()
 
     def start(self):
+        """启动导航定位；返回是否真的提交给了会话。
+
+        设计前提是「一次导航只调一次」：它会在提交前建一条录像记录，失败时
+        再把这条记录关掉。自动链路重试、或用户重复点击时，第二次调用必须先
+        判断记录是不是自己建的，否则会把在飞那次的录像关掉，服务起来了却
+        没有录像，界面永远卡在「导航录像未开始」。
+        """
         remote = self.session.snapshot() if self.session else {}
         st = self.task_state().snapshot()
         if not self.bundle or self._loading:
-            return self._notice("请先导入地图。", True)
+            self._notice("请先导入地图。", True)
+            return False
         if self._session_transport_dead():
-            return self._notice("与车端的 SSH 连接已断开，请点「启用导航」重新连接。", True)
+            self._notice("与车端的 SSH 连接已断开，请点「启用导航」重新连接。", True)
+            return False
         if not remote.get("connected") or not st.get("ws_connected"):
-            return self._notice("请先连接 ROS 和导航服务。", True)
+            self._notice("请先连接 ROS 和导航服务。", True)
+            return False
         if remote.get("running") or self._busy() or self.motion_in_use_here():
-            return self._notice("请先停止其他运动；导航服务已启动时请先结束服务。", True)
+            self._notice("请先停止其他运动；导航服务已启动时请先结束服务。", True)
+            return False
         if not st.get("cam_connected"):
-            return self._notice("请等待实时画面恢复，以便直接在电脑记录导航。", True)
+            self._notice("请等待实时画面恢复，以便直接在电脑记录导航。", True)
+            return False
+        owner = False
         try:
             speed = float(self.speed.get())
             if not math.isfinite(speed) or not .02 <= speed <= .15:
@@ -1350,16 +1380,24 @@ class NavigationFeature(Feature):
             self.ctx.cfg.setdefault("navigation", {})["speed"] = speed
             save_preferences(self.ctx.cfg, ("navigation",))
             upload = self.sandbox.project.upload() if self.sandbox.project else self.bundle.as_upload()
-            self._start_record()
+            owner = self._start_record()
             if not self.session.submit("start", upload, speed=speed,
                                        avoid=avoid_settings(self.task_config())):
-                self._finish_record()
-                return self._notice("导航服务正在处理操作，请稍后重试。", True)
+                if owner:
+                    self._finish_record()
+                if self._auto_in_progress():
+                    self._notice("导航服务正在处理上一步操作，稍后自动重试…")
+                    return False
+                self._notice("导航服务正在处理操作，请稍后重试。", True)
+                return False
             self._reset_pose()
             self._notice("正在上传地图并启动定位；此步骤不会驱动车轮。")
+            return True
         except Exception as exc:
-            self._finish_record()
+            if owner:
+                self._finish_record()
             self._notice(str(exc), True)
+            return False
 
     def finish(self):
         # 没连过导航服务时也按这台车发零速，绝不能落到当前选中的另一台车。
@@ -1883,6 +1921,10 @@ class NavigationFeature(Feature):
                 # 车端偶尔回「地图与定位服务尚未激活」；重试期间不要走
                 # _stop_vehicle（那会再发一次 cancel），也不用红字刷屏。
                 self.engaged = False
+                try:
+                    self._auto.pop("start_at", None)
+                except AttributeError:
+                    pass
                 self._notice("启动导航定位失败，正在自动重试：%s" % error)
                 return
             self._stop_vehicle()
@@ -1916,6 +1958,7 @@ class NavigationFeature(Feature):
             try:
                 self._auto["pose_tries"] = 0
                 self._auto["pose_retry_at"] = 0.
+                self._auto.pop("start_at", None)
             except AttributeError:
                 pass
             if not self._try_auto_initial_pose():
@@ -2053,13 +2096,21 @@ class NavigationFeature(Feature):
             self._frame_hooks[session.id] = cb
 
     def _start_record(self):
-        self._finish_record()
+        """开始本次导航的录像；已有录像时复用它并返回 False。
+
+        原来每次都先 _finish_record() 再建新的：自动链路重试 start、或用户
+        连点两次时，第二次会把在飞那次的录像关掉，失败分支再关一次——服务
+        起来了、录像却没了，之后「开始导航」永远被「导航录像未开始」挡住。
+        """
+        if self._record is not None:
+            return False
         self._reported_paths.clear()
         folder = self.ctx.save_dir("沙盘导航/" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
                                    self.task_vehicle_id)
         self._record = NavigationRecord(folder, self.task_camera(), self._identity)
         self._keyframe("导航准备")
         self.ctx.log("导航录像和关键帧直接保存在电脑：" + str(self._record.folder))
+        return True
 
     def _keyframe(self, label):
         if self._record and self._last_frame:

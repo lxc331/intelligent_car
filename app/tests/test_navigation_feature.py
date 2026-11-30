@@ -1137,6 +1137,14 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(self.feature._last_error, "")
         self.assertEqual(self.feature.map_panel.initial, None)
 
+    def test_fresh_start_closes_the_previous_record(self):
+        """「启用导航」要收尾上一次录像，否则新一次导航会写进旧目录。"""
+        record = Mock()
+        self.feature._record = record
+        self.feature._reset_for_fresh_start()
+        record.finish.assert_called_once()
+        self.assertIsNone(self.feature._record)
+
     def test_auto_chain_loads_project_then_connects_then_starts(self):
         self.feature.bundle = types.SimpleNamespace()
         self.feature.session = Session()
@@ -1213,6 +1221,56 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertIn("正在启用导航", text)
         self.assertIn("已自动重试 2 次", text)
         self.assertNotIn("暂不可用", text)
+
+    def test_wait_connect_does_not_queue_start_while_the_session_is_busy(self):
+        """会话忙时提交 start 只会被拒：那条「正在处理操作」的红字就是这么来的。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(connected=True, running=False, busy=True)
+        auto = self.feature._auto = dict(stage="wait_connect",
+                                         vehicle_id=self.feature.ctx.active_vehicle_id,
+                                         since=time.monotonic())
+        with patch.object(self.feature, "start") as start:
+            self.feature._auto_step_for_task(auto)
+        start.assert_not_called()
+
+    def test_wait_connect_submits_start_once_and_waits_for_the_result(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(connected=True, running=False, busy=False)
+        auto = self.feature._auto = dict(stage="wait_connect",
+                                         vehicle_id=self.feature.ctx.active_vehicle_id,
+                                         since=time.monotonic())
+        with patch.object(self.feature, "start", return_value=True) as start:
+            self.feature._auto_step_for_task(auto)
+            start.assert_called_once()
+            self.assertIn("start_at", auto)
+            self.feature._auto_step_for_task(auto)
+        self.assertEqual(start.call_count, 1, "已提交后不能再重复提交")
+
+    def test_failed_duplicate_start_keeps_the_in_flight_record(self):
+        """重试/连点 start 不能关掉在飞那次的录像，否则永远「录像未开始」。"""
+        record = Mock()
+        self.feature._record = record
+        self.feature.bundle = types.SimpleNamespace(as_upload=lambda: {})
+        self.feature.session = Session()
+        self.feature.session.state.update(connected=True, running=False, busy=False)
+        self.feature.session.submit = lambda *args, **kwargs: False
+        with patch("carapp.features.navigation.save_preferences"):
+            self.assertFalse(self.feature.start())
+        self.assertIs(self.feature._record, record)
+        record.finish.assert_not_called()
+
+    def test_running_without_a_record_is_repaired(self):
+        """服务在跑但录像没建起来时补一条，否则开始导航永远被挡住。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(connected=True, running=True, busy=False)
+        self.feature._record = None
+        auto = self.feature._auto = dict(stage="wait_connect",
+                                         vehicle_id=self.feature.ctx.active_vehicle_id,
+                                         since=time.monotonic())
+        with patch.object(self.feature, "_start_record") as start_record:
+            self.feature._auto_step_for_task(auto)
+        start_record.assert_called_once()
+        self.assertEqual(auto["stage"], "done")
 
     def test_initial_pose_is_retried_after_a_transient_rejection(self):
         """车端「地图与定位服务尚未激活」是暂时的：退避重试而不是只报一次。"""
