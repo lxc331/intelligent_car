@@ -916,6 +916,9 @@ class NavigationFeature(Feature):
     # 之前会拒绝初始位姿，重试就能收敛，不必让用户重画或重连。
     POSE_RETRY_INTERVAL = 5.
     POSE_RETRY_LIMIT = 12
+    # 车端排队的初始位姿 30 s 过期；只要它还在回 queued 就每 5 s 续一次，
+    # 但总次数设上限，避免 Nav2 一直起不来时无限重试。
+    POSE_QUEUE_LIMIT = 36
     # 提交 start 之后等车端回执的上限；超过就允许重新提交（事件可能丢了）。
     START_WAIT = 30.
 
@@ -924,6 +927,8 @@ class NavigationFeature(Feature):
         try:
             auto = self._auto
         except AttributeError:
+            return False
+        if auto.get("pose_queued", 0) >= self.POSE_QUEUE_LIMIT:
             return False
         if auto.get("pose_tries", 0) >= self.POSE_RETRY_LIMIT:
             return False
@@ -1979,7 +1984,17 @@ class NavigationFeature(Feature):
                     self._notice("导航请求未提交，服务正在处理操作；请再次点击开始导航。", True)
         elif op == "initial_pose":
             if result.get("queued"):
-                self._notice("定位服务还在激活；初始位置已排队，激活后会自动提交，请稍等。")
+                # 车端只是把位姿排进队列（AMCL 还没激活），并不代表已生效：
+                # 解锁重试并续命计数，否则队列 30 秒过期后就再没人提交，
+                # 界面会一直停在「车端定位未就绪」，等多久都不会好。
+                self._initial_from_route = False
+                try:
+                    self._auto["pose_tries"] = 0
+                    self._auto["pose_retry_at"] = 0.
+                    self._auto["pose_queued"] = self._auto.get("pose_queued", 0) + 1
+                except AttributeError:
+                    pass
+                self._notice("定位服务还在激活；初始位置已排队，会继续自动补交…")
             else:
                 self._notice("当前位置已提交；等待雷达定位确认后即可开始导航。")
         elif op == "stop":

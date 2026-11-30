@@ -1294,6 +1294,33 @@ class NavigationStartupTests(unittest.TestCase):
             self.assertFalse(self.feature._retry_auto_initial_pose())
         attempt.assert_not_called()
 
+    def test_queued_initial_pose_is_retried_instead_of_latched(self):
+        """车端回 queued 只代表排队（30 s 会过期），不能当成已标定。"""
+        self.feature._initial_from_route = True
+        self.feature.start_pose = (1., 2., .5)
+        self.feature.engaged = True
+        self.feature._handle_event(dict(operation="initial_pose",
+                                        result=dict(queued=True, running=True),
+                                        error=None))
+        self.assertFalse(self.feature._initial_from_route)
+        self.assertEqual(self.feature._auto["pose_queued"], 1)
+        self.assertIn("继续自动补交", self.feature._status_text)
+
+    def test_applied_initial_pose_keeps_the_latch(self):
+        self.feature._initial_from_route = True
+        self.feature.start_pose = (1., 2., .5)
+        self.feature._handle_event(dict(operation="initial_pose",
+                                        result=dict(running=True), error=None))
+        self.assertTrue(self.feature._initial_from_route)
+
+    def test_queued_retry_stops_after_the_cap(self):
+        self.feature.start_pose = (1., 2., .5)
+        self.feature._initial_from_route = False
+        self.feature._auto["pose_queued"] = NavigationFeature.POSE_QUEUE_LIMIT
+        with patch.object(self.feature, "_try_auto_initial_pose") as attempt:
+            self.assertFalse(self.feature._retry_auto_initial_pose())
+        attempt.assert_not_called()
+
     def test_missing_project_fails_without_connecting(self):
         self.feature.ctx.cfg["navigation"]["startup"]["project_path"] = "no/such/sandbox.json"
         with patch.object(self.feature, "connect") as connect:
