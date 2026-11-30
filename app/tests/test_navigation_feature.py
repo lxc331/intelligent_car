@@ -1246,6 +1246,21 @@ class NavigationStartupTests(unittest.TestCase):
             self.feature._auto_step_for_task(auto)
         self.assertEqual(start.call_count, 1, "已提交后不能再重复提交")
 
+    def test_start_retries_stop_after_the_limit(self):
+        """车端硬错误（例如 TF 没配好）不能无限重试，要把原话摆出来。"""
+        self.feature.session = Session()
+        self.feature.session.state.update(connected=True, running=False, busy=False)
+        auto = self.feature._auto = dict(
+            stage="wait_connect", vehicle_id=self.feature.ctx.active_vehicle_id,
+            since=time.monotonic(),
+            tries={"start": NavigationFeature.START_RETRY_LIMIT},
+            start_error="无法读取雷达到车体的 TF，暂不启动导航")
+        with patch.object(self.feature, "start") as start:
+            self.feature._auto_step_for_task(auto)
+        start.assert_not_called()
+        self.assertEqual(auto["stage"], "failed")
+        self.assertIn("无法读取雷达到车体的 TF", self.feature._status_text)
+
     def test_failed_duplicate_start_keeps_the_in_flight_record(self):
         """重试/连点 start 不能关掉在飞那次的录像，否则永远「录像未开始」。"""
         record = Mock()

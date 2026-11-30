@@ -888,6 +888,14 @@ class NavigationFeature(Feature):
             # 底盘被别的功能占用时重试也起不来，先等它释放。
             if self.motion_in_use_here():
                 return
+            tries = (auto.get("tries") or {}).get("start", 0)
+            if tries >= self.START_RETRY_LIMIT:
+                # 连续多次失败通常不是抖动（例如车端 TF 没配好），继续重试只会
+                # 刷屏和反复建录像目录；这里收尾并把车端原话报出来。
+                auto["stage"] = "failed"
+                detail = auto.get("start_error") or "车端未返回原因"
+                self._notice("启动导航定位连续失败 %d 次：%s" % (tries, detail), True)
+                return
             if self._auto_retry(auto, "start", 5.):
                 if self.start():
                     auto["start_at"] = time.monotonic()
@@ -921,6 +929,8 @@ class NavigationFeature(Feature):
     POSE_QUEUE_LIMIT = 36
     # 提交 start 之后等车端回执的上限；超过就允许重新提交（事件可能丢了）。
     START_WAIT = 30.
+    # start 连续失败到这个次数就停下（车端 TF/环境类问题重试不会自愈）。
+    START_RETRY_LIMIT = 4
 
     def _retry_auto_initial_pose(self):
         """补交一次按绘制起点算出的初始位姿；返回是否真的发起。"""
@@ -1928,6 +1938,7 @@ class NavigationFeature(Feature):
                 self.engaged = False
                 try:
                     self._auto.pop("start_at", None)
+                    self._auto["start_error"] = error
                 except AttributeError:
                     pass
                 self._notice("启动导航定位失败，正在自动重试：%s" % error)
@@ -1964,6 +1975,7 @@ class NavigationFeature(Feature):
                 self._auto["pose_tries"] = 0
                 self._auto["pose_retry_at"] = 0.
                 self._auto.pop("start_at", None)
+                self._auto.pop("start_error", None)
             except AttributeError:
                 pass
             if not self._try_auto_initial_pose():
