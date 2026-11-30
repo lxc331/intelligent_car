@@ -206,7 +206,15 @@ class NavigationRemote(MappingRemote):
             # 单次心跳必须明显短于 2 s 租约：超时值再大也只是让「失败」
             # 晚一点被发现，并不会让晚到的心跳重新生效（车端按发出时刻
             # 判过期）。弱网的容忍靠下面 3 次重试 + 2 s 租约兜底。
-            self._remote('heartbeat',timeout=1.2,**self._intent())
+            # 每次成功都用这一次往返重估时钟偏差：车端 `docker exec` 的耗时
+            # 随负载变化（空闲 0.3 s、导航中 1 s 以上），只在 prepare 时测一次
+            # 会把那次的开销永久算进偏差，之后每次心跳少续 0.5–0.8 s，租约被
+            # 削到 1.1–1.4 s —— 现场「控制心跳中断约 1.2 秒」就是这个。
+            sent_at = time.monotonic()
+            result = self._remote('heartbeat',timeout=1.2,**self._intent())
+            stamp = result.get('server_monotonic') if isinstance(result,dict) else None
+            if stamp is not None:
+                self._clock_offset = float(stamp)-sent_at
             self._heartbeat_misses = 0
             return True
         except Exception:

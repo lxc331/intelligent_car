@@ -408,6 +408,34 @@ class MotionLeaseClockTests(unittest.TestCase):
         self.assertGreaterEqual(effective, 1.9,
                                 'prepare 回程不能把车端的 2 秒租约削成 2-RTT')
 
+    def test_heartbeat_reestimates_the_clock_offset_from_its_own_round_trip(self):
+        """车端 exec 耗时随负载变：偏差要跟着每一次心跳走，不能停在 prepare。"""
+        remote = FakeRemote()
+        remote._lease_exists = True
+        remote._motion_allowed = True
+        remote._clock_offset = -900.
+
+        def fake(operation, **values):
+            self.assertEqual(operation, 'heartbeat')
+            return dict(connected=True, renewed=True, server_monotonic=1234.5)
+
+        remote._remote = fake
+        with patch('carapp.core.navigation_remote.time.monotonic', return_value=1000.):
+            self.assertTrue(remote._heartbeat_round())
+        self.assertEqual(remote._clock_offset, 234.5)
+
+    def test_failed_heartbeat_keeps_the_previous_offset(self):
+        remote = FakeRemote()
+        remote._lease_exists = True
+        remote._clock_offset = -900.
+
+        def fake(operation, **values):
+            raise TimeoutError('建图远端操作超时')
+
+        remote._remote = fake
+        self.assertFalse(remote._heartbeat_round())
+        self.assertEqual(remote._clock_offset, -900.)
+
     def test_idle_heartbeat_slows_down_but_still_revokes(self):
         remote = FakeRemote()
         remote._lease_exists = True

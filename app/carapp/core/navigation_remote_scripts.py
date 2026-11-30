@@ -206,7 +206,7 @@ elif op=='upload':
  output(dict(written=len(data)))
 elif op in ('heartbeat','revoke'):
  lease(op=='heartbeat' and bool(p.get('allow')))
- output(dict(connected=True,renewed=True))
+ output(dict(connected=True,renewed=True,server_monotonic=time.monotonic()))
 elif op=='start': sourced(lambda:output(startup()))
 elif op=='status':
  if owned():
