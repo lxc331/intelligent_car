@@ -410,6 +410,7 @@ class NavigationFeature(Feature):
         self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
                  "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶；"
                  "要换路线直接再画一条，旧线会自动清除。右键拖动平移，滚轮缩放。"
+                 "「启用导航」进行中不能绘制，等它跑完再画。"
                  "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")
@@ -444,7 +445,7 @@ class NavigationFeature(Feature):
         split = ttk.Panedwindow(parent, orient="horizontal")
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose,
-                                            on_draw=self.on_draw)
+                                            on_draw=self.on_draw, can_draw=self._can_draw)
         self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
         self.cam = VehicleVideo(split, self.ctx, panel_factory=MappingCamera)
         split.add(self.map_panel, weight=1)
@@ -1453,11 +1454,26 @@ class NavigationFeature(Feature):
                          % math.degrees(self.start_pose[2]))
         return True
 
+    def _can_draw(self):
+        """「启用导航」整条链路跑完之前不允许绘制。
+
+        画线会立刻提交初始位姿；如果 start 还没完成，车端只能把它排进 30 秒
+        过期的队列，画得越早越容易在「已排队」和「未就绪」之间反复。等链路
+        走完（连接 + 启动定位就绪）再画，种子能直接生效。
+        """
+        if not self._auto_in_progress():
+            return True
+        self._notice("正在启用导航（载入 / 连接 / 启动中），等流程完成后再绘制路线。")
+        return False
+
     def on_draw(self, points):
         """抬笔即完成拟合与规划：无需起点/目标/确认按钮。
 
         再画一条即替换旧路线；过短/无效的绘制只提示，不毁掉已有路线。
         """
+        if self._auto_in_progress():
+            self._notice("正在启用导航，请等流程完成后再绘制路线。")
+            return False
         if self._busy():
             return self._notice("导航正在运行，请先停止再绘制路线。", True)
         try:

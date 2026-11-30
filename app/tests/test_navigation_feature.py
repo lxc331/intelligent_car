@@ -1400,6 +1400,18 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         with patch("carapp.features.navigation.valid_target", return_value=True):
             return self.feature.on_draw(self.stroke() if points is None else points)
 
+    def test_drawing_is_blocked_while_the_enable_flow_is_running(self):
+        """启用导航跑完之前不能绘制：画线会立刻提交初始位姿。"""
+        self.feature._auto = dict(stage="wait_connect",
+                                  vehicle_id=self.feature.ctx.active_vehicle_id,
+                                  since=time.monotonic())
+        self.assertFalse(self.draw())
+        self.assertEqual(self.feature.drawn_line, ())
+        self.assertEqual(self.feature.map_panel.drawn, ())
+        self.assertIn("正在启用导航", self.feature._status_text)
+        self.feature._auto["stage"] = "done"
+        self.assertTrue(self.draw(), "链路走完后要恢复绘制")
+
     def test_release_fits_and_plans_immediately_without_confirmation(self):
         self.assertTrue(self.draw())
         self.assertEqual(len(self.feature.drawn_line), 4)

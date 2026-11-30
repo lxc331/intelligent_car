@@ -300,6 +300,16 @@ class NavigationMapDrawingTests(unittest.TestCase):
         self.panel.on_tick()
         self.assertFalse(self.panel.canvas.find_withtag("nav_draw"))
 
+    def test_draw_start_is_ignored_when_can_draw_says_no(self):
+        """「启用导航」进行中不能起笔：连实时轨迹都不该出现。"""
+        self.panel.can_draw = lambda: False
+        self.panel._draw_start(self.event(.5, .5))
+        self.assertEqual(self.panel._drawing, ())
+        self.panel.on_tick()
+        self.assertFalse(self.panel.canvas.find_withtag("nav_draw"))
+        self.panel._draw_finish(self.event(.6, .5))
+        self.assertEqual(self.strokes, [])
+
     def test_three_route_layers_render_and_clear(self):
         line = [(2.05, 3.05), (2.15, 3.05), (2.25, 3.05)]
         self.panel.set_drawn_line(line)

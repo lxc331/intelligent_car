@@ -13,9 +13,11 @@ class NavigationMapPanel(MapPanel):
     ``on_pose(mode, x, y, yaw)`` runs on Tk's thread after a complete selection.
     Setters store display data only; drawing is deferred to visible on_tick.
     """
-    def __init__(self, parent, model, on_pose=None, on_draw=None):
+    def __init__(self, parent, model, on_pose=None, on_draw=None, can_draw=None):
         self.on_pose = on_pose
         self.on_draw = on_draw
+        # 返回 False 时左键不再开始画线（例如「启用导航」还没跑完）。
+        self.can_draw = can_draw
         # 左键绑定走 _draw_*（不看 mode）；这里的 mode 只服务仍被底层调用的
         # _select_*，保留原默认值以免改变它们的既有语义。
         self.mode = "goal"
@@ -170,6 +172,12 @@ class NavigationMapPanel(MapPanel):
         # 弹框把模式切成 initial / network 时，左键临时回到旧的点选逻辑。
         if self.mode != "draw":
             return self._select_start(event)
+        if self.can_draw is not None and not self.can_draw():
+            # 不允许画的阶段（启用导航进行中）连实时轨迹都不要起，
+            # 否则会留下一条随后被 on_draw 拒掉的灰线。
+            self._drawing = ()
+            self._render_key = None
+            return "break"
         point = self.canvas_to_world(event.x, event.y) if self._grid else None
         self._drawing = (point,) if point else ()
         self._render_key = None
