@@ -29,6 +29,7 @@ from carapp.core.vehicle_identity import verify_vehicle_identity  # noqa: E402
 from carapp.core.vehicle_factory import VehicleSessionFactory  # noqa: E402
 from carapp.core.vehicle_policy import auto_connect_specs  # noqa: E402
 from carapp.core.vehicle_registry import VehicleRegistry  # noqa: E402
+from carapp.core.vehicle_session import node_graph_summary  # noqa: E402
 from carapp.core.vision import VisionDetector  # noqa: E402
 from carapp.features import FEATURES  # noqa: E402
 from carapp.features.base import AppContext  # noqa: E402
@@ -452,20 +453,39 @@ class App:
 
     def _poll_nodes(self):
         """单条自循环的定时链：init 时启动一次，之后自己续期。"""
-        self._request_nodes()
+        # 每台车各查一次：只查当前车会让后台车的数字停在旧值，切过去看到的
+        # 是上一次的结果。单台失败不影响其他车，也不能打断这条定时链。
+        for session in self.registry.all():
+            try:
+                self._request_nodes(session)
+            except Exception as exc:
+                self.log("查询节点数失败：%s" % exc)
         self._nodes_timer = self.root.after(
             int(self.cfg["status"]["nodes_interval"] * 1000), self._poll_nodes)
 
-    def _request_nodes(self):
-        active = self.registry.active
-        bridge = active.bridge if active is not None else None
-        if bridge and bridge.connected:
-            bridge.call_service("/rosapi/nodes", {},
-                lambda values, result: self._post(self._on_nodes, values, result))
+    def _request_nodes(self, session=None):
+        # 查询时就把「问的是哪台车」带进回调：原来回调写的是回调时刻的
+        # registry.active，切车瞬间会把 1 号车的节点数写进 2 号车。
+        session = self.registry.active if session is None else session
+        bridge = session.bridge if session is not None else None
+        if not (bridge and bridge.connected):
+            return False
+        bridge.call_service("/rosapi/nodes", {},
+            lambda values, result: self._post(self._on_nodes, session, values, result))
+        return True
 
-    def _on_nodes(self, values, result):
+    def _on_nodes(self, session, values, result):
+        if session is None:
+            return
+        if not result:
+            session.state.update(node_count=None)
+            return
         nodes = (values or {}).get("nodes") or []
-        self.state.update(node_count=len(nodes) if result else None)
+        # 与连接时的一次性检查同一套口径：去重后的数量才是「节点数」，
+        # 重名条数单独记，运行中也能发现两车共用一个 DDS 域。
+        count, duplicates = node_graph_summary(nodes)
+        session.state.update(node_count=count, shared_graph=duplicates > 0,
+                             duplicate_nodes=duplicates)
 
     # ---------------- 摄像头（始终作用于当前车） ----------------
     def start_camera(self, topic):

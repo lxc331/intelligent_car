@@ -37,6 +37,18 @@ ONLINE = "online"
 DEGRADED = "degraded"
 
 
+def node_graph_summary(nodes):
+    """把 /rosapi/nodes 的原始列表解释成（去重后的节点数, 重名条数）。
+
+    共享 DDS 域里两台车的同名节点在列表里各占一条：界面只该显示去重后的
+    数量，重名条数用来判定「两车共用一个域」。连接时的一次性检查和周期
+    轮询必须用同一套口径，否则同一张图会算出两个数字（现场：刚连上 33，
+    6 秒后变 54）。
+    """
+    values = [str(node) for node in (nodes or ()) if str(node or "").strip()]
+    return len(set(values)), len(values) - len(set(values))
+
+
 def compute_status(*, started, ws_connected, cam_connected, identity_ok=None,
                    camera_expected=True):
     """把若干独立信号收敛成 (状态, 原因)。纯函数，便于离线验证。"""
@@ -355,8 +367,8 @@ class VehicleSession:
         if not result or not self.started:
             return
         nodes = (values or {}).get("nodes") or []
-        duplicates = len(nodes) - len(set(nodes))
-        self.state.update(node_count=len(set(nodes)), shared_graph=duplicates > 0,
+        count, duplicates = node_graph_summary(nodes)
+        self.state.update(node_count=count, shared_graph=duplicates > 0,
                           duplicate_nodes=duplicates)
         if duplicates <= 0:
             return
