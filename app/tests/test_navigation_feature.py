@@ -711,9 +711,12 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertIn("修改配置", titles)
         self.assertIn("启用导航", titles)
         for hidden in ("导入地图（YAML）", "导入沙盘工程", "配准 / 新建工程",
-                       "连接 / 检查", "启动导航定位", "导入路网（YAML）", "路网标注器…",
+                       "连接 / 检查", "启动导航定位", "导入路网（YAML）",
                        "结束导航服务"):
             self.assertNotIn(hidden, titles)
+        # 路网工具按用户要求回到主界面，紧挨路线存档。
+        self.assertIn("路网标注器…", titles)
+        self.assertIn("人工路网编辑", titles)
         dialog_titles = self._buttons(dialog)
         self.assertIn("浏览…", dialog_titles)
         self.assertIn("保存配置", dialog_titles)
@@ -956,14 +959,32 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertIsNone(self.feature.__dict__.get("config_dialog"))
         self.feature.on_close()  # cleanup 会再调一次，重复关闭必须安全
 
-    def test_service_pose_and_road_tools_live_in_the_dialog(self):
-        titles = NavigationStartupTests._buttons(self.feature.config_dialog)
-        for label in ("结束导航服务", "人工路网编辑", "返回绘制",
-                      "保存路网", "删除选中节点", "撤销上一条边", "取消选中"):
-            self.assertIn(label, titles)
-        self.assertNotIn("标定当前位置 / 朝向", titles, '初始位姿改由绘制线起点自动生成')
+    def test_road_tools_sit_next_to_the_route_archive_buttons(self):
+        """人工路网 / 标注器回到主界面，紧挨「保存路线 / 加载路线…」（与最初版本一致）。"""
         main_titles = NavigationStartupTests._buttons(self.feature.main_panel)
-        self.assertNotIn("保存路网", main_titles, '编辑工具条应已移进弹框')
+        for label in ("保存路线", "加载路线…", "人工路网编辑", "路网标注器…"):
+            self.assertIn(label, main_titles)
+        dialog_titles = NavigationStartupTests._buttons(self.feature.config_dialog)
+        for moved in ("人工路网编辑", "路网标注器…", "保存路网", "返回绘制"):
+            self.assertNotIn(moved, dialog_titles)
+        self.assertIn("导入路网（YAML）", dialog_titles, "导入入口仍留在工程工具里")
+
+    def test_network_mode_shows_the_edit_bar_above_the_map(self):
+        self.feature.sandbox.project = types.SimpleNamespace(path=Path("fake.json"))
+        self.feature.toggle_network_edit()
+        self.assertEqual(self.feature.mode.get(), "network")
+        self.assertEqual(self.feature.edit_bar.winfo_manager(), "pack")
+        self.assertEqual(self.feature.btn_net_edit.cget("text"), "返回绘制")
+        self.feature.toggle_network_edit()
+        self.assertEqual(self.feature.mode.get(), "draw")
+        self.assertEqual(self.feature.edit_bar.winfo_manager(), "")
+        self.assertEqual(self.feature.btn_net_edit.cget("text"), "人工路网编辑")
+
+    def test_network_edit_needs_a_sandbox_project(self):
+        self.assertIsNone(self.feature.sandbox.project)
+        self.assertFalse(self.feature.toggle_network_edit())
+        self.assertEqual(self.feature.mode.get(), "draw")
+        self.assertIn("先导入沙盘工程", self.feature._status_text)
 
     def test_temporary_modes_switch_left_button_and_return_to_draw(self):
         with patch.object(self.feature, "_close_config_dialog") as hide:

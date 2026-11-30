@@ -411,11 +411,15 @@ class NavigationFeature(Feature):
         # 路线存档：手绘和加载存档走同一条校验链路，见 _apply_stroke。
         self.btn_save_route = self._button(actions, "保存路线", self.save_route)
         self.btn_load_route = self._button(actions, "加载路线…", self._choose_route)
+        # 路网工具回到主界面、紧挨路线存档：与分支最初版本一致，不藏在弹框里。
+        self.btn_net_edit = self._button(actions, "人工路网编辑", self.toggle_network_edit)
+        self._button(actions, "路网标注器…", self.open_road_editor)
         self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
                  "也可点「加载路线…」用回之前存下的线。"
                  "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶；"
                  "要换路线直接再画一条，旧线会自动清除。右键拖动平移，滚轮缩放。"
                  "「启用导航」进行中不能绘制，等它跑完再画。"
+                 "路网用「人工路网编辑」（改完点地图上方的保存路网）或「路网标注器…」。"
                  "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")
@@ -447,8 +451,18 @@ class NavigationFeature(Feature):
         self.speed.trace_add("write", self._on_speed_changed)
         self._speed_ready = True
         self._build_config_dialog()
+        # 人工路网的编辑工具条：进「人工路网编辑」时出现在地图上方（与最初版本一致）。
+        self.edit_bar = tk.Frame(parent, bg=theme.PANEL)
+        self.edit_label = tk.Label(self.edit_bar, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                                   anchor="w", font=theme.FONT_SMALL)
+        self.edit_label.pack(side="left", padx=4)
+        self._edit_button(self.edit_bar, "保存路网", self.save_edit_network, theme.OK)
+        self._edit_button(self.edit_bar, "删除选中节点", self.delete_edit_node)
+        self._edit_button(self.edit_bar, "撤销上一条边", self.undo_edit_edge)
+        self._edit_button(self.edit_bar, "取消选中", self.clear_edit_selection)
         split = ttk.Panedwindow(parent, orient="horizontal")
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
+        self._map_split = split
         self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose,
                                             on_draw=self.on_draw, can_draw=self._can_draw)
         self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
@@ -590,22 +604,6 @@ class NavigationFeature(Feature):
         self._button(line, "配准 / 新建工程", lambda: self._ensure_service_stopped(
             lambda: self._task().sandbox.open_registration()))
         self._button(line, "导入路网（YAML）", self.import_road_network)
-        self._button(line, "路网标注器…", self.open_road_editor)
-        line = tk.Frame(tools, bg=theme.PANEL)
-        line.pack(fill="x", pady=2)
-        self._button(line, "人工路网编辑", lambda: self._enter_temporary_mode(
-            "network", "已进入人工路网编辑：左键点空处加节点、点两个节点连边；"
-                       "回到「修改配置」用下方工具条保存，或点「返回绘制」。"))
-        self._button(line, "返回绘制", self._exit_temporary_mode)
-        # 人工路网的编辑工具条随工程工具一起收进弹框。
-        self.edit_bar = tk.Frame(tools, bg=theme.PANEL)
-        self.edit_label = tk.Label(self.edit_bar, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
-                                   anchor="w", font=theme.FONT_SMALL)
-        self.edit_label.pack(side="left", padx=4)
-        self._edit_button(self.edit_bar, "保存路网", self.save_edit_network, theme.OK)
-        self._edit_button(self.edit_bar, "删除选中节点", self.delete_edit_node)
-        self._edit_button(self.edit_bar, "撤销上一条边", self.undo_edit_edge)
-        self._edit_button(self.edit_bar, "取消选中", self.clear_edit_selection)
 
     def _open_config_dialog(self):
         dialog = self.__dict__.get("config_dialog")
@@ -1009,8 +1007,10 @@ class NavigationFeature(Feature):
     def _update_edit_bar(self):
         if not hasattr(self, "edit_bar"):
             return
-        if self.mode.get() == "network" and self.sandbox and self.sandbox.project:
-            self.edit_bar.pack(fill="x")
+        editing = self.mode.get() == "network" and self.sandbox and self.sandbox.project
+        if editing:
+            split = getattr(self, "_map_split", None)
+            self.edit_bar.pack(fill="x", padx=6, before=split)
             if self.editor is None:
                 self.edit_label.config(
                     text="人工路网：点地图放第一个节点（首次会读取道路范围，稍等约 1 s）；"
@@ -1022,6 +1022,19 @@ class NavigationFeature(Feature):
         else:
             self.edit_bar.pack_forget()
             self._edit_selected = None
+        button = getattr(self, "btn_net_edit", None)
+        if button is not None:
+            button.config(text="返回绘制" if editing else "人工路网编辑")
+
+    def toggle_network_edit(self):
+        """主界面「人工路网编辑 / 返回绘制」：与最初版本的网络模式一致。"""
+        if self.mode.get() == "network":
+            return self._exit_temporary_mode()
+        if not (self.sandbox and self.sandbox.project):
+            return self._notice("先导入沙盘工程，再编辑人工路网。", True)
+        return self._enter_temporary_mode(
+            "network", "已进入人工路网编辑：左键点空处加节点、点两个节点连边；"
+                       "改完点地图上方的「保存路网」写回工程，再点「返回绘制」。")
 
     def _refresh_edit_overlay(self):
         self._paint("set_network", self.editor.network())
