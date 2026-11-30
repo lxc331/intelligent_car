@@ -14,7 +14,7 @@ import time
 import uuid
 
 from carapp.core.mapping_remote import MappingRemote, MappingRemoteError
-from carapp.core.navigation_remote_scripts import REMOTE_SCRIPT
+from carapp.core.navigation_remote_scripts import HEARTBEAT_SCRIPT, REMOTE_SCRIPT
 from carapp.core.navigation_config import LAUNCH_SOURCE
 
 
@@ -32,8 +32,10 @@ def remote_command(operation, **values):
     payload = dict(values, op=operation)
     if operation in ('preflight', 'start'):
         payload['_script'] = REMOTE_SCRIPT
+    # 心跳/吊销只写租约：用专用小脚本，避免每 0.3 s 上行 12 KB 的完整 RPC。
+    script = HEARTBEAT_SCRIPT if operation in ('heartbeat', 'revoke') else REMOTE_SCRIPT
     return shlex.join(['sudo','-n','docker','exec','-u','ubuntu','ClawPi',
-                       'python3','-c',REMOTE_SCRIPT,json.dumps(payload,ensure_ascii=True)])
+                       'python3','-c',script,json.dumps(payload,ensure_ascii=True)])
 
 
 def validate_bundle(bundle):

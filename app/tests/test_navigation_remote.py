@@ -15,7 +15,7 @@ from carapp.core.navigation_config import LAUNCH_SOURCE, navigation_parameters
 from carapp.core.navigation_remote import (TRANSPORT_LOST_LIMIT, NavigationRemote,
                                            NavigationRemoteError, remote_command,
                                            target_values, validate_bundle)
-from carapp.core.navigation_remote_scripts import REMOTE_SCRIPT
+from carapp.core.navigation_remote_scripts import HEARTBEAT_SCRIPT, REMOTE_SCRIPT
 from carapp.core.navigation_runtime import NavigationRuntime
 
 
@@ -377,6 +377,29 @@ class NavigationRemoteTests(unittest.TestCase):
         with patch('carapp.core.navigation_remote.time.monotonic',return_value=1005.):
             intent = remote._intent()
         self.assertEqual(intent['expires'],107.)
+
+
+class HeartbeatCommandTests(unittest.TestCase):
+    """心跳每 0.3 s 一次：不能每次都上行 12 KB 的完整 RPC 脚本。"""
+
+    def test_heartbeat_and_revoke_use_the_compact_script(self):
+        for operation in ('heartbeat', 'revoke'):
+            command = remote_command(operation, token='a' * 32, epoch=1,
+                                     allow=True, expires=1234.5)
+            self.assertLess(len(command), 2000, "心跳命令应只有完整 RPC 的零头")
+            self.assertLess(len(command) * 5, len(remote_command('status', token='a' * 32)))
+            payload = json.loads(shlex.split(command)[-1])
+            self.assertEqual(payload['op'], operation)
+            self.assertEqual(payload['token'], 'a' * 32)
+            self.assertEqual(payload['expires'], 1234.5)
+
+    def test_compact_script_keeps_the_lease_fields(self):
+        for token in ('intent.lock', 'lease.json', 'min(now+2.', 'paused',
+                      'traffic_enabled', 'traffic_speed_limit', 'epoch'):
+            self.assertIn(token, HEARTBEAT_SCRIPT, "小脚本必须保留租约的这项语义")
+
+    def test_other_operations_still_use_the_full_rpc(self):
+        self.assertGreater(len(remote_command('status', token='a' * 32)), 8000)
 
 
 class MotionLeaseClockTests(unittest.TestCase):

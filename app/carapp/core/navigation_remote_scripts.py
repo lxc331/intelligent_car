@@ -1,5 +1,38 @@
 """Small audited SSH RPC payload; ROS lives in one owner runtime, not each call."""
 
+# 心跳/吊销专用脚本：语义与 REMOTE_SCRIPT 里的 lease() 完全一致，只是不带
+# 其余 12 KB 的 RPC 代码。心跳每 0.3 s 一次，原来的命令每次要随 SSH 上行
+# 重发 12 KB 脚本（实测整条命令 14 KB），既占空口又拖慢车端 exec，
+# 弱网下正是心跳抖动的来源之一。
+HEARTBEAT_SCRIPT = r'''
+import fcntl,json,math,os,pathlib,re,sys,time,uuid
+p=json.loads(sys.argv[1]); token=p.get("token","")
+if not re.fullmatch("[a-f0-9]{32}",token): raise ValueError("Invalid owner token")
+root=pathlib.Path("/tmp/carapp_nav_"+token)
+if not root.is_dir() or root.is_symlink(): raise RuntimeError("Owner session directory is absent")
+def atomic(path,value):
+ tmp=path.with_name(path.name+"."+uuid.uuid4().hex+".tmp")
+ with tmp.open("x") as f: json.dump(value,f)
+ os.replace(tmp,path)
+allow=bool(p.get("allow")) if p.get("op")=="heartbeat" else False
+with (root/"intent.lock").open("a") as lock:
+ fcntl.flock(lock,fcntl.LOCK_EX)
+ try: previous=json.loads((root/"lease.json").read_text())
+ except (OSError,ValueError): previous={"epoch":-1}
+ epoch=int(p.get("epoch",0))
+ if epoch>=int(previous.get("epoch",-1)):
+  now=time.monotonic(); expires=float(p.get("expires",now+2.))
+  if not math.isfinite(expires): raise ValueError("Invalid lease deadline")
+  traffic=bool(p.get("traffic_enabled",p.get("paused",False))); speed_limit=p.get("traffic_speed_limit") if traffic else None
+  if speed_limit is not None:
+   speed_limit=float(speed_limit)
+   if not math.isfinite(speed_limit) or not 0.<speed_limit<=.15: raise ValueError("Invalid traffic speed limit")
+  atomic(root/"lease.json",dict(epoch=epoch,allow=allow,at=now,expires=min(now+2.,expires),
+         paused=bool(p.get("paused")) and traffic,pause_reason=str(p.get("pause_reason",""))[:200],
+         traffic_enabled=traffic,traffic_speed_limit=speed_limit))
+print(json.dumps(dict(connected=True,renewed=True,server_monotonic=time.monotonic())))
+'''
+
 REMOTE_SCRIPT = r'''
 import base64,fcntl,hashlib,json,math,os,pathlib,re,signal,stat,subprocess,sys,time,uuid
 p=json.loads(sys.argv[1]); op=p['op']; token=p.get('token','')
