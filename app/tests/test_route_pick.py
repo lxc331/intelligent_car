@@ -15,8 +15,9 @@ from carapp.core.block_watch import BLOCK_DEFAULTS, BlockWatch, block_reject, ma
 from carapp.core.cruise_state import (INTERRUPTED, PRIORITY_PICK, RESUMING, RUNNING,
                                       CruiseStateMachine)
 from carapp.core.navigation_remote import NavigationRemote
-from carapp.core.pick_reference import find_calibration, preparation_pose
+from carapp.core.pick_reference import find_calibration, frame_topic_ok, preparation_pose
 from carapp.features.navigation import NavigationTask
+from carapp.features.tracking_pick import TrackingPickControls
 
 
 def blob(**changes):
@@ -315,6 +316,90 @@ class CruiseGateTests(unittest.TestCase):
         self.task.end_cruise()
         self.assertEqual(cancelled, [True])
         self.assertFalse(self.task._picking)
+
+
+class SharedRuleTests(unittest.TestCase):
+    """「夹取」页和导航途中自动夹取共用同一份标定/姿态规则。
+
+    两边曾经各写一份：规则一旦有一处取值不同，同一份标定就会在其中一边被
+    判成「姿态已变化」，现场只表现为「点了没反应」。
+    """
+
+    def setUp(self):
+        self.cfg = copy.deepcopy(DEFAULTS)
+        self.cfg["car"] = {"profile_id": "HW-TEST", "host": "10.0.0.9"}
+        self.color = self.cfg["tracking_pick"]["color"]
+        pose = preparation_pose(self.cfg, self.cfg["car"])
+        self.cfg["tracking_pick"]["calibrations"]["HW-TEST:" + self.color] = dict(
+            x=.5, y=.62, width=.06, host="HW-TEST", color=self.color,
+            pose=pose, version=2, contact_confirmed=True)
+        # 只取页面控件的纯规则方法：不建 Tk、不启线程。
+        self.controls = object.__new__(TrackingPickControls)
+        self.controls.ctx = types.SimpleNamespace(cfg=self.cfg)
+        self.controls.cfg = self.cfg["tracking_pick"]
+        self.controls.owner = types.SimpleNamespace(task_config=lambda: self.cfg)
+
+    def test_page_and_navigation_read_the_same_calibration(self):
+        page = self.controls.calibration()
+        nav = find_calibration(self.cfg, self.cfg["car"], self.color)
+        self.assertIsNotNone(page)
+        self.assertEqual(page, nav)
+        self.assertEqual(self.controls.key(), "HW-TEST:" + self.color)
+        self.assertEqual(self.controls.car_identity(), "HW-TEST")
+
+    def test_page_and_navigation_compute_the_same_preparation_pose(self):
+        self.assertEqual(self.controls.pose(),
+                         preparation_pose(self.cfg, self.cfg["car"]))
+
+
+class PickPreconditionTests(unittest.TestCase):
+    """导航途中夹取的前置检查：与「一键追踪夹取」的 require_camera() 等价。"""
+
+    def setUp(self):
+        self.cfg = copy.deepcopy(DEFAULTS)
+        self.camera = types.SimpleNamespace(topic="/image_raw")
+        self.bridge = types.SimpleNamespace(connected=True)
+        self.ctx = types.SimpleNamespace(
+            cfg=self.cfg, active_vehicle_id="v1",
+            config_for=lambda vid: self.cfg,
+            state_for=lambda vid: types.SimpleNamespace(get=lambda *a: None),
+            camera_for=lambda vid: self.camera,
+            bridge_for=lambda vid: self.bridge,
+            stop_base=lambda *a, **k: True,
+            publish_twist=lambda *a, **k: True,
+            publish_servo=lambda *a, **k: True)
+        self.task = NavigationTask(types.SimpleNamespace(ctx=self.ctx), "v1")
+        self.task._notice = lambda *a, **k: None
+
+    def test_only_raw_frames_reach_the_watcher(self):
+        submitted = []
+        self.task.block_watch = types.SimpleNamespace(
+            submit=lambda payload: submitted.append(payload), start=lambda: None)
+        self.task.cruise.begin()
+
+        self.camera.topic = "/line_following/image_result"
+        self.task.accept_frame(1., b"annotated", "jpeg")
+        self.assertEqual(submitted, [], "带标注/压缩流不能用于颜色伺服")
+
+        self.camera.topic = "/image_raw"
+        self.task.accept_frame(1., b"raw", "jpeg")
+        self.assertEqual(submitted, [b"raw"])
+
+    def test_problem_names_the_reason_instead_of_failing_silently(self):
+        self.assertEqual(self.task._pick_problem(), "")
+        self.camera.topic = "/line_following/image_result"
+        self.assertIn("/image_raw", self.task._pick_problem())
+        self.camera.topic = "/image_raw"
+        self.bridge.connected = False
+        self.assertIn("未连接", self.task._pick_problem())
+
+    def test_cruise_does_not_begin_a_pick_while_frames_are_unusable(self):
+        self.task._watch = lambda: types.SimpleNamespace(start=lambda: None, stop=lambda: None)
+        self.camera.topic = "/line_following/image_result"
+        self.task.begin_cruise()
+        self.task._last_goal_state = "navigating"
+        self.task._supervise_cruise()
+        self.assertFalse(self.task._picking, "画面不可用时不能停车去夹")
 
 
 if __name__ == "__main__":

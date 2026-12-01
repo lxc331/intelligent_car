@@ -23,6 +23,12 @@ def run_pick(ctx, vehicle_id, cfg, car, color, tracker, status=lambda text: None
     """
     cfg, color = cfg or {}, (color or "red")
     tracking = cfg.get("tracking_pick") or {}
+    # 与「一键追踪夹取」的 require_camera() 对齐：桥断了就别开始，免得跑到
+    # 一半才由视觉伺服报「连接断开」。
+    bridge = (ctx.bridge_for(vehicle_id) if callable(getattr(ctx, "bridge_for", None))
+              else getattr(ctx, "bridge", None))
+    if bridge is not None and not getattr(bridge, "connected", False):
+        return False, "小车尚未连接"
     calibration = find_calibration(cfg, car, color)
     pose = preparation_pose(cfg, car)
     problem = calibration_problem(calibration, car_identity(car), color, pose)

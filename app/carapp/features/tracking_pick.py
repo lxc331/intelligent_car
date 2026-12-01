@@ -10,6 +10,12 @@ from carapp.config import save_preferences, validate_servo_targets
 from carapp.core.motion_target import capture_target, target_is_current
 from carapp.core.color_tracker import COLORS, ColorTracker
 from carapp.core.pick_approach import approach_config
+# 标定键、准备姿态、可用话题的规则只保留一份实现，导航途中自动夹取用的是
+# 同一组函数；这里不再各自维护一套，否则两边迟早分叉。
+from carapp.core.pick_reference import (calibration_key,
+                                        car_identity as reference_identity,
+                                        find_calibration, frame_topic_ok,
+                                        preparation_pose)
 from carapp.core.visual_pick import (VisualPickRunner, calibration_problem,
                                      validate_calibration, validate_pick_reference)
 from carapp.ui import theme
@@ -67,56 +73,20 @@ class TrackingPickControls:
 
     def car_identity(self):
         """Who the calibration belongs to: the vehicle, not the address we reach it on."""
-        car = self._cfg()["car"]
-        return car.get("profile_id") or car["host"]
+        return reference_identity(self._cfg()["car"])
 
     def key(self):
-        car = self._cfg()["car"]
-        profile, color = car.get("profile_id"), self.cfg["color"]
-        if profile:
-            # 夹取标定属于这台车本身：有线、自带热点、STA 连的是同一副机械。
-            return profile+":"+color
-        return "manual:"+car["host"]+":"+color
+        return calibration_key(self._cfg()["car"], self.cfg["color"])
 
     def pose(self):
-        actions = self._cfg()["servo"]["actions"]
-        pose = {"pitch": actions["look_down"], "yaw": 1500, "arm": actions["arm_down"]}
-        # A measured pickup height belongs to this car's visual preparation,
-        # not to every manual arm-down action or another car's calibration.
-        profile = self._cfg()['car'].get('profile_id')
-        override = self.cfg.get('preparation_poses', {}).get(profile, {}) if profile else {}
-        pose.update({key: override[key] for key in pose if key in override})
-        return validate_servo_targets(self._cfg(), pose)
+        """视觉准备姿态：默认俯视+降臂，逐车标定里存过就用那台车的高度。"""
+        cfg = self._cfg()
+        return preparation_pose(cfg, cfg["car"])
 
     def calibration(self):
-        calibrations = self.cfg["calibrations"]
-        car = self._cfg()["car"]
-        identity, host, color = self.car_identity(), car["host"], self.cfg["color"]
-        # 旧版本把地址也写进键；这台车换过接入地址或连接方式时，用档案里保存的
-        # 各个地址都试着找一遍，不必重新标定。
-        profile = next((p for p in self._cfg().get("cars", [])
-                        if p.get("id") == car.get("profile_id")), {})
-        keys = [self.key()]
-        if car.get("profile_id"):
-            keys.append(identity+":"+host+":"+color)
-        keys.append(host+":"+color)
-        for endpoint in (profile.get("host"), profile.get("sta_host"),
-                         None if car.get("transport") == "wifi" else profile.get("wifi_host")):
-            if endpoint:
-                keys.extend([identity+":"+endpoint+":"+color, endpoint+":"+color])
-        cal = None
-        for key in dict.fromkeys(keys):
-            cal = calibrations.get(key)
-            if cal:
-                break
-        endpoints = {str(value) for value in (host, profile.get("host"), profile.get("sta_host"))
-                     if value}
-        if car.get("transport") != "wifi" and profile.get("wifi_host"):
-            endpoints.add(str(profile["wifi_host"]))
-        if cal and cal.get("host") != identity and cal.get("host") in endpoints:
-            # 旧标定存的是地址；迁移成车辆身份后再校验。
-            cal = dict(cal, host=identity)
-        return cal
+        """本车本颜色的夹取标定；查找顺序与导航途中自动夹取完全一致。"""
+        cfg = self._cfg()
+        return find_calibration(cfg, cfg["car"], self.cfg["color"])
 
     def _ensure_frames(self):
         """给每台车订一条按车帧通道；新会话加入后由 tick 补订。"""
@@ -145,8 +115,9 @@ class TrackingPickControls:
         """只把该车自己的帧送进它自己的 tracker。"""
         if not self.available:
             return
-        camera = self._camera_for(vehicle_id)
-        if camera is not None and getattr(camera, "topic", "/image_raw") != "/image_raw":
+        # 判定规则和导航途中自动夹取共用：非 /image_raw 的帧一律不进识别，
+        # 否则压缩/带标注图上的颜色与位置会把伺服带偏。
+        if not frame_topic_ok(self._camera_for(vehicle_id)):
             return
         self._tracker_for(vehicle_id).submit(payload)
 

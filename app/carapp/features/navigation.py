@@ -1,6 +1,7 @@
 """Import a saved map, localize, preview a path and explicitly navigate to a goal."""
 import json
 import math
+import importlib.util
 import os
 from pathlib import Path
 import queue
@@ -25,6 +26,7 @@ from carapp.core.navigation_path import checked_path, interpolate
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.navigation_map import load_navigation_map, valid_target
 from carapp.core.navigation_record import NavigationRecord
+from carapp.core.pick_reference import frame_topic_ok
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
@@ -56,7 +58,7 @@ _NAV_FIELDS = frozenset((
     "cruise", "block_watch", "_picking", "_pick_slot", "_pick_thread", "_pick_log",
     "_pick_until", "_block_log_at", "begin_cruise", "end_cruise", "gate_hold",
     "_supervise_cruise", "_route_pick", "_watch", "_begin_pick", "_wait_paused",
-    "_flush_pick_log", "_log_block",
+    "_flush_pick_log", "_log_block", "_pick_problem",
 ))
 
 
@@ -238,7 +240,10 @@ class NavigationTask(VehicleTask):
         self._last_frame = timestamp, payload, mode
         # 巡航中（或正在夹取）把最新帧投给色块检测线程；这里只入队，不做图像计算。
         if self.block_watch is not None and (self._picking or self.cruise.phase == "running"):
-            self.block_watch.submit(payload)
+            # 与「一键追踪夹取」同一条规则：只有 /image_raw 原图能用于伺服。
+            # 压缩流、带标注的结果图颜色和位置都被改过，宁可不用。
+            if frame_topic_ok(self._pick_camera()):
+                self.block_watch.submit(payload)
 
     # ---- 沿路线巡航：被夹取打断、完成后继续剩下的路线 ----
     def _route_pick(self):
@@ -253,6 +258,33 @@ class NavigationTask(VehicleTask):
                 frames=int(section.get("block_frames", 3) or 3),
                 limits=block_limits(section))
         return self.block_watch
+
+    def _pick_camera(self):
+        """这台车当前的相机视图；没有会话/替身缺属性时返回 None。"""
+        try:
+            return self.task_camera()
+        except Exception:
+            return None
+
+    def _pick_problem(self):
+        """导航途中夹取的前置条件，等价于「一键追踪夹取」的 require_camera()。
+
+        页面版点按钮时会先查这三项并直接报原因；无人值守这条路以前没有，
+        于是话题不对、桥断了都只表现为「什么都没发生」。
+        """
+        if not frame_topic_ok(self._pick_camera()):
+            camera = self._pick_camera()
+            return ("实时画面不是 /image_raw 原始图像（当前 %s）"
+                    % (getattr(camera, "topic", "?") or "?"))
+        bridge = (self.ctx.bridge_for(self.vehicle_id)
+                  if callable(getattr(self.ctx, "bridge_for", None))
+                  else getattr(self.ctx, "bridge", None))
+        # 拿不到桥对象时不做判断（离线替身），能拿到就必须是连着的。
+        if bridge is not None and not getattr(bridge, "connected", False):
+            return "小车尚未连接"
+        if importlib.util.find_spec("PIL") is None:
+            return "缺少 Pillow，视觉检测不可用"
+        return ""
 
     def begin_cruise(self):
         """路线已下发：进入巡航态，开始盯前方有没有正方形小方块。"""
@@ -300,6 +332,9 @@ class NavigationTask(VehicleTask):
         watch = self._watch()
         # 先写一条检测实况：即使状态条件不满足，现场也能看出「看到没看到」。
         self._log_block(watch, section)
+        if self._pick_problem():
+            # 话题不对 / 断连 / 没有 Pillow：画面根本进不来，别空跑。
+            return
         if time.monotonic() < self._pick_until:
             return
         if self._last_goal_state != "navigating":
@@ -329,6 +364,10 @@ class NavigationTask(VehicleTask):
         self._block_log_at = now
         log = getattr(self.ctx, "log", None)
         if not callable(log):
+            return
+        problem = self._pick_problem()
+        if problem:
+            log("巡航夹取：暂不可用——" + problem)
             return
         blob, reason = watch.sample()
         if blob is None:

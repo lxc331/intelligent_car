@@ -6,6 +6,15 @@ WiFi/有线互换之后仍然要能读出来。
 """
 from carapp.config import validate_servo_targets
 
+# 视觉伺服只认原始图。压缩流和带标注的结果图（巡线 /line_following/image_result
+# 之类）颜色阈值与像素位置都被改过，拿它算出来的偏差会把车带偏。
+PICK_FRAME_TOPIC = "/image_raw"
+
+
+def frame_topic_ok(camera):
+    """这一路相机画面能不能用于夹取伺服。没有话题信息时按原图处理。"""
+    return getattr(camera, "topic", PICK_FRAME_TOPIC) == PICK_FRAME_TOPIC
+
 
 def car_identity(car):
     """这台车的身份：优先车辆档案 id，没有档案时退回地址。"""
