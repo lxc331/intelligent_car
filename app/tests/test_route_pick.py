@@ -282,7 +282,8 @@ class CruiseGateTests(unittest.TestCase):
         self.assertGreater(self.task._pick_until, 0., "夹完要冷却一段，避免原地反复夹取")
         self.assertTrue(any("继续巡航" in text for text in self.notices))
 
-    def test_failed_pick_keeps_the_car_stopped(self):
+    def test_failed_pick_releases_the_hold_and_skips_retrying(self):
+        """夹取失败也要撤销占位：留着它会让巡航永久 interrupted、连检测都停。"""
         watch = types.SimpleNamespace(start=lambda: None, stop=lambda: None,
                                       tracker=types.SimpleNamespace(reset=lambda: None),
                                       poll=lambda: blob())
@@ -297,8 +298,11 @@ class CruiseGateTests(unittest.TestCase):
                     break
                 time.sleep(.01)
             self.task._supervise_cruise()
-        self.assertTrue(self.task.gate_hold()["blocked"], "没夹到就不能自己继续开")
+        self.assertFalse(self.task.gate_hold()["blocked"], "失败也要撤销暂停，车继续剩余路线")
+        self.assertEqual(self.task.cruise.phase, RUNNING, "状态机不能卡在 interrupted")
+        self.assertTrue(self.task._pick_failed, "同一次巡航不再重试")
         self.assertTrue(any("自动夹取未完成" in text for text in self.notices))
+        self.assertTrue(any("继续剩余路线" in text for text in self.notices))
 
     def test_no_pick_while_a_red_light_holds_the_route(self):
         self.task._watch = lambda: types.SimpleNamespace(start=lambda: None, stop=lambda: None,
@@ -415,6 +419,33 @@ class PickPreconditionTests(unittest.TestCase):
         self.task._last_goal_state = "navigating"
         self.task._supervise_cruise()
         self.assertFalse(self.task._picking, "画面不可用时不能停车去夹")
+
+    def test_frames_keep_coming_while_the_gate_is_interrupted(self):
+        """状态机被占位时识别线程也要继续收帧，否则诊断会说「画面里没目标」。"""
+        submitted = []
+        self.task.block_watch = types.SimpleNamespace(
+            submit=lambda payload: submitted.append(payload), start=lambda: None)
+        self.task.cruise.begin()
+        self.task.cruise.request("pick", "停车夹取", PRIORITY_PICK)
+        self.task.cruise.step()
+        self.assertEqual(self.task.cruise.phase, INTERRUPTED)
+        self.task.accept_frame(1., b"raw", "jpeg")
+        self.assertEqual(submitted, [b"raw"])
+
+    def test_an_interrupted_gate_still_writes_diagnostic_logs(self):
+        """以前占位会让 _supervise_cruise 直接早退，现场一条日志都没有。"""
+        logs = []
+        self.ctx.log = logs.append
+        self.task._watch = lambda: types.SimpleNamespace(
+            start=lambda: None, sample=lambda: (blob(), ""))
+        self.task.begin_cruise()
+        self.task.cruise.request("pick", "停车夹取", PRIORITY_PICK)
+        self.task.cruise.step()
+        self.task._block_log_at = 0.
+        self.task._supervise_cruise()
+        self.assertTrue(any("巡航夹取" in line for line in logs))
+        self.assertTrue(any("占位暂停" in line for line in logs),
+                        "日志要说清为什么这个方块没有被触发")
 
 
 class PickOdometryTests(unittest.TestCase):

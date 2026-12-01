@@ -246,8 +246,9 @@ class NavigationTask(VehicleTask):
 
     def accept_frame(self, timestamp, payload, mode):
         self._last_frame = timestamp, payload, mode
-        # 巡航中（或正在夹取）把最新帧投给色块检测线程；这里只入队，不做图像计算。
-        if self.block_watch is not None and (self._picking or self.cruise.phase == "running"):
+        # 巡航态（含被占位暂停、等待恢复）期间持续喂帧：识别线程不能因为
+        # 状态机暂时 interrupted 就断粮，否则诊断日志会误报「画面里没有目标」。
+        if self.block_watch is not None and self.cruise.phase != "idle":
             # 与「一键追踪夹取」同一条规则：只有 /image_raw 原图能用于伺服。
             # 压缩流、带标注的结果图颜色和位置都被改过，宁可不用。
             if frame_topic_ok(self._pick_camera()):
@@ -323,16 +324,33 @@ class NavigationTask(VehicleTask):
             return "缺少 Pillow，视觉检测不可用"
         return ""
 
+    def _cruise_log(self, text):
+        """巡航态的生命周期日志；日志出口不可用时静默跳过。"""
+        log = getattr(self.ctx, "log", None)
+        if callable(log):
+            try:
+                log(text)
+            except Exception:
+                pass
+
     def begin_cruise(self):
         """路线已下发：进入巡航态，开始盯前方有没有正方形小方块。"""
         self.cruise.begin()
         self._pick_until = 0.
         self._pick_failed = False       # 新的一段巡航重新给一次机会
-        if self._route_pick().get("enabled", True):
+        self._pick_pose, self._pick_pose_at = None, 0.
+        section = self._route_pick()
+        if section.get("enabled", True):
             self._watch().start()
+            self._cruise_log("巡航夹取：检测已启动（%s，连续 %s 帧确认）"
+                             % (section.get("block_color", "red"),
+                                section.get("block_frames", 3)))
+        else:
+            self._cruise_log("巡航夹取：检测未启动（route_pick.enabled=false）")
 
     def end_cruise(self):
         """巡航结束（到达/取消/停止）：撤销占位并停掉色块检测。"""
+        self._cruise_log("巡航夹取：检测已停止")
         runner = self._pick_slot.pop("runner", None)
         if runner is not None:
             try:
@@ -362,14 +380,15 @@ class NavigationTask(VehicleTask):
         if self.cruise.phase == "resuming" and self._last_goal_state == "navigating":
             # 车端已从当前位姿接上剩余路径继续跑，状态机也回到 running。
             self.cruise.observe(True)
-        if self.cruise.phase != "running" or self._picking or self.cruise.blocked:
-            return
         section = self._route_pick()
+        watch = self._watch()
+        # 诊断永远先写：即使状态机被占位、目标没接上、话题不对，现场也要能
+        # 看到「画面里到底有没有方块」，否则看起来就是「压根没检测」。
+        self._log_block(watch, section)
         if not section.get("enabled", True):
             return
-        watch = self._watch()
-        # 先写一条检测实况：即使状态条件不满足，现场也能看出「看到没看到」。
-        self._log_block(watch, section)
+        if self.cruise.phase != "running" or self._picking or self.cruise.blocked:
+            return
         if self._pick_failed:
             # 已经试过并失败：方块还在也先不试，等重新开始导航。
             return
@@ -407,20 +426,28 @@ class NavigationTask(VehicleTask):
         if not callable(log):
             return
         problem = self._pick_problem()
+        hold = self.cruise.hold
+        if hold is not None:
+            state = "；巡航被占位暂停（%s）" % hold.reason
+        elif self.cruise.phase != "running":
+            state = "；状态机 %s" % self.cruise.phase
+        else:
+            state = ""
         if problem:
-            log("巡航夹取：暂不可用——" + problem)
+            log("巡航夹取：暂不可用——" + problem + state)
             return
         blob, reason = watch.sample()
         if blob is None:
-            log("巡航夹取：画面里没有红色目标")
+            text = "巡航夹取：画面里没有红色目标"
         elif reason:
-            log("巡航夹取：色块 x=%.2f y=%.2f 占比 %.2f%% → 忽略：%s"
-                % (blob.get("x", 0.), blob.get("y", 0.),
-                   float(blob.get("area") or 0.) * 100, reason))
+            text = ("巡航夹取：色块 x=%.2f y=%.2f 占比 %.2f%% → 忽略：%s"
+                    % (blob.get("x", 0.), blob.get("y", 0.),
+                       float(blob.get("area") or 0.) * 100, reason))
         else:
-            log("巡航夹取：色块 x=%.2f y=%.2f 占比 %.2f%% → 达到门槛，累计确认帧"
-                % (blob.get("x", 0.), blob.get("y", 0.),
-                   float(blob.get("area") or 0.) * 100))
+            text = ("巡航夹取：色块 x=%.2f y=%.2f 占比 %.2f%% → 达到门槛，累计确认帧"
+                    % (blob.get("x", 0.), blob.get("y", 0.),
+                       float(blob.get("area") or 0.) * 100))
+        log(text + state)
 
     def _begin_pick(self, blob):
         self._picking = True
@@ -473,13 +500,14 @@ class NavigationTask(VehicleTask):
         vehicle_id = self.vehicle_id
         try:
             if not self._wait_paused():
-                self._pick_log.put(("车端没有进入暂停，取消本次自动夹取；巡航保持停车。", True))
+                self._pick_failed = True
+                self._pick_log.put(("车端没有进入暂停，取消本次自动夹取；继续剩余路线。", True))
                 return
             self.ctx.stop_base(vehicle_id)
             if not self._wait_pick_ready():
                 self._pick_failed = True
                 self._pick_log.put(("画面或定位没有就绪（相机可能刚断流），"
-                                    "取消本次自动夹取；巡航保持停车。", True))
+                                    "取消本次自动夹取；继续剩余路线。", True))
                 return
             section = self._route_pick()
             cfg = self.config()
@@ -494,22 +522,29 @@ class NavigationTask(VehicleTask):
                 return
             if not ok:
                 # 同一次巡航不再重试：位姿/标定这类问题不会自己好，反复试只会
-                # 让车在原地每 2 秒重复"停车→失败"。
+                # 让车在原地每 2 秒重复「停车→失败」。
                 self._pick_failed = True
-                self._pick_log.put(("自动夹取未完成：%s；巡航已停车，"
-                                    "本次巡航不再自动重试。处理后点「开始导航」继续。"
-                                    % detail, True))
+                self._pick_log.put(("自动夹取未完成：%s；已跳过这个方块，继续剩余路线"
+                                    "（本次巡航不再自动重试）。" % detail, True))
                 return
             self._pick_log.put(("夹取完成，继续巡航：从当前位置接上剩余路线。", False))
             # 先冷却一段：万一没夹稳，别在原地反复停车夹取。
             self._pick_until = time.monotonic() + float(section.get("pick_cooldown", 5.))
-            self.cruise.release("pick")
         except Exception as exc:
             self._pick_failed = True
-            self._pick_log.put(("自动夹取异常：%s；巡航已停车，本次巡航不再自动重试。" % exc, True))
+            self._pick_log.put(("自动夹取异常：%s；继续剩余路线（本次巡航不再自动重试）。"
+                                % exc, True))
         finally:
             self._pick_slot.pop("runner", None)
             self._picking = False
+            # 占位必须无条件撤销。以前只有成功时才 release，失败后状态机会一直
+            # 停在 interrupted：车端租约持续 paused（车不动），accept_frame 不再
+            # 投帧、_supervise_cruise 也直接早退，连诊断日志都不写——现场看起来
+            # 就成了「这次压根没检测到色块」。
+            if self.cruise.holding("pick"):
+                self.cruise.release("pick")
+                self.cruise.step()              # interrupted → resuming
+                self.cruise.observe(True)       # 交还底盘，直接回到 running
 
     # ---- 沙盘工程要的页面方法（都按本车上下文执行） ----
     def _notice(self, text, error=False):
