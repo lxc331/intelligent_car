@@ -57,10 +57,15 @@ class NetworkEditorTests(unittest.TestCase):
         ok, message = editor.connect(first, second)
         self.assertTrue(ok, message)
 
-    def test_node_outside_corridor_is_rejected(self):
+    def test_node_on_obstacle_is_allowed_but_unknown_or_outside_is_rejected(self):
         node_id, error = self.editor.add_node(.99, .5)   # on the wall column
+        self.assertIsNotNone(node_id, error)
+        unknown = corridor_grid()
+        unknown["data"][10 * unknown["width"] + 10] = -1
+        editor = NetworkEditor(project_with(unknown))
+        node_id, error = editor.add_node(.5, .5)
         self.assertIsNone(node_id)
-        self.assertIn("余量", error)
+        self.assertIn("未知区域或地图外", error)
 
     def test_second_node_within_8cm_is_refused(self):
         self.assertIsNotNone(self.editor.add_node(1.3, .5)[0])
@@ -74,14 +79,14 @@ class NetworkEditorTests(unittest.TestCase):
         ok, message = self.editor.connect(left, right)
         self.assertTrue(ok, message)
         self.assertIn("最窄", message)
-        self.assertGreaterEqual(self.editor.edge_widths()["%d:%d" % (left, right)], self.editor.min_width)
+        self.assertGreater(self.editor.edge_widths()["%d:%d" % (left, right)], 0.)
 
-    def test_edge_across_the_wall_is_rejected(self):
+    def test_edge_across_the_wall_is_allowed_and_reports_zero_width(self):
         left, _ = self.editor.add_node(.5, .5)
         right, _ = self.editor.add_node(2.5, .5)
         ok, message = self.editor.connect(left, right)
-        self.assertFalse(ok)
-        self.assertIn("m", message)
+        self.assertTrue(ok, message)
+        self.assertEqual(self.editor.edge_widths()["%d:%d" % (left, right)], 0.)
 
     def test_removing_a_node_also_drops_its_edges(self):
         left, _ = self.editor.add_node(1.3, .5)

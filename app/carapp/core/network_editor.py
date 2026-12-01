@@ -9,13 +9,12 @@ an edited project still passes ``load_project``.
 import math
 from collections import deque
 
-from carapp.core.navigation_path import swept_clear
 from carapp.core.road_network import RoadNetwork, RoadNode
 from carapp.core.sandbox_project import save_network
 
-MIN_EDGE_WIDTH = .20  # metres; the floor for an edge to be worth planning
 FOOTPRINT = (.20, .10, .09)  # (front, rear, half) — 0.30 x 0.18 m carriage
 BLOCKED = 100  # keep-out grid: 0 free, 100 obstacle, 255 unknown
+MIN_NODE_CLEARANCE = 0.0
 LONGEST_EDGE = 2.0
 
 
@@ -65,6 +64,9 @@ class _Clearance:
         row = int(math.floor(local_y / self.grid["resolution"]))
         if not (0 <= column < self.grid["width"] and 0 <= row < self.grid["height"]):
             return -1.0
+        value = self.grid["data"][row * self.grid["width"] + column]
+        if value < 0 or value >= 254:
+            return -1.0
         return self.distance[row * self.grid["width"] + column]
 
 
@@ -80,7 +82,6 @@ class NetworkEditor:
         self.grid = project.keepout.grid
         self.clearance = _Clearance(self.grid)
         self.footprint = tuple(footprint or project.metadata.get("footprint") or FOOTPRINT)
-        self.min_width = max(MIN_EDGE_WIDTH, 2. * self.footprint[2] + .02)
         self.nodes = {node.id: (float(node.x), float(node.y)) for node in project.network}
         self.edges = {_edge_key(source, target)
                       for source, target, _metres in project.network.edges()}
@@ -127,9 +128,8 @@ class NetworkEditor:
 
     def add_node(self, x, y):
         clear = self.clearance.at(x, y)
-        if clear < self.footprint[2] + .01:
-            return None, "这里离障碍太近（余量 %.2f m，车身半宽 %.2f m），请点在道路中间。" % (
-                max(0.0, clear), self.footprint[2])
+        if clear < MIN_NODE_CLEARANCE:
+            return None, "这里位于未知区域或地图外，不能新增节点。"
         if self.node_near(x, y, .08) is not None:
             return None, "附近 8 cm 已有节点，直接点它即可。"
         node_id = self.next_id
@@ -169,19 +169,13 @@ class NetworkEditor:
             return False, "两点几乎重合"
         yaw = math.atan2(by - ay, bx - ax)
         samples = max(2, int(length / max(.01, self.grid["resolution"] * .5)) + 1)
-        width = 0.0
+        width = None
         for index in range(samples):
             t = index / (samples - 1)
             clear = self.clearance.at(ax + (bx - ax) * t, ay + (by - ay) * t)
             if clear < 0:
                 return False, "这段落在未知区域或地图外"
-            width = 2 * clear if width <= 0 else min(width, 2 * clear)
-        if width < self.min_width:
-            return False, ("这段最窄处只有 %.2f m，低于 %.2f m；请把节点往路中间挪，"
-                           "或改走更宽的走廊。" % (width, self.min_width))
-        if not swept_clear(self.grid, ((ax, ay, yaw), (bx, by, yaw)), self.footprint, BLOCKED):
-            return False, "整条车身扫掠过不去（%.2f × %.2f m）；请换条路。" % (
-                self.footprint[0] + self.footprint[1], self.footprint[2] * 2)
+            width = 2 * clear if width is None else min(width, 2 * clear)
         self.edges.add(key)
         self.widths[key] = width
         return True, "已连边 %d–%d，最窄 %.2f m。" % (left, right, width)
@@ -199,7 +193,7 @@ class NetworkEditor:
     def edge_widths(self):
         widths = {}
         for left, right in self.edges:
-            value = round(max(self.min_width, self.widths.get((left, right), self.min_width)), 3)
+            value = round(max(0., self.widths.get((left, right), 0.)), 3)
             widths["%d:%d" % (left, right)] = value
             widths["%d:%d" % (right, left)] = value
         return widths

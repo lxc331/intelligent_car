@@ -21,8 +21,8 @@ from carapp.ui.navigation_map import NavigationMapPanel
 
 TICK_MS = 120
 HINT = ("左键点空处＝新增节点；点一个节点＝选中（黄圈），再点另一个＝连边，点自己＝取消。"
-        "右键拖动平移，滚轮缩放。节点要离障碍 ≥0.10 m（点在路中间）、彼此 ≥8 cm、"
-        "单段 ≤2.0 m；连线的整段走廊净宽必须 ≥0.20 m、且 0.30×0.18 m 车体（可配置）扫得过去，否则拒绝。")
+        "右键拖动平移，滚轮缩放。节点到障碍最短距离为 0 m、彼此 ≥8 cm、"
+        "单段 ≤2.0 m；连线不得穿过未知区域或地图外。")
 
 
 class RoadEditorWindow(tk.Toplevel):
