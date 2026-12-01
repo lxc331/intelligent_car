@@ -81,8 +81,9 @@ HINT_DOTS = ("打点路线：依次左键点击**路网节点**，第一个点�
              "节点显示「标号·路网编号」，如 1·#45 → 2·#46 → …。"
              "点「完成打点」后按 1→2→… 的顺序把相邻标号点直接连成有向线段，"
              "车头始终朝着当前线段的方向走：不做曲线拟合、不查最短路、不贴合路网重规划。"
-             "「撤销上一点」回退链尾，「清空打点」重新开始；生成后可保存/加载，"
-             "发车仍点「▶ 开始导航」。需要先导入带路网的沙盘工程。"
+             "「撤销上一点」回退链尾；「清空路线」等同「修改配置」里的「保存配置」，"
+             "会保存配置并重新执行启用导航链路，清空全部路线与规划状态。"
+             "生成后可保存/加载，发车仍点「▶ 开始导航」。需要先导入带路网的沙盘工程。"
              "右键拖动平移，滚轮缩放。「启用导航」进行中不能打点。")
 
 
@@ -784,7 +785,7 @@ class NavigationFeature(Feature):
         self.dots_bar = tk.Frame(style_row, bg=theme.PANEL)
         self._button(self.dots_bar, "完成打点", self.finish_dots, theme.OK)
         self._button(self.dots_bar, "撤销上一点", self.undo_dot)
-        self._button(self.dots_bar, "清空打点", self.clear_dots)
+        self._button(self.dots_bar, "清空路线", self.clear_route_via_config)
         self.dot_label = tk.Label(style_row, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
                                   font=theme.FONT_SMALL)
         self.dot_label.pack(side="left", padx=8)
@@ -949,7 +950,8 @@ class NavigationFeature(Feature):
                  fg=theme.TEXT, insertbackground=theme.TEXT, relief="flat").pack(side="left", padx=3)
         line = tk.Frame(cfg_box, bg=theme.PANEL)
         line.pack(fill="x", pady=4)
-        self._button(line, "保存配置", self._save_startup_config, theme.OK)
+        self.btn_save_config = self._button(line, "保存配置",
+                                            lambda: self._save_startup_config(), theme.OK)
         # 弹框会挡住主界面状态栏，保存结果必须在这儿也说一次。
         self.config_notice = tk.Label(line, text="", anchor="w", justify="left",
                                       bg=theme.PANEL, fg=theme.TEXT_DIM,
@@ -1940,6 +1942,19 @@ class NavigationFeature(Feature):
         self._update_style_ui()
         return self._notice("已撤销上一个标号点（%.2f, %.2f）m。" % removed)
 
+    def clear_route_via_config(self):
+        """「清空路线」= 直接按一次「修改配置」里的「保存配置」按钮。
+
+        保存配置会保存启动参数并重新执行启用导航链路，
+        _restart_auto_start → _reset_for_fresh_start → _clear_route() 会清掉
+        路线、规划、贴图层、录像与未完成的打点链，回到首次打开页面的状态。
+        两个入口走同一段代码，避免再维护一套「清空」逻辑。
+        """
+        button = self.__dict__.get("btn_save_config")
+        if button is not None and button.winfo_exists():
+            return button.invoke()
+        return self._save_startup_config()
+
     def clear_dots(self, notice=True):
         self.dot_chain.clear()
         self._paint("set_dots", ())
@@ -2194,6 +2209,8 @@ class NavigationFeature(Feature):
         self.fitted_path = ()
         self.snapped_path = ()
         self.snapped_nodes = ()
+        # 未完成的打点链也属于「路线状态」：换工程/重置/保存配置时一并清掉。
+        self.dot_chain.clear()
         self.goal = None
         self._planned_goal = None
         self._navigate_after_plan = None
@@ -2204,7 +2221,7 @@ class NavigationFeature(Feature):
         for name, value in (("set_drawn_line", ()), ("set_fitted", ()),
                             ("set_snapped", ()), ("set_plan", []),
                             ("set_route", ()), ("set_goal", None),
-                            ("set_initial", None)):
+                            ("set_initial", None), ("set_dots", ())):
             self._paint(name, value)
         self._paint("set_start", None)
         # 立即删掉画布上的旧线，不等下一帧重绘。

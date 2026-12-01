@@ -109,6 +109,27 @@ class RouteStyleTests(unittest.TestCase):
             build.assert_not_called()
         self.assertTrue(any("至少" in line for line in self.logs))
 
+    def test_clear_route_button_invokes_the_config_save_button(self):
+        self.feature.route_style.set("打点路线")
+        self.feature._on_style_changed()
+        buttons = [widget for widget in self.feature.dots_bar.winfo_children()
+                   if widget.winfo_class() == "Button"]
+        texts = [button.cget("text") for button in buttons]
+        self.assertIn("清空路线", texts)
+        self.assertNotIn("清空打点", texts)
+        clear = next(button for button in buttons if button.cget("text") == "清空路线")
+        # 保存配置按钮的 command 是 lambda，invoke 会动态取 _save_startup_config。
+        with patch.object(self.feature, "_save_startup_config") as save:
+            clear.invoke()
+        save.assert_called_once_with()
+
+    def test_fresh_start_clears_the_unfinished_chain_too(self):
+        self.dots((.1, .2), (.6, .2))
+        self.feature._clear_route()      # 保存配置 → _reset_for_fresh_start 走这里
+        self.assertEqual(self.feature.dot_chain.points(), ())
+        self.assertEqual(self.feature.map_panel.dots, ())
+        self.assertEqual(self.feature.drawn_line, ())
+
     def test_undo_and_clear(self):
         self.dots((.1, .2), (.6, .2))
         self.feature.undo_dot()
