@@ -307,6 +307,19 @@ class CruiseGateTests(unittest.TestCase):
         self.assertFalse(self.task._picking, "红灯时不能驱动底盘去夹取")
         self.assertFalse(self.task.gate_hold()["blocked"])
 
+    def test_a_failed_pick_is_not_retried_in_the_same_cruise(self):
+        """现场 3 秒内触发两次：失败后再看到方块也不能原地反复停车。"""
+        self.task._watch = lambda: types.SimpleNamespace(
+            start=lambda: None, stop=lambda: None,
+            sample=lambda: (blob(), ""), poll=lambda: blob())
+        self.task.begin_cruise()
+        self.task._pick_problem = lambda: ""
+        self.task._pick_failed = True
+        self.task._supervise_cruise()
+        self.assertFalse(self.task._picking)
+        self.task.begin_cruise()                  # 重新开始导航后复位
+        self.assertFalse(self.task._pick_failed)
+
     def test_end_cruise_cancels_a_pick_in_flight(self):
         self.task._watch = lambda: types.SimpleNamespace(start=lambda: None, stop=lambda: None)
         self.task.begin_cruise()
@@ -400,6 +413,47 @@ class PickPreconditionTests(unittest.TestCase):
         self.task._last_goal_state = "navigating"
         self.task._supervise_cruise()
         self.assertFalse(self.task._picking, "画面不可用时不能停车去夹")
+
+
+class PickOdometryTests(unittest.TestCase):
+    """夹取的位姿要跟导航用同一来源：MapModel 的定位，而不是只看 /odom。
+
+    现场日志「里程计无数据或过期，禁止自动接近」就是只读 state["pose"] 造成的：
+    导航页显示的位姿来自 TF/AMCL 合成，state 里那条 /odom 未必在更新。
+    """
+
+    def setUp(self):
+        self.cfg = copy.deepcopy(DEFAULTS)
+        self.state = {"pose": None, "pose_seen_at": 0.}
+        self.ctx = types.SimpleNamespace(
+            cfg=self.cfg, active_vehicle_id="v1", config_for=lambda vid: self.cfg,
+            state_for=lambda vid: types.SimpleNamespace(
+                get=lambda key, default=None: self.state.get(key, default)),
+            camera_for=lambda vid: types.SimpleNamespace(topic="/image_raw"),
+            bridge_for=lambda vid: types.SimpleNamespace(connected=True),
+            stop_base=lambda *a, **k: True, publish_twist=lambda *a, **k: True,
+            publish_servo=lambda *a, **k: True)
+        self.task = NavigationTask(types.SimpleNamespace(ctx=self.ctx), "v1")
+
+    def test_fresh_map_pose_is_used_even_when_odom_is_empty(self):
+        self.task.model = types.SimpleNamespace(
+            snapshot=lambda: dict(pose=(1., 2., .3), pose_age=.2, pose_stale=False))
+        odom = self.task._pick_odometry()
+        self.assertEqual(odom["pose"], (1., 2., .3))
+        self.assertLess(time.monotonic() - odom["seen_at"], 1.5,
+                        "折算出来的时间戳必须是 monotonic，否则会被判过期")
+
+    def test_stale_map_pose_falls_back_to_session_odometry(self):
+        self.task.model = types.SimpleNamespace(
+            snapshot=lambda: dict(pose=(9., 9., 0.), pose_age=30., pose_stale=True))
+        self.state.update(pose=(.5, -.5, .1), pose_seen_at=time.monotonic())
+        odom = self.task._pick_odometry()
+        self.assertEqual(odom["pose"], (.5, -.5, .1))
+
+    def test_no_pose_anywhere_reports_none(self):
+        self.task.model = types.SimpleNamespace(
+            snapshot=lambda: dict(pose=None, pose_age=None, pose_stale=False))
+        self.assertIsNone(self.task._pick_odometry())
 
 
 if __name__ == "__main__":

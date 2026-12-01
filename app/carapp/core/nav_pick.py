@@ -15,11 +15,13 @@ RESTORE_KEYS = ("pitch", "yaw", "arm", "gripper")
 
 
 def run_pick(ctx, vehicle_id, cfg, car, color, tracker, status=lambda text: None,
-             trace=None, distance=None, holder=None):
+             trace=None, distance=None, holder=None, odometry=None):
     """跑一次夹取，返回 (是否到位, 说明)。失败不抛异常，由调用方决定下一步。
 
     ``holder`` 给调用方留一个 cancel 入口：传进来的 dict 会被塞进 ``runner``，
     巡航被人工停止时可以立刻 cancel 掉正在跑的对准/接近。
+    ``odometry`` 让调用方指定位姿来源：导航用 MapModel 的定位（TF/AMCL），
+    默认回退到会话状态里的 /odom。
     """
     cfg, color = cfg or {}, (color or "red")
     tracking = cfg.get("tracking_pick") or {}
@@ -49,16 +51,18 @@ def run_pick(ctx, vehicle_id, cfg, car, color, tracker, status=lambda text: None
             return True
         return ctx.publish_twist(vx, wz, quiet=True, vehicle_id=vehicle_id)
 
-    def odometry():
+    def odometry_from_state():
         pose_now = state.get("pose")
         return {"pose": pose_now, "seen_at": state.get("pose_seen_at", 0)} if pose_now else None
+
+    locate = odometry or odometry_from_state
 
     try:
         if not ctx.publish_servo(dict(pose, gripper=actions["open"]), 1., vehicle_id=vehicle_id):
             return False, "视觉准备姿态下发失败（ROS 未连接？）"
         tracker.reset()
         runner = VisualPickRunner(
-            run_cfg, calibration, actions, tracker.snapshot, odometry, drive,
+            run_cfg, calibration, actions, tracker.snapshot, locate, drive,
             lambda targets, duration: ctx.publish_servo(targets, duration, vehicle_id=vehicle_id),
             status,
             lambda: target_is_current(ctx, vehicle_id),

@@ -58,7 +58,8 @@ _NAV_FIELDS = frozenset((
     "cruise", "block_watch", "_picking", "_pick_slot", "_pick_thread", "_pick_log",
     "_pick_until", "_block_log_at", "begin_cruise", "end_cruise", "gate_hold",
     "_supervise_cruise", "_route_pick", "_watch", "_begin_pick", "_wait_paused",
-    "_flush_pick_log", "_log_block", "_pick_problem",
+    "_flush_pick_log", "_log_block", "_pick_problem", "_pick_camera", "_pick_odometry",
+    "_pick_failed",
 ))
 
 
@@ -136,6 +137,9 @@ class NavigationTask(VehicleTask):
         self._picking = False
         self._pick_thread = None
         self._pick_until = 0.
+        # 一次夹取没做成就不再反复试：原地每 2 秒重试只会重复失败，
+        # 还要反复停车。重新「开始导航」或下一段巡航才复位。
+        self._pick_failed = False
         self._block_log_at = 0.
 
     @staticmethod
@@ -266,6 +270,27 @@ class NavigationTask(VehicleTask):
         except Exception:
             return None
 
+    def _pick_odometry(self):
+        """夹取伺服用的位姿：优先导航自己的定位，回退会话的 /odom。
+
+        导航页显示的位姿来自 MapModel（TF + AMCL 合成），而 state["pose"] 只有
+        `/odom` 一条路——导航时 /odom 未必在更新，夹取一开始就会判「里程计无
+        数据或过期」。这里按导航实际使用的来源取，并折算成 monotonic 时间戳。
+        """
+        try:
+            snap = self.model.snapshot()
+        except Exception:
+            snap = None
+        if snap and snap.get("pose") is not None and not snap.get("pose_stale"):
+            age = snap.get("pose_age")
+            return {"pose": tuple(snap["pose"]),
+                    "seen_at": time.monotonic() - float(age or 0.)}
+        state = self.task_state()
+        pose = state.get("pose")
+        if pose:
+            return {"pose": pose, "seen_at": state.get("pose_seen_at", 0.)}
+        return None
+
     def _pick_problem(self):
         """导航途中夹取的前置条件，等价于「一键追踪夹取」的 require_camera()。
 
@@ -290,6 +315,7 @@ class NavigationTask(VehicleTask):
         """路线已下发：进入巡航态，开始盯前方有没有正方形小方块。"""
         self.cruise.begin()
         self._pick_until = 0.
+        self._pick_failed = False       # 新的一段巡航重新给一次机会
         if self._route_pick().get("enabled", True):
             self._watch().start()
 
@@ -332,6 +358,9 @@ class NavigationTask(VehicleTask):
         watch = self._watch()
         # 先写一条检测实况：即使状态条件不满足，现场也能看出「看到没看到」。
         self._log_block(watch, section)
+        if self._pick_failed:
+            # 已经试过并失败：方块还在也先不试，等重新开始导航。
+            return
         if self._pick_problem():
             # 话题不对 / 断连 / 没有 Pillow：画面根本进不来，别空跑。
             return
@@ -424,11 +453,16 @@ class NavigationTask(VehicleTask):
                 section.get("block_color", "red"), self._watch().tracker,
                 status=lambda text: self._pick_log.put((text, False)),
                 distance=section.get("pick_distance"),
-                holder=self._pick_slot)
+                holder=self._pick_slot,
+                odometry=self._pick_odometry)
             if not self._picking:            # 期间被「停止导航」取消了
                 return
             if not ok:
-                self._pick_log.put(("自动夹取未完成：%s；巡航已停车，处理后点「开始导航」继续。"
+                # 同一次巡航不再重试：位姿/标定这类问题不会自己好，反复试只会
+                # 让车在原地每 2 秒重复"停车→失败"。
+                self._pick_failed = True
+                self._pick_log.put(("自动夹取未完成：%s；巡航已停车，"
+                                    "本次巡航不再自动重试。处理后点「开始导航」继续。"
                                     % detail, True))
                 return
             self._pick_log.put(("夹取完成，继续巡航：从当前位置接上剩余路线。", False))
@@ -436,7 +470,8 @@ class NavigationTask(VehicleTask):
             self._pick_until = time.monotonic() + float(section.get("pick_cooldown", 5.))
             self.cruise.release("pick")
         except Exception as exc:
-            self._pick_log.put(("自动夹取异常：%s；巡航已停车。" % exc, True))
+            self._pick_failed = True
+            self._pick_log.put(("自动夹取异常：%s；巡航已停车，本次巡航不再自动重试。" % exc, True))
         finally:
             self._pick_slot.pop("runner", None)
             self._picking = False
