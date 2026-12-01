@@ -1,0 +1,691 @@
+# ClawPi 路网 —— 完全按 manual_map 拓扑图（田字九宫格）绘制
+#
+# 拓扑：3 条纵路 x=0.25 / 1.65 / 2.845；3 条横路 y=0.26 / 3.125 / 5.14；9 个路口
+# 车道：右纵 x=2.845 净宽只有 0.24 m -> 单车道，由下往上单行
+#       其余路段净宽 0.50~0.52 m -> 双车道，右侧通行，车道间距 0.24 m
+#       段名 F=顺行 R=逆行 S=单行（单行方向即段名方向），如 RB>RM S 表示由下往上
+waypoints:
+  - id: 0
+    pose: [0.3700, 0.2600]
+    to: [1]
+    name: LB>LM F00
+  - id: 1
+    pose: [0.3700, 0.5205]
+    to: [2]
+    name: LB>LM F01
+  - id: 2
+    pose: [0.3700, 0.7809]
+    to: [3]
+    name: LB>LM F02
+  - id: 3
+    pose: [0.3700, 1.0414]
+    to: [4]
+    name: LB>LM F03
+  - id: 4
+    pose: [0.3700, 1.3018]
+    to: [5]
+    name: LB>LM F04
+  - id: 5
+    pose: [0.3700, 1.5623]
+    to: [6]
+    name: LB>LM F05
+  - id: 6
+    pose: [0.3700, 1.8227]
+    to: [7]
+    name: LB>LM F06
+  - id: 7
+    pose: [0.3700, 2.0832]
+    to: [8]
+    name: LB>LM F07
+  - id: 8
+    pose: [0.3700, 2.3436]
+    to: [9]
+    name: LB>LM F08
+  - id: 9
+    pose: [0.3700, 2.6041]
+    to: [10]
+    name: LB>LM F09
+  - id: 10
+    pose: [0.3700, 2.8645]
+    to: [11]
+    name: LB>LM F10
+  - id: 11
+    pose: [0.3700, 3.1250]
+    to: [24, 125]
+    name: LB>LM F11
+  - id: 12
+    pose: [0.1300, 3.1250]
+    to: [13]
+    name: LB>LM R00
+  - id: 13
+    pose: [0.1300, 2.8645]
+    to: [14]
+    name: LB>LM R01
+  - id: 14
+    pose: [0.1300, 2.6041]
+    to: [15]
+    name: LB>LM R02
+  - id: 15
+    pose: [0.1300, 2.3436]
+    to: [16]
+    name: LB>LM R03
+  - id: 16
+    pose: [0.1300, 2.0832]
+    to: [17]
+    name: LB>LM R04
+  - id: 17
+    pose: [0.1300, 1.8227]
+    to: [18]
+    name: LB>LM R05
+  - id: 18
+    pose: [0.1300, 1.5623]
+    to: [19]
+    name: LB>LM R06
+  - id: 19
+    pose: [0.1300, 1.3018]
+    to: [20]
+    name: LB>LM R07
+  - id: 20
+    pose: [0.1300, 1.0414]
+    to: [21]
+    name: LB>LM R08
+  - id: 21
+    pose: [0.1300, 0.7809]
+    to: [22]
+    name: LB>LM R09
+  - id: 22
+    pose: [0.1300, 0.5205]
+    to: [23]
+    name: LB>LM R10
+  - id: 23
+    pose: [0.1300, 0.2600]
+    to: [105]
+    name: LB>LM R11
+  - id: 24
+    pose: [0.3700, 3.1250]
+    to: [25]
+    name: LM>LT F00
+  - id: 25
+    pose: [0.3700, 3.3769]
+    to: [26]
+    name: LM>LT F01
+  - id: 26
+    pose: [0.3700, 3.6288]
+    to: [27]
+    name: LM>LT F02
+  - id: 27
+    pose: [0.3700, 3.8806]
+    to: [28]
+    name: LM>LT F03
+  - id: 28
+    pose: [0.3700, 4.1325]
+    to: [29]
+    name: LM>LT F04
+  - id: 29
+    pose: [0.3700, 4.3844]
+    to: [30]
+    name: LM>LT F05
+  - id: 30
+    pose: [0.3700, 4.6362]
+    to: [31]
+    name: LM>LT F06
+  - id: 31
+    pose: [0.3700, 4.8881]
+    to: [32]
+    name: LM>LT F07
+  - id: 32
+    pose: [0.3700, 5.1400]
+    to: [151]
+    name: LM>LT F08
+  - id: 33
+    pose: [0.1300, 5.1400]
+    to: [34]
+    name: LM>LT R00
+  - id: 34
+    pose: [0.1300, 4.8881]
+    to: [35]
+    name: LM>LT R01
+  - id: 35
+    pose: [0.1300, 4.6362]
+    to: [36]
+    name: LM>LT R02
+  - id: 36
+    pose: [0.1300, 4.3844]
+    to: [37]
+    name: LM>LT R03
+  - id: 37
+    pose: [0.1300, 4.1325]
+    to: [38]
+    name: LM>LT R04
+  - id: 38
+    pose: [0.1300, 3.8806]
+    to: [39]
+    name: LM>LT R05
+  - id: 39
+    pose: [0.1300, 3.6288]
+    to: [40]
+    name: LM>LT R06
+  - id: 40
+    pose: [0.1300, 3.3769]
+    to: [41]
+    name: LM>LT R07
+  - id: 41
+    pose: [0.1300, 3.1250]
+    to: [12, 125]
+    name: LM>LT R08
+  - id: 42
+    pose: [1.7700, 0.2600]
+    to: [43]
+    name: MB>MM F00
+  - id: 43
+    pose: [1.7700, 0.5205]
+    to: [44]
+    name: MB>MM F01
+  - id: 44
+    pose: [1.7700, 0.7809]
+    to: [45]
+    name: MB>MM F02
+  - id: 45
+    pose: [1.7700, 1.0414]
+    to: [46]
+    name: MB>MM F03
+  - id: 46
+    pose: [1.7700, 1.3018]
+    to: [47]
+    name: MB>MM F04
+  - id: 47
+    pose: [1.7700, 1.5623]
+    to: [48]
+    name: MB>MM F05
+  - id: 48
+    pose: [1.7700, 1.8227]
+    to: [49]
+    name: MB>MM F06
+  - id: 49
+    pose: [1.7700, 2.0832]
+    to: [50]
+    name: MB>MM F07
+  - id: 50
+    pose: [1.7700, 2.3436]
+    to: [51]
+    name: MB>MM F08
+  - id: 51
+    pose: [1.7700, 2.6041]
+    to: [52]
+    name: MB>MM F09
+  - id: 52
+    pose: [1.7700, 2.8645]
+    to: [53]
+    name: MB>MM F10
+  - id: 53
+    pose: [1.7700, 3.1250]
+    to: [66, 132, 139]
+    name: MB>MM F11
+  - id: 54
+    pose: [1.5300, 3.1250]
+    to: [55]
+    name: MB>MM R00
+  - id: 55
+    pose: [1.5300, 2.8645]
+    to: [56]
+    name: MB>MM R01
+  - id: 56
+    pose: [1.5300, 2.6041]
+    to: [57]
+    name: MB>MM R02
+  - id: 57
+    pose: [1.5300, 2.3436]
+    to: [58]
+    name: MB>MM R03
+  - id: 58
+    pose: [1.5300, 2.0832]
+    to: [59]
+    name: MB>MM R04
+  - id: 59
+    pose: [1.5300, 1.8227]
+    to: [60]
+    name: MB>MM R05
+  - id: 60
+    pose: [1.5300, 1.5623]
+    to: [61]
+    name: MB>MM R06
+  - id: 61
+    pose: [1.5300, 1.3018]
+    to: [62]
+    name: MB>MM R07
+  - id: 62
+    pose: [1.5300, 1.0414]
+    to: [63]
+    name: MB>MM R08
+  - id: 63
+    pose: [1.5300, 0.7809]
+    to: [64]
+    name: MB>MM R09
+  - id: 64
+    pose: [1.5300, 0.5205]
+    to: [65]
+    name: MB>MM R10
+  - id: 65
+    pose: [1.5300, 0.2600]
+    to: [112, 119]
+    name: MB>MM R11
+  - id: 66
+    pose: [1.7700, 3.1250]
+    to: [67]
+    name: MM>MT F00
+  - id: 67
+    pose: [1.7700, 3.3769]
+    to: [68]
+    name: MM>MT F01
+  - id: 68
+    pose: [1.7700, 3.6288]
+    to: [69]
+    name: MM>MT F02
+  - id: 69
+    pose: [1.7700, 3.8806]
+    to: [70]
+    name: MM>MT F03
+  - id: 70
+    pose: [1.7700, 4.1325]
+    to: [71]
+    name: MM>MT F04
+  - id: 71
+    pose: [1.7700, 4.3844]
+    to: [72]
+    name: MM>MT F05
+  - id: 72
+    pose: [1.7700, 4.6362]
+    to: [73]
+    name: MM>MT F06
+  - id: 73
+    pose: [1.7700, 4.8881]
+    to: [74]
+    name: MM>MT F07
+  - id: 74
+    pose: [1.7700, 5.1400]
+    to: [158]
+    name: MM>MT F08
+  - id: 75
+    pose: [1.5300, 5.1400]
+    to: [76]
+    name: MM>MT R00
+  - id: 76
+    pose: [1.5300, 4.8881]
+    to: [77]
+    name: MM>MT R01
+  - id: 77
+    pose: [1.5300, 4.6362]
+    to: [78]
+    name: MM>MT R02
+  - id: 78
+    pose: [1.5300, 4.3844]
+    to: [79]
+    name: MM>MT R03
+  - id: 79
+    pose: [1.5300, 4.1325]
+    to: [80]
+    name: MM>MT R04
+  - id: 80
+    pose: [1.5300, 3.8806]
+    to: [81]
+    name: MM>MT R05
+  - id: 81
+    pose: [1.5300, 3.6288]
+    to: [82]
+    name: MM>MT R06
+  - id: 82
+    pose: [1.5300, 3.3769]
+    to: [83]
+    name: MM>MT R07
+  - id: 83
+    pose: [1.5300, 3.1250]
+    to: [54, 132, 139]
+    name: MM>MT R08
+  - id: 84
+    pose: [2.8450, 0.2600]
+    to: [85]
+    name: RB>RM S00
+  - id: 85
+    pose: [2.8450, 0.5205]
+    to: [86]
+    name: RB>RM S01
+  - id: 86
+    pose: [2.8450, 0.7809]
+    to: [87]
+    name: RB>RM S02
+  - id: 87
+    pose: [2.8450, 1.0414]
+    to: [88]
+    name: RB>RM S03
+  - id: 88
+    pose: [2.8450, 1.3018]
+    to: [89]
+    name: RB>RM S04
+  - id: 89
+    pose: [2.8450, 1.5623]
+    to: [90]
+    name: RB>RM S05
+  - id: 90
+    pose: [2.8450, 1.8227]
+    to: [91]
+    name: RB>RM S06
+  - id: 91
+    pose: [2.8450, 2.0832]
+    to: [92]
+    name: RB>RM S07
+  - id: 92
+    pose: [2.8450, 2.3436]
+    to: [93]
+    name: RB>RM S08
+  - id: 93
+    pose: [2.8450, 2.6041]
+    to: [94]
+    name: RB>RM S09
+  - id: 94
+    pose: [2.8450, 2.8645]
+    to: [95]
+    name: RB>RM S10
+  - id: 95
+    pose: [2.8450, 3.1250]
+    to: [96, 145]
+    name: RB>RM S11
+  - id: 96
+    pose: [2.8450, 3.1250]
+    to: [97]
+    name: RM>RT S00
+  - id: 97
+    pose: [2.8450, 3.3769]
+    to: [98]
+    name: RM>RT S01
+  - id: 98
+    pose: [2.8450, 3.6288]
+    to: [99]
+    name: RM>RT S02
+  - id: 99
+    pose: [2.8450, 3.8806]
+    to: [100]
+    name: RM>RT S03
+  - id: 100
+    pose: [2.8450, 4.1325]
+    to: [101]
+    name: RM>RT S04
+  - id: 101
+    pose: [2.8450, 4.3844]
+    to: [102]
+    name: RM>RT S05
+  - id: 102
+    pose: [2.8450, 4.6362]
+    to: [103]
+    name: RM>RT S06
+  - id: 103
+    pose: [2.8450, 4.8881]
+    to: [104]
+    name: RM>RT S07
+  - id: 104
+    pose: [2.8450, 5.1400]
+    to: [165]
+    name: RM>RT S08
+  - id: 105
+    pose: [0.2500, 0.1400]
+    to: [106]
+    name: LB>MB F00
+  - id: 106
+    pose: [0.4833, 0.1400]
+    to: [107]
+    name: LB>MB F01
+  - id: 107
+    pose: [0.7167, 0.1400]
+    to: [108]
+    name: LB>MB F02
+  - id: 108
+    pose: [0.9500, 0.1400]
+    to: [109]
+    name: LB>MB F03
+  - id: 109
+    pose: [1.1833, 0.1400]
+    to: [110]
+    name: LB>MB F04
+  - id: 110
+    pose: [1.4167, 0.1400]
+    to: [111]
+    name: LB>MB F05
+  - id: 111
+    pose: [1.6500, 0.1400]
+    to: [42, 119]
+    name: LB>MB F06
+  - id: 112
+    pose: [1.6500, 0.3800]
+    to: [113]
+    name: LB>MB R00
+  - id: 113
+    pose: [1.4167, 0.3800]
+    to: [114]
+    name: LB>MB R01
+  - id: 114
+    pose: [1.1833, 0.3800]
+    to: [115]
+    name: LB>MB R02
+  - id: 115
+    pose: [0.9500, 0.3800]
+    to: [116]
+    name: LB>MB R03
+  - id: 116
+    pose: [0.7167, 0.3800]
+    to: [117]
+    name: LB>MB R04
+  - id: 117
+    pose: [0.4833, 0.3800]
+    to: [118]
+    name: LB>MB R05
+  - id: 118
+    pose: [0.2500, 0.3800]
+    to: [0]
+    name: LB>MB R06
+  - id: 119
+    pose: [1.6500, 0.2600]
+    to: [120]
+    name: MB>RB S00
+  - id: 120
+    pose: [1.8890, 0.2600]
+    to: [121]
+    name: MB>RB S01
+  - id: 121
+    pose: [2.1280, 0.2600]
+    to: [122]
+    name: MB>RB S02
+  - id: 122
+    pose: [2.3670, 0.2600]
+    to: [123]
+    name: MB>RB S03
+  - id: 123
+    pose: [2.6060, 0.2600]
+    to: [124]
+    name: MB>RB S04
+  - id: 124
+    pose: [2.8450, 0.2600]
+    to: [84]
+    name: MB>RB S05
+  - id: 125
+    pose: [0.2500, 3.0050]
+    to: [126]
+    name: LM>MM F00
+  - id: 126
+    pose: [0.4833, 3.0050]
+    to: [127]
+    name: LM>MM F01
+  - id: 127
+    pose: [0.7167, 3.0050]
+    to: [128]
+    name: LM>MM F02
+  - id: 128
+    pose: [0.9500, 3.0050]
+    to: [129]
+    name: LM>MM F03
+  - id: 129
+    pose: [1.1833, 3.0050]
+    to: [130]
+    name: LM>MM F04
+  - id: 130
+    pose: [1.4167, 3.0050]
+    to: [131]
+    name: LM>MM F05
+  - id: 131
+    pose: [1.6500, 3.0050]
+    to: [54, 66, 139]
+    name: LM>MM F06
+  - id: 132
+    pose: [1.6500, 3.2450]
+    to: [133]
+    name: LM>MM R00
+  - id: 133
+    pose: [1.4167, 3.2450]
+    to: [134]
+    name: LM>MM R01
+  - id: 134
+    pose: [1.1833, 3.2450]
+    to: [135]
+    name: LM>MM R02
+  - id: 135
+    pose: [0.9500, 3.2450]
+    to: [136]
+    name: LM>MM R03
+  - id: 136
+    pose: [0.7167, 3.2450]
+    to: [137]
+    name: LM>MM R04
+  - id: 137
+    pose: [0.4833, 3.2450]
+    to: [138]
+    name: LM>MM R05
+  - id: 138
+    pose: [0.2500, 3.2450]
+    to: [12, 24]
+    name: LM>MM R06
+  - id: 139
+    pose: [1.6500, 3.0050]
+    to: [140]
+    name: MM>RM F00
+  - id: 140
+    pose: [1.8890, 3.0050]
+    to: [141]
+    name: MM>RM F01
+  - id: 141
+    pose: [2.1280, 3.0050]
+    to: [142]
+    name: MM>RM F02
+  - id: 142
+    pose: [2.3670, 3.0050]
+    to: [143]
+    name: MM>RM F03
+  - id: 143
+    pose: [2.6060, 3.0050]
+    to: [144]
+    name: MM>RM F04
+  - id: 144
+    pose: [2.8450, 3.0050]
+    to: [96]
+    name: MM>RM F05
+  - id: 145
+    pose: [2.8450, 3.2450]
+    to: [146]
+    name: MM>RM R00
+  - id: 146
+    pose: [2.6060, 3.2450]
+    to: [147]
+    name: MM>RM R01
+  - id: 147
+    pose: [2.3670, 3.2450]
+    to: [148]
+    name: MM>RM R02
+  - id: 148
+    pose: [2.1280, 3.2450]
+    to: [149]
+    name: MM>RM R03
+  - id: 149
+    pose: [1.8890, 3.2450]
+    to: [150]
+    name: MM>RM R04
+  - id: 150
+    pose: [1.6500, 3.2450]
+    to: [54, 66, 132]
+    name: MM>RM R05
+  - id: 151
+    pose: [0.2500, 5.0200]
+    to: [152]
+    name: LT>MT F00
+  - id: 152
+    pose: [0.4833, 5.0200]
+    to: [153]
+    name: LT>MT F01
+  - id: 153
+    pose: [0.7167, 5.0200]
+    to: [154]
+    name: LT>MT F02
+  - id: 154
+    pose: [0.9500, 5.0200]
+    to: [155]
+    name: LT>MT F03
+  - id: 155
+    pose: [1.1833, 5.0200]
+    to: [156]
+    name: LT>MT F04
+  - id: 156
+    pose: [1.4167, 5.0200]
+    to: [157]
+    name: LT>MT F05
+  - id: 157
+    pose: [1.6500, 5.0200]
+    to: [75]
+    name: LT>MT F06
+  - id: 158
+    pose: [1.6500, 5.2600]
+    to: [159]
+    name: LT>MT R00
+  - id: 159
+    pose: [1.4167, 5.2600]
+    to: [160]
+    name: LT>MT R01
+  - id: 160
+    pose: [1.1833, 5.2600]
+    to: [161]
+    name: LT>MT R02
+  - id: 161
+    pose: [0.9500, 5.2600]
+    to: [162]
+    name: LT>MT R03
+  - id: 162
+    pose: [0.7167, 5.2600]
+    to: [163]
+    name: LT>MT R04
+  - id: 163
+    pose: [0.4833, 5.2600]
+    to: [164]
+    name: LT>MT R05
+  - id: 164
+    pose: [0.2500, 5.2600]
+    to: [33]
+    name: LT>MT R06
+  - id: 165
+    pose: [2.8450, 5.1400]
+    to: [166]
+    name: RT>MT S00
+  - id: 166
+    pose: [2.6060, 5.1400]
+    to: [167]
+    name: RT>MT S01
+  - id: 167
+    pose: [2.3670, 5.1400]
+    to: [168]
+    name: RT>MT S02
+  - id: 168
+    pose: [2.1280, 5.1400]
+    to: [169]
+    name: RT>MT S03
+  - id: 169
+    pose: [1.8890, 5.1400]
+    to: [170]
+    name: RT>MT S04
+  - id: 170
+    pose: [1.6500, 5.1400]
+    to: [75, 158]
+    name: RT>MT S05
