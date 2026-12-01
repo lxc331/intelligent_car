@@ -172,6 +172,8 @@ DEFAULTS = {
         "sandbox_footprint": {"front": .19, "rear": .09, "half": .08},
         # 车端是否在发车前用实时代价图复核整条路径；默认关闭，避免窄道被误判。
         "sandbox_verify_path": False,
+        # 路线规划方式：stroke=按住左键手绘，dots=逐点打点（单链表逐段连接）。
+        "route_style": "stroke",
         # 巡航途中遇到正方形小色块：停车夹取，夹到后继续剩下的路线。
         # 依靠车端租约暂停让 Nav2 保留目标，恢复时从当前位姿接上剩余路径。
         "route_pick": {

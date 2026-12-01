@@ -13,9 +13,11 @@ class NavigationMapPanel(MapPanel):
     ``on_pose(mode, x, y, yaw)`` runs on Tk's thread after a complete selection.
     Setters store display data only; drawing is deferred to visible on_tick.
     """
-    def __init__(self, parent, model, on_pose=None, on_draw=None, can_draw=None):
+    def __init__(self, parent, model, on_pose=None, on_draw=None, can_draw=None,
+                 on_point=None):
         self.on_pose = on_pose
         self.on_draw = on_draw
+        self.on_point = on_point
         # 返回 False 时左键不再开始画线（例如「启用导航」还没跑完）。
         self.can_draw = can_draw
         # 左键绑定走 _draw_*（不看 mode）；这里的 mode 只服务仍被底层调用的
@@ -38,6 +40,8 @@ class NavigationMapPanel(MapPanel):
         self.fitted = ()
         self.snapped = ()
         self._drawing = ()
+        # 打点法：单链表的点列（由 NavigationFeature 维护），这里只负责显示。
+        self.dots = ()
         super().__init__(parent, model)
         pose_bar = tk.Frame(self, bg=theme.PANEL)
         pose_bar.pack(fill="x", before=self.canvas)
@@ -61,7 +65,7 @@ class NavigationMapPanel(MapPanel):
                 widget.configure(text="浅色：空闲　深色：占用　灰色：未知　左键按住绘制路线　右键拖动平移　滚轮缩放")
 
     def set_mode(self, mode):
-        if mode not in ("draw", "goal", "start", "initial", "pan", "network"):
+        if mode not in ("draw", "dots", "goal", "start", "initial", "pan", "network"):
             raise ValueError("地图操作模式无效")
         self.mode = mode
         self._selection = None
@@ -85,6 +89,7 @@ class NavigationMapPanel(MapPanel):
         self._start_id = None
         self.drawn = self.fitted = self.snapped = ()
         self._drawing = ()
+        self.dots = ()
         self.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
         self.reset_view()
 
@@ -168,7 +173,20 @@ class NavigationMapPanel(MapPanel):
         self.snapped = self._xy(points)
         self._render_key = None
 
+    def set_dots(self, points):
+        """打点链表的点列；只用于显示，链表本身由业务层持有。"""
+        self.dots = self._xy(points)
+        self._render_key = None
+
     def _draw_start(self, event):
+        if self.mode == "dots":
+            # 打点法：一次点击落一个节点，不拖动、不抬笔成线。
+            if self.can_draw is not None and not self.can_draw():
+                return "break"
+            point = self.canvas_to_world(event.x, event.y) if self._grid else None
+            if point is not None and self.on_point is not None:
+                self.on_point(point)
+            return "break"
         # 弹框把模式切成 initial / network 时，左键临时回到旧的点选逻辑。
         if self.mode != "draw":
             return self._select_start(event)
@@ -184,6 +202,8 @@ class NavigationMapPanel(MapPanel):
         return "break"
 
     def _draw_move(self, event):
+        if self.mode == "dots":
+            return "break"
         if self.mode != "draw":
             return self._select_move(event)
         if not self._drawing or not self._grid:
@@ -195,6 +215,8 @@ class NavigationMapPanel(MapPanel):
         return "break"
 
     def _draw_finish(self, event):
+        if self.mode == "dots":
+            return "break"
         if self.mode != "draw":
             return self._select_finish(event)
         stroke, self._drawing = self._drawing, ()
@@ -338,12 +360,27 @@ class NavigationMapPanel(MapPanel):
         super()._draw(visible)
         self.canvas.delete("nav_path", "nav_goal", "nav_initial", "nav_select",
                            "nav_network", "nav_route", "nav_start", "nav_drawn",
-                           "nav_fitted", "nav_snapped", "nav_draw")
+                           "nav_fitted", "nav_snapped", "nav_draw", "nav_dots")
         if not self._grid:
             return
         geometry = self._geometry()
         if self.network is not None:
             self._draw_network(geometry)
+        # 打点链：虚线逐段连接，节点带序号；绿色是起始点，红色是最新点。
+        if self.dots:
+            pixels = [self._point(x, y, geometry) for x, y in self.dots]
+            if len(pixels) > 1:
+                flat = [value for point in pixels for value in point]
+                self.canvas.create_line(*flat, fill="#f0a52b", width=2,
+                                        dash=(5, 3), tags="nav_dots")
+            for index, (x, y) in enumerate(pixels):
+                color = ("#5ad1a5" if index == 0 else
+                         "#ed6670" if index == len(pixels) - 1 else "#ffd166")
+                self.canvas.create_oval(x - 6, y - 6, x + 6, y + 6,
+                                        fill=color, outline="#ffffff", width=1,
+                                        tags="nav_dots")
+                self.canvas.create_text(x + 10, y - 10, text=str(index + 1),
+                                        fill=color, tags="nav_dots")
         # 原始绘制（细灰）→ 曲线拟合（橙）→ 贴路网规划（青色加粗）三层都在；
         # nav_draw 是抬笔前的实时轨迹。
         self._stroke(self.drawn, "#8aa0a6", 2, "nav_drawn", geometry)

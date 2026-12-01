@@ -30,6 +30,7 @@ from carapp.core.pick_reference import frame_topic_ok
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
+from carapp.core.route_chain import RouteChain, chain_stroke
 from carapp.core.motion_target import capture_target
 from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
@@ -53,6 +54,7 @@ _NAV_FIELDS = frozenset((
     "_reported_paths", "_stop_requested", "_map_label_text", "_status_text",
     "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
     "drawn_line", "fitted_path", "snapped_path", "snapped_nodes", "_initial_from_route",
+    "dot_chain",
     "_auto",
     # 沿路线巡航的中断状态机与沿途色块检测（夹取借它「暂停—执行—继续」）。
     "cruise", "block_watch", "_picking", "_pick_slot", "_pick_thread", "_pick_log",
@@ -62,6 +64,23 @@ _NAV_FIELDS = frozenset((
     "_flush_pick_log", "_log_block", "_pick_problem", "_pick_camera", "_pick_odometry",
     "_pick_failed", "_pick_pose", "_pick_pose_at",
 ))
+
+# 两种路线规划方式：拖拽手绘 vs 逐点打点（单链表逐段连接）。
+STYLE_LABELS = {"stroke": "手绘路线", "dots": "打点路线"}
+STYLE_KEYS = dict((label, key) for key, label in STYLE_LABELS.items())
+HINT_STROKE = ("在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
+               "也可点「加载路线…」用回之前存下的线。"
+               "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶；"
+               "要换路线直接再画一条，旧线会自动清除。右键拖动平移，滚轮缩放。"
+               "「启用导航」进行中不能绘制，等它跑完再画。"
+               "路网用「人工路网编辑」（改完点地图上方的保存路网）或「路网标注器…」。"
+               "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。")
+HINT_DOTS = ("打点路线：在地图上依次左键点击，第一个点是起始点，之后每个点只与上一个点相连；"
+             "橙色虚线是单链表逐段连接的预览，绿点是起点、红点是最新点。"
+             "点「完成打点」即按节点顺序做曲线拟合与路网规划（两点之间也会逐点校验障碍）；"
+             "「撤销上一点」回退链尾，「清空打点」重新开始。"
+             "生成后与手绘一样可保存/加载，发车仍点「▶ 开始导航」。"
+             "右键拖动平移，滚轮缩放。「启用导航」进行中不能打点。")
 
 
 class _PanelProxy:
@@ -128,6 +147,8 @@ class NavigationTask(VehicleTask):
         self.snapped_path = ()
         self.snapped_nodes = ()
         self._initial_from_route = False
+        # 打点法：每台车一条单链表，第一个点是起始点，之后逐段相接。
+        self.dot_chain = RouteChain()
         # 「启用导航」的自动链路按车存放：两台车可以同时各自在启动途中。
         self._auto = dict(stage="idle", vehicle_id=vehicle_id, since=0.)
         # 沿路线巡航的中断状态机：夹取（以及后续的会车）借它「暂停—执行—继续」。
@@ -685,6 +706,7 @@ class NavigationFeature(Feature):
         panel.set_drawn_line(task.drawn_line)
         panel.set_fitted(task.fitted_path)
         panel.set_snapped(task.snapped_path)
+        panel.set_dots(task.dot_chain.points())
         panel.set_start(task.start_pose,
                         task.start_node.id if task.start_node is not None else None)
         panel.set_initial(task.initial_pose)
@@ -697,6 +719,7 @@ class NavigationFeature(Feature):
             task.editor = None
             task._edit_selected = None
         self._update_edit_bar()
+        self._update_style_ui()
 
     def _car_identity(self):
         """当前操作那台车的身份；地址/接入方式变了就重建它自己的会话。"""
@@ -724,6 +747,10 @@ class NavigationFeature(Feature):
                              bg=theme.PANEL, fg=theme.ACCENT, font=theme.FONT_SMALL)
         self.peer.pack(side="left", padx=4)
         self.mode = tk.StringVar(value="draw")
+        # 路线规划方式下拉：手绘（拖拽） / 打点（单链表逐段连接）。
+        saved_style = (self.ctx.cfg.get("navigation") or {}).get("route_style", "stroke")
+        self.route_style = tk.StringVar(
+            value=STYLE_LABELS.get(saved_style, STYLE_LABELS["stroke"]))
         # 运动相关控件单独一行：绘制按钮再多，也不会把「开始导航」挤出窗口。
         actions = tk.Frame(panel, bg=theme.PANEL)
         actions.pack(fill="x", pady=(2, 0))
@@ -740,13 +767,23 @@ class NavigationFeature(Feature):
         # 路网工具回到主界面、紧挨路线存档：与分支最初版本一致，不藏在弹框里。
         self.btn_net_edit = self._button(actions, "人工路网编辑", self.toggle_network_edit)
         self._button(actions, "路网标注器…", self.open_road_editor)
-        self.hint = tk.Label(panel, text="在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
-                 "也可点「加载路线…」用回之前存下的线。"
-                 "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶；"
-                 "要换路线直接再画一条，旧线会自动清除。右键拖动平移，滚轮缩放。"
-                 "「启用导航」进行中不能绘制，等它跑完再画。"
-                 "路网用「人工路网编辑」（改完点地图上方的保存路网）或「路网标注器…」。"
-                 "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。",
+        style_row = tk.Frame(panel, bg=theme.PANEL)
+        style_row.pack(fill="x", pady=(2, 0))
+        tk.Label(style_row, text="路线规划方式：", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                 font=theme.FONT_SMALL).pack(side="left", padx=(6, 2))
+        self.style_menu = tk.OptionMenu(style_row, self.route_style,
+                                        *STYLE_LABELS.values(), command=self._on_style_changed)
+        self.style_menu.config(bg=theme.PANEL_2, fg=theme.TEXT, highlightthickness=0,
+                               font=theme.FONT_SMALL, anchor="w", width=10)
+        self.style_menu.pack(side="left")
+        self.dots_bar = tk.Frame(style_row, bg=theme.PANEL)
+        self._button(self.dots_bar, "完成打点", self.finish_dots, theme.OK)
+        self._button(self.dots_bar, "撤销上一点", self.undo_dot)
+        self._button(self.dots_bar, "清空打点", self.clear_dots)
+        self.dot_label = tk.Label(style_row, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                                  font=theme.FONT_SMALL)
+        self.dot_label.pack(side="left", padx=8)
+        self.hint = tk.Label(panel, text=HINT_STROKE,
                  bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.hint.pack(fill="x")
         self.status = tk.Label(panel, text=self._status_text, anchor="w", justify="left",
@@ -790,13 +827,15 @@ class NavigationFeature(Feature):
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self._map_split = split
         self.map_panel = NavigationMapPanel(split, self.model, on_pose=self.select_pose,
-                                            on_draw=self.on_draw, can_draw=self._can_draw)
+                                            on_draw=self.on_draw, can_draw=self._can_draw,
+                                            on_point=self.on_point)
         self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
         self.cam = VehicleVideo(split, self.ctx, panel_factory=MappingCamera)
         split.add(self.map_panel, weight=1)
         split.add(self.cam, weight=1)
         # 建好面板就贴上当前这台车的地图与覆盖层。
         self._bind_task(self._task())
+        self._apply_style(save=False)   # 按配置决定地图初始模式与按钮显隐
 
     # -- 启动配置与「修改配置」弹框 -----------------------------------------
     @staticmethod
@@ -957,10 +996,10 @@ class NavigationFeature(Feature):
         self._notice(hint)
 
     def _exit_temporary_mode(self, notice=True):
-        self.mode.set("draw")
+        self.mode.set(self._default_map_mode())
         self._mode_changed()
         if notice:
-            self._notice("已返回路线绘制模式。")
+            self._notice("已返回路线规划模式。")
 
     def _ensure_service_stopped(self, callback):
         """换地图/工程前先结束车端服务，等 running=False 再执行原操作。"""
@@ -1049,8 +1088,8 @@ class NavigationFeature(Feature):
         # 人工路网编辑态与临时点选模式一并退出。
         self.editor = None
         self._edit_selected = None
-        if hasattr(self, "mode") and self.mode.get() != "draw":
-            self.mode.set("draw")
+        if hasattr(self, "mode") and self.mode.get() != self._default_map_mode():
+            self.mode.set(self._default_map_mode())
             self._mode_changed()
         # 会话级缓存与定位显示复位；不保留上次的定位种子。
         self.engaged = False
@@ -1320,6 +1359,7 @@ class NavigationFeature(Feature):
             self._paint("set_selection", None)
             self._paint("set_route", ())
         self._update_edit_bar()
+        self._update_style_ui()
 
     def _ensure_editor(self):
         project = self.sandbox.project if self.sandbox else None
@@ -1798,6 +1838,104 @@ class NavigationFeature(Feature):
             self._notice("已按绘制路线起点自动标定当前位置（%.0f°），等待雷达定位确认。"
                          % math.degrees(self.start_pose[2]))
         return True
+
+    # -- 路线规划方式：拖拽手绘 / 逐点打点 -----------------------------------
+    def _default_map_mode(self):
+        """退出「人工路网编辑」后回到的模式，取决于当前选的规划方式。"""
+        style = STYLE_KEYS.get(self.route_style.get(), "stroke")
+        return "dots" if style == "dots" else "draw"
+
+    def _on_style_changed(self, _label=None):
+        return self._apply_style()
+
+    def _apply_style(self, save=True):
+        style = STYLE_KEYS.get(self.route_style.get(), "stroke")
+        if save:
+            navigation = self.ctx.cfg.setdefault("navigation", {})
+            navigation["route_style"] = style
+            save_preferences(self.ctx.cfg, ("navigation",))
+        self.mode.set(self._default_map_mode())
+        self._mode_changed()
+        if style != "dots":
+            # 换回手绘就丢弃没完成的链，避免地图上留着橙色虚线却不能点。
+            self.clear_dots(notice=False)
+        self._update_style_ui()
+
+    def _update_style_ui(self):
+        style = STYLE_KEYS.get(self.route_style.get(), "stroke")
+        # 路网编辑 / 标定等临时模式占用左键，这时不该露出打点按钮。
+        temporary = self.mode.get() not in ("draw", "dots")
+        bar = self.__dict__.get("dots_bar")
+        if bar is not None:
+            if style == "dots" and not temporary:
+                bar.pack(side="left", padx=8)
+            else:
+                bar.pack_forget()
+        label = self.__dict__.get("dot_label")
+        if label is not None:
+            label.config(text=("已打点 %d 个（首个为起点，逐段相连）" % len(self.dot_chain))
+                         if style == "dots" else "")
+        hint = self.__dict__.get("hint")
+        if hint is not None:
+            hint.config(text=HINT_DOTS if style == "dots" else HINT_STROKE)
+
+    def _dots_blocked(self):
+        if self._auto_in_progress():
+            self._notice("正在启用导航，请等流程完成后再规划路线。")
+            return True
+        if self._busy():
+            self._notice("导航正在运行，请先停止再规划路线。", True)
+            return True
+        return False
+
+    def on_point(self, point):
+        """打点法：一次点击落一个节点，只接到单链表的当前尾节点。"""
+        if self._dots_blocked():
+            return False
+        x, y = float(point[0]), float(point[1])
+        # 即时拒绝障碍/未知格：别让用户打完一长串才在提交时被告知某点不能用。
+        # 离线替身可能没有 grid，此时跳过这一层检查。
+        if self.bundle is not None and getattr(self.bundle, "grid", None) is not None:
+            if not valid_target(self.bundle, x, y):
+                return self._notice("这个点落在障碍或未知区域，请另选一个。", True)
+        self.dot_chain.append(x, y)
+        count = len(self.dot_chain)
+        self._paint("set_dots", self.dot_chain.points())
+        self._update_style_ui()
+        self._notice("已打点 %d：（%.2f, %.2f）m%s；点「完成打点」生成路线。"
+                     % (count, x, y, "（起始点）" if count == 1 else ""))
+        return True
+
+    def finish_dots(self):
+        """把单链表按 head → tail 的顺序插值后，交给与手绘相同的校验链路。"""
+        if self._dots_blocked():
+            return False
+        points = self.dot_chain.points()
+        if len(points) < 2:
+            return self._notice("至少需要两个点才能连成路线，请继续打点。", True)
+        try:
+            # 逐段插值：两点之间穿过障碍也要被 valid_target 拦下来。
+            stroke = clean_stroke(chain_stroke(points))
+        except ValueError as exc:
+            return self._notice("打点线路无效：%s" % exc, True)
+        ok = self._apply_stroke(stroke, label="已打点")
+        if ok:
+            self.clear_dots(notice=False)
+        return ok
+
+    def undo_dot(self):
+        removed = self.dot_chain.undo()
+        if removed is None:
+            return self._notice("没有可撤销的点。")
+        self._paint("set_dots", self.dot_chain.points())
+        self._update_style_ui()
+        return self._notice("已撤销上一点（%.2f, %.2f）m。" % removed)
+
+    def clear_dots(self, notice=True):
+        self.dot_chain.clear()
+        self._paint("set_dots", ())
+        self._update_style_ui()
+        return self._notice("已清空打点。") if notice else None
 
     def _can_draw(self):
         """「启用导航」整条链路跑完之前不允许绘制。
