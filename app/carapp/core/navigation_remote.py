@@ -96,6 +96,9 @@ class NavigationRemote(MappingRemote):
     """
     def __init__(self, *args, **kwargs):
         self._motion_interlock = kwargs.pop('motion_interlock', None)
+        # 非交通原因的暂停（巡航被夹取/会车打断）：和红绿灯共用同一条租约暂停，
+        # 车端会保留目标、停发速度，恢复时从当前位姿接上剩余路径。
+        self._motion_hold = kwargs.pop('motion_hold', None)
         super().__init__(*args, **kwargs)
         self._intent_lock = threading.RLock()
         self._intent_epoch = 0
@@ -175,9 +178,28 @@ class NavigationRemote(MappingRemote):
                     # camera worker or state provider is temporarily unavailable.
                     result.update(paused=True, pause_reason='红绿灯控制状态读取失败',
                                   traffic_enabled=True, traffic_speed_limit=None)
+            self._apply_motion_hold(result)
             if self._clock_offset is not None:
                 result['expires'] = time.monotonic()+self._clock_offset+2.
             return result
+
+    def _apply_motion_hold(self, result):
+        """把非交通占位（巡航被夹取/会车打断）并进同一条暂停租约。
+
+        车端的租约脚本按「paused 且交通联锁启用」判暂停，所以这里必须把
+        traffic_enabled 报成真；限速明确置空，不能因为这次暂停顺带限速。
+        """
+        if result.get('paused') or self._motion_hold is None:
+            return
+        try:
+            hold = self._motion_hold() or {}
+            if not hold.get('blocked'):
+                return
+            reason = str(hold.get('reason') or '巡航暂停，等待其他操作完成')[:200]
+        except Exception:
+            reason = '巡航暂停状态读取失败'
+        result.update(paused=True, pause_reason=reason,
+                      traffic_enabled=True, traffic_speed_limit=None)
 
     def _disallow(self):
         with self._intent_lock:

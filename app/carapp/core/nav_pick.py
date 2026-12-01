@@ -1,0 +1,67 @@
+"""巡航途中遇到色块时的一次自动夹取：复用「夹取」页的视觉伺服，不依赖 Tk。
+
+和「一键追踪夹取」是同一条控制链路（对准 → 接近 → 合爪 → 抬臂），区别只在
+触发方式：那边是用户点按钮，这边是巡航中检测到方块。标定和视觉准备姿态用
+同一套键（见 pick_reference），所以一处标定两处都能用。
+"""
+from carapp.core.motion_target import target_is_current
+from carapp.core.pick_approach import approach_config
+from carapp.core.pick_reference import car_identity, find_calibration, preparation_pose
+from carapp.core.visual_pick import VisualPickRunner, calibration_problem
+
+# 夹取会临时改舵机姿态；结束后恢复成夹取前用户摆好的样子，别把相机留在
+# 俯视夹取位，否则后面的巡航看不到前方。
+RESTORE_KEYS = ("pitch", "yaw", "arm", "gripper")
+
+
+def run_pick(ctx, vehicle_id, cfg, car, color, tracker, status=lambda text: None,
+             trace=None, distance=None, holder=None):
+    """跑一次夹取，返回 (是否到位, 说明)。失败不抛异常，由调用方决定下一步。
+
+    ``holder`` 给调用方留一个 cancel 入口：传进来的 dict 会被塞进 ``runner``，
+    巡航被人工停止时可以立刻 cancel 掉正在跑的对准/接近。
+    """
+    cfg, color = cfg or {}, (color or "red")
+    tracking = cfg.get("tracking_pick") or {}
+    calibration = find_calibration(cfg, car, color)
+    pose = preparation_pose(cfg, car)
+    problem = calibration_problem(calibration, car_identity(car), color, pose)
+    if problem:
+        return False, problem
+    try:
+        run_cfg = approach_config(tracking, distance or tracking.get("max_distance") or .8)
+    except (TypeError, ValueError) as exc:
+        return False, "接近行程参数无效：%s" % exc
+    actions = (cfg.get("servo") or {}).get("actions") or {}
+    state = ctx.state_for(vehicle_id)
+    before = {key: value for key, value in (state.get("servo_targets") or {}).items()
+              if key in RESTORE_KEYS}
+
+    def drive(vx, wz):
+        if not vx and not wz:
+            ctx.stop_base(vehicle_id)
+            return True
+        return ctx.publish_twist(vx, wz, quiet=True, vehicle_id=vehicle_id)
+
+    def odometry():
+        pose_now = state.get("pose")
+        return {"pose": pose_now, "seen_at": state.get("pose_seen_at", 0)} if pose_now else None
+
+    try:
+        if not ctx.publish_servo(dict(pose, gripper=actions["open"]), 1., vehicle_id=vehicle_id):
+            return False, "视觉准备姿态下发失败（ROS 未连接？）"
+        tracker.reset()
+        runner = VisualPickRunner(
+            run_cfg, calibration, actions, tracker.snapshot, odometry, drive,
+            lambda targets, duration: ctx.publish_servo(targets, duration, vehicle_id=vehicle_id),
+            status,
+            lambda: target_is_current(ctx, vehicle_id),
+            trace or (lambda entry: None))
+        if holder is not None:
+            holder["runner"] = runner
+        runner.run()
+        result = str(runner.result or "未返回结果")
+        return result.startswith("动作完成"), result
+    finally:
+        if before:
+            ctx.publish_servo(before, 1., vehicle_id=vehicle_id)

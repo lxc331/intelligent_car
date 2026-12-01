@@ -172,6 +172,23 @@ DEFAULTS = {
         "sandbox_footprint": {"front": .19, "rear": .09, "half": .08},
         # 车端是否在发车前用实时代价图复核整条路径；默认关闭，避免窄道被误判。
         "sandbox_verify_path": False,
+        # 巡航途中遇到正方形小色块：停车夹取，夹到后继续剩下的路线。
+        # 依靠车端租约暂停让 Nav2 保留目标，恢复时从当前位姿接上剩余路径。
+        "route_pick": {
+            "enabled": True,
+            # 找什么颜色的方块（红色/绿色/蓝色/黄色）。
+            "block_color": "red",
+            # 连续多少帧都成立才停车，避免一闪而过。
+            "block_frames": 3,
+            # 「小方块」的判定门槛：面积占比、长宽比、画面位置。
+            "block_area_min": .0015, "block_area_max": .12,
+            "block_ratio_min": .55, "block_ratio_max": 1.8,
+            "block_center_y": .45,
+            # 夹取时允许的接近行程（米），与「夹取」页的追踪夹取同一套参数与标定。
+            "pick_distance": .8,
+            # 夹完这一段路先别再触发（秒）：万一没夹稳，别在原地反复停车夹取。
+            "pick_cooldown": 5.,
+        },
         # 导航避障：车端按"沿路径的前向走廊"判净空并停车等待，电脑端优先
         # 从当前位置重规划绕行、无替代道路时才等。距离都以 base_footprint
         # 为起点沿路径计；half_width 只覆盖行车中线窄带（走道两侧墙不算障碍）。

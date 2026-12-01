@@ -21,6 +21,9 @@ class SandboxNavigation:
         self.feature=feature;self.project=None;self.route=None;self.dialog=None
         self.events=queue.Queue();self.epoch=0;self.busy=False
         self._launch=False;self._running=False;self._blocked=set();self._retries=0
+        # 本次巡航是否已被车端目标接上：下发后车端 state.json 还停在上一轮的
+        # idle/canceled，不能据此判断「导航结束」。
+        self._goal_seen=False
         # 每次路线规划一个序号：重画后旧规划迟到，序号对不上就不再贴回地图。
         self._plan_seq=0
         # busy 同时被「载入工程」和「算路线」占用；作废路线时只释放规划那一份。
@@ -87,6 +90,7 @@ class SandboxNavigation:
 
     def stop(self):
         self.epoch+=1;self._launch=self._running=False;self.busy=False;self.policy.reset()
+        self._goal_seen=False
         self._resend_count=0;self._resend_told=False;self._load_pending=False
 
     def invalidate_plan(self):
@@ -136,8 +140,24 @@ class SandboxNavigation:
 
     def on_status(self,result):
         phase=result.get('goal_state');f=self.feature
+        if phase in ('accepted','planning','navigating','paused','blocked','canceling'):
+            self._goal_seen=True
+        elif not self._goal_seen:
+            # 本次目标还没被车端接上：state.json 里仍是上一次的 idle/canceled。
+            # 拿旧状态去结束巡航，会让「刚建立就结束」，检测也跟着停掉。
+            return
         if phase in ('succeeded','aborted','error','canceled','idle'):
+            self._goal_seen=False
             self._running=False;self.policy.reset()
+            # 本次巡航结束：撤掉沿途色块检测与任何占位。
+            end=getattr(f,'end_cruise',None)
+            if callable(end):end()
+            return
+        gate=getattr(f,'cruise',None)
+        if gate is not None and gate.blocked:
+            # 巡航被夹取（以后还有会车）主动暂停：这里的 paused 不是堵车，
+            # 交给夹取流程，避障策略在这期间不解释车端状态。
+            self._running=False
             return
         if getattr(f,'_stop_requested',False):
             # 人工已经停过一次；在用户重新点开始导航前不再自动介入，
@@ -253,6 +273,8 @@ class SandboxNavigation:
                     verify_path=bool(self._config().get('navigation',{}).get('sandbox_verify_path',False)))
                 if accepted:
                     self._running=True
+                    begin=getattr(f,'begin_cruise',None)
+                    if callable(begin):begin()
                     if self.policy.state=='rerouting':self.policy.rerouted(True,time.monotonic())
                     # 下发成功后必须明确回执，否则界面停在“已验证路网路径”，
                     # 现场会以为没开始而反复点击或停止。
