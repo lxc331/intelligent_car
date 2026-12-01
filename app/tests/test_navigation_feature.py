@@ -1462,30 +1462,46 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertIsNotNone(self.feature.start_pose)
         self.assertIn("已加载", self.feature._status_text)
 
-    def test_route_marked_without_snap_is_not_resnapped(self):
-        """存档里标了 snap=false 的线（例如刻意拉直穿路口），加载时不能被吸附。"""
+    def test_old_snap_flag_is_ignored_and_never_resnapped(self):
+        """路网吸附已移除：旧存档的 snap 标记不再触发任何重规划。"""
         folder = self.saved_dir()
         path = os.path.join(folder, "直线.json")
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(dict(version=1, name="直线", map=self.feature._route_map_key(),
                            snap=False, stroke=[[.2, .2], [.5, .2], [.9, .2]]), handle)
-        with patch("carapp.features.navigation.snap_stroke") as snap, \
-                patch("carapp.features.navigation.valid_target", return_value=True):
+        with patch("carapp.features.navigation.valid_target", return_value=True):
             self.assertTrue(self.feature.load_route(path))
-        snap.assert_not_called()
         self.assertEqual(self.feature.snapped_path, ())
+        self.assertEqual(self.feature.route_kind, "stroke")
         self.assertGreater(len(self.feature.fitted_path), 2)
 
-    def test_route_without_the_flag_still_tries_to_snap(self):
+    def test_archive_without_a_kind_never_snaps_to_the_network(self):
         folder = self.saved_dir()
         path = os.path.join(folder, "默认.json")
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(dict(version=1, name="默认", map=self.feature._route_map_key(),
                            stroke=[[.2, .2], [.5, .2], [.9, .2]]), handle)
-        with patch("carapp.features.navigation.snap_stroke", return_value=((), ())) as snap, \
-                patch("carapp.features.navigation.valid_target", return_value=True):
+        with patch("carapp.features.navigation.valid_target", return_value=True):
             self.assertTrue(self.feature.load_route(path))
-        snap.assert_called_once()
+        self.assertEqual(self.feature.snapped_path, ())
+        self.assertEqual(self.feature.route_kind, "stroke")
+
+    def test_dotted_archive_is_rebuilt_as_labelled_straight_segments(self):
+        """打点存档存的是标号点，加载后仍是逐段直连，不能变成曲线拟合。"""
+        folder = self.saved_dir()
+        path = os.path.join(folder, "打点.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(dict(version=1, name="打点", map=self.feature._route_map_key(),
+                           kind="dots", snap=False,
+                           stroke=[[.2, .2], [.8, .2], [.8, .6]]), handle)
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.load_route(path))
+        self.assertEqual(self.feature.route_kind, "dots")
+        self.assertEqual(self.feature.drawn_line, ((.2, .2), (.8, .2), (.8, .6)))
+        # 直连：第一段所有点的 yaw 都是 0，第二段都是 90 度。
+        headings = tuple(round(point[2], 3) for point in self.feature.fitted_path)
+        self.assertIn(0., headings)
+        self.assertIn(round(math.pi / 2, 3), headings)
 
     def test_save_without_a_route_is_refused(self):
         self.saved_dir()

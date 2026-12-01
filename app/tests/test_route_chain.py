@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock
 
 from carapp.core.map_data import MapModel
-from carapp.core.route_chain import RouteChain, RouteNode, chain_stroke
+from carapp.core.route_chain import RouteChain, RouteNode, chain_stroke, dotted_path
 from carapp.ui.navigation_map import NavigationMapPanel
 
 
@@ -63,6 +63,30 @@ class ChainTests(unittest.TestCase):
         self.assertEqual((node.x, node.y), (2., 3.))
 
 
+class DottedPathTests(unittest.TestCase):
+    def test_each_segment_is_a_straight_line_with_its_own_heading(self):
+        path = dotted_path(((0., 0.), (.6, 0.), (.6, .4)), step=.05)
+        self.assertEqual(path[0], (0., 0., 0.))
+        self.assertEqual(path[-1], (.6, .4, math.atan2(.4, 0.)))
+        # 第一段全朝东，第二段全朝北；拐点归下一段，不插入圆角过渡点。
+        east = [point for point in path if abs(point[1]) < 1e-9 and point[0] < .6 - 1e-9]
+        north = [point for point in path if abs(point[0] - .6) < 1e-9 and point[1] > 1e-9]
+        self.assertTrue(all(abs(point[2]) < 1e-9 for point in east))
+        self.assertTrue(all(abs(point[2] - math.pi / 2) < 1e-9 for point in north))
+        self.assertTrue(all(math.dist(a[:2], b[:2]) <= .051 for a, b in zip(path, path[1:])))
+
+    def test_order_is_the_labelled_order_not_the_nearest_route(self):
+        """三个点按 1→2→3 走，即便 1 与 3 更近也不抄近路。"""
+        path = dotted_path(((0., 0.), (1., 0.), (0., .1)), step=.05)
+        self.assertAlmostEqual(path[0][2], 0.)
+        self.assertTrue(any(abs(point[0] - 1.) < .06 for point in path))
+        self.assertEqual(path[-1][:2], (0., .1))
+
+    def test_fewer_than_two_points_returns_empty(self):
+        self.assertEqual(dotted_path(()), ())
+        self.assertEqual(dotted_path(((1., 2.),)), ())
+
+
 class ChainStrokeTests(unittest.TestCase):
     def test_short_chains_are_returned_as_is(self):
         self.assertEqual(chain_stroke(()), ())
@@ -91,7 +115,7 @@ class DotPanelTests(unittest.TestCase):
         self.points, self.strokes = [], []
         self.panel = NavigationMapPanel(
             self.root, self.model, on_draw=lambda points: self.strokes.append(points),
-            on_point=lambda point: self.points.append(point))
+            on_point=lambda *args: self.points.append(args))
         self.panel.pack(fill="both", expand=True)
         self.panel.on_tick()
         self.root.update()
@@ -122,9 +146,20 @@ class DotPanelTests(unittest.TestCase):
         self.panel._draw_start(self.event())
         self.assertEqual(self.points, [])
 
+    def test_click_reports_the_nearest_road_node(self):
+        node = types.SimpleNamespace(id=45, x=2.1, y=3.1)
+        self.panel.network = types.SimpleNamespace(
+            nearest_node=lambda x, y: (node, .05))
+        self.panel._draw_start(self.event())
+        self.assertEqual(len(self.points), 1)
+        point, selected, distance = self.points[0]
+        self.assertIsNotNone(point)
+        self.assertIs(selected, node)
+        self.assertEqual(distance, .05)
+
     def test_switching_back_to_hand_draw_uses_stroke_gesture(self):
-        self.panel.set_dots(((0., 0.), (1., 1.)))
-        self.assertEqual(self.panel.dots, ((0., 0.), (1., 1.)))
+        self.panel.set_dots(((0., 0., 45), (1., 1., 46)))
+        self.assertEqual(self.panel.dots, ((0., 0., 45), (1., 1., 46)))
         self.panel.set_mode("draw")
         self.panel._draw_start(self.event())
         self.panel._draw_finish(self.event(60, 40))

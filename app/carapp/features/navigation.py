@@ -18,7 +18,7 @@ from carapp.core import nav_pick
 from carapp.core.block_watch import BlockWatch, block_limits
 from carapp.core.credentials import local_password
 from carapp.core.cruise_state import CruiseStateMachine, PRIORITY_PICK
-from carapp.core.drawn_route import (clean_stroke, fit_stroke, snap_stroke,
+from carapp.core.drawn_route import (clean_stroke, fit_stroke,
                                      stroke_length, validate_stroke)
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.map_data import MapModel
@@ -30,7 +30,7 @@ from carapp.core.pick_reference import frame_topic_ok
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
-from carapp.core.route_chain import RouteChain, chain_stroke
+from carapp.core.route_chain import RouteChain, dotted_path
 from carapp.core.motion_target import capture_target
 from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
@@ -54,7 +54,7 @@ _NAV_FIELDS = frozenset((
     "_reported_paths", "_stop_requested", "_map_label_text", "_status_text",
     "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
     "drawn_line", "fitted_path", "snapped_path", "snapped_nodes", "_initial_from_route",
-    "dot_chain",
+    "dot_chain", "route_kind",
     "_auto",
     # 沿路线巡航的中断状态机与沿途色块检测（夹取借它「暂停—执行—继续」）。
     "cruise", "block_watch", "_picking", "_pick_slot", "_pick_thread", "_pick_log",
@@ -66,20 +66,23 @@ _NAV_FIELDS = frozenset((
 ))
 
 # 两种路线规划方式：拖拽手绘 vs 逐点打点（单链表逐段连接）。
+# 打点法只接受离路网节点这么近的点击；超出就说明没点在节点上。
+DOT_NODE_RADIUS = .35
 STYLE_LABELS = {"stroke": "手绘路线", "dots": "打点路线"}
 STYLE_KEYS = dict((label, key) for key, label in STYLE_LABELS.items())
-HINT_STROKE = ("在地图上按住左键画一条路线，松开即自动完成曲线拟合与路网规划；"
+HINT_STROKE = ("在地图上按住左键画一条路线，松开即完成曲线平滑（不再贴合路网）；"
                "也可点「加载路线…」用回之前存下的线。"
-               "灰色为原始绘制线、橙色为拟合线、青色为贴路网规划线。点「▶ 开始导航」沿规划线行驶；"
+               "灰色为原始绘制线、橙色为可跟踪的拟合线。点「▶ 开始导航」沿线行驶；"
                "要换路线直接再画一条，旧线会自动清除。右键拖动平移，滚轮缩放。"
                "「启用导航」进行中不能绘制，等它跑完再画。"
                "路网用「人工路网编辑」（改完点地图上方的保存路网）或「路网标注器…」。"
                "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。")
-HINT_DOTS = ("打点路线：在地图上依次左键点击，第一个点是起始点，之后每个点只与上一个点相连；"
-             "橙色虚线是单链表逐段连接的预览，绿点是起点、红点是最新点。"
-             "点「完成打点」即按节点顺序做曲线拟合与路网规划（两点之间也会逐点校验障碍）；"
-             "「撤销上一点」回退链尾，「清空打点」重新开始。"
-             "生成后与手绘一样可保存/加载，发车仍点「▶ 开始导航」。"
+HINT_DOTS = ("打点路线：依次左键点击**路网节点**，第一个点是起始点，之后每个点只与上一个点相连；"
+             "节点显示「标号·路网编号」，如 1·#45 → 2·#46 → …。"
+             "点「完成打点」后按 1→2→… 的顺序把相邻标号点直接连成有向线段，"
+             "车头始终朝着当前线段的方向走：不做曲线拟合、不查最短路、不贴合路网重规划。"
+             "「撤销上一点」回退链尾，「清空打点」重新开始；生成后可保存/加载，"
+             "发车仍点「▶ 开始导航」。需要先导入带路网的沙盘工程。"
              "右键拖动平移，滚轮缩放。「启用导航」进行中不能打点。")
 
 
@@ -141,7 +144,7 @@ class NavigationTask(VehicleTask):
         self.sandbox = SandboxNavigation(self)
         self.editor = None
         self._edit_selected = None
-        # 手绘路线：原始线、曲线拟合线、贴路网规划线，三层都属于这一台车。
+        # 路线：原始点列、可下发线；贴路网吸附已移除，三层字段保留兼容。
         self.drawn_line = ()
         self.fitted_path = ()
         self.snapped_path = ()
@@ -149,6 +152,8 @@ class NavigationTask(VehicleTask):
         self._initial_from_route = False
         # 打点法：每台车一条单链表，第一个点是起始点，之后逐段相接。
         self.dot_chain = RouteChain()
+        # 路线来源：stroke=手绘（曲线平滑），dots=标号点直连（不做任何拟合）。
+        self.route_kind = "stroke"
         # 「启用导航」的自动链路按车存放：两台车可以同时各自在启动途中。
         self._auto = dict(stage="idle", vehicle_id=vehicle_id, since=0.)
         # 沿路线巡航的中断状态机：夹取（以及后续的会车）借它「暂停—执行—继续」。
@@ -1811,7 +1816,7 @@ class NavigationFeature(Feature):
         self._motion_target = ""
         self._notice("已请求结束导航服务，等待车端确认停止。")
 
-    # -- 手绘路线：绘制 → 拟合 → 贴路网 → 发车 -------------------------------
+    # -- 路线：绘制/打点 → 下发 → 发车 ---------------------------------------
     def _route_ready(self):
         """有规划线路就允许发车，不再要求用户额外标记目标。"""
         return bool(self.snapped_path or self.fitted_path)
@@ -1888,48 +1893,52 @@ class NavigationFeature(Feature):
             return True
         return False
 
-    def on_point(self, point):
-        """打点法：一次点击落一个节点，只接到单链表的当前尾节点。"""
+    def on_point(self, point, node=None, distance=None):
+        """打点法：选中最近的路网节点，只接到单链表的当前尾节点。"""
         if self._dots_blocked():
             return False
-        x, y = float(point[0]), float(point[1])
-        # 即时拒绝障碍/未知格：别让用户打完一长串才在提交时被告知某点不能用。
-        # 离线替身可能没有 grid，此时跳过这一层检查。
-        if self.bundle is not None and getattr(self.bundle, "grid", None) is not None:
-            if not valid_target(self.bundle, x, y):
-                return self._notice("这个点落在障碍或未知区域，请另选一个。", True)
-        self.dot_chain.append(x, y)
+        if self.network is None:
+            return self._notice("打点路线需要路网：请先导入沙盘工程或路网 YAML。", True)
+        if node is None or distance is None or distance > DOT_NODE_RADIUS:
+            hint = ("最近节点 %.2f m，超出 %.2f m" % (distance, DOT_NODE_RADIUS)
+                    if distance is not None else "没找到路网节点")
+            return self._notice("请点在路网节点上（%s）。" % hint, True)
+        # 坐标用节点本身，保证车严格从一个标号点走到下一个标号点。
+        self.dot_chain.append(node.x, node.y, node_id=node.id)
         count = len(self.dot_chain)
-        self._paint("set_dots", self.dot_chain.points())
+        self._paint("set_dots", self.dot_chain.labelled_points())
         self._update_style_ui()
-        self._notice("已打点 %d：（%.2f, %.2f）m%s；点「完成打点」生成路线。"
-                     % (count, x, y, "（起始点）" if count == 1 else ""))
+        self._notice("标号 %d → 路网节点 #%s（%.2f, %.2f）m；点「完成打点」生成路线。"
+                     % (count, node.id, node.x, node.y))
         return True
 
     def finish_dots(self):
-        """把单链表按 head → tail 的顺序插值后，交给与手绘相同的校验链路。"""
+        """按 1→2→… 的顺序把相邻标号点直接连成有向线段下发。"""
         if self._dots_blocked():
             return False
         points = self.dot_chain.points()
         if len(points) < 2:
-            return self._notice("至少需要两个点才能连成路线，请继续打点。", True)
-        try:
-            # 逐段插值：两点之间穿过障碍也要被 valid_target 拦下来。
-            stroke = clean_stroke(chain_stroke(points))
-        except ValueError as exc:
-            return self._notice("打点线路无效：%s" % exc, True)
-        ok = self._apply_stroke(stroke, label="已打点")
+            return self._notice("至少需要两个标号点才能连成路线，请继续打点。", True)
+        labels = tuple(node.node_id for node in self._dot_nodes())
+        ok = self._apply_dotted(points, labels=labels)
         if ok:
             self.clear_dots(notice=False)
         return ok
+
+    def _dot_nodes(self):
+        result, node = [], self.dot_chain.head
+        while node is not None:
+            result.append(node)
+            node = node.next
+        return tuple(result)
 
     def undo_dot(self):
         removed = self.dot_chain.undo()
         if removed is None:
             return self._notice("没有可撤销的点。")
-        self._paint("set_dots", self.dot_chain.points())
+        self._paint("set_dots", self.dot_chain.labelled_points())
         self._update_style_ui()
-        return self._notice("已撤销上一点（%.2f, %.2f）m。" % removed)
+        return self._notice("已撤销上一个标号点（%.2f, %.2f）m。" % removed)
 
     def clear_dots(self, notice=True):
         self.dot_chain.clear()
@@ -1965,11 +1974,57 @@ class NavigationFeature(Feature):
             return self._notice("绘制线路无效：%s" % exc, True)
         return self._apply_stroke(stroke)
 
-    def _apply_stroke(self, stroke, label="已绘制", snap=True):
-        """手绘与加载存档共用的一条链路：校验 → 拟合 → 贴路网 → 标定。
+    def _apply_dotted(self, points, label="已打点", labels=()):
+        """标号点直连：按 1→2→… 的顺序把相邻点连成有向线段并直接下发。
 
-        ``snap=False`` 时跳过贴路网，直接用拟合线：存档里记着这条线本来
-        就没贴路网（例如刻意拉直、只想穿路口），加载时不该被重新吸附。
+        不做圆角拟合、不查最短路、不贴合路网：车头在每个点上都朝当前线段
+        的方向，路径的每个下发点就是线段上的等距采样点。
+        """
+        ok, reason = validate_stroke(points)
+        if not ok:
+            return self._notice(reason, True)
+        if not self.bundle:
+            return self._notice("请先导入地图，再打点规划路线。", True)
+        try:
+            path = checked_path(dotted_path(points))
+        except ValueError as exc:
+            return self._notice("打点线路无法下发：%s" % exc, True)
+        # 线段中段也要逐点校验，不能只看标号点本身。
+        if getattr(self.bundle, "grid", None) is not None:
+            for x, y, _ in path:
+                if not valid_target(self.bundle, x, y):
+                    return self._notice("标号点之间穿过障碍或未知区域，请调整打点顺序。", True)
+        self._clear_route()
+        self._clear_error()
+        self.route_kind = "dots"
+        self.drawn_line = tuple((float(x), float(y)) for x, y in points)
+        self.fitted_path = path
+        self.snapped_path = ()
+        self.snapped_nodes = ()
+        (x0, y0), (x1, y1) = points[0], points[1]
+        (xg, yg), (xp, yp) = points[-1], points[-2]
+        self.start_pose = (float(x0), float(y0), math.atan2(y1 - y0, x1 - x0))
+        self.goal = (float(xg), float(yg), math.atan2(yg - yp, xg - xp))
+        self._initial_from_route = False
+        self._paint("set_drawn_line", self.drawn_line)
+        self._paint("set_fitted", path)
+        self._paint("set_snapped", ())
+        self._paint("set_start", self.start_pose)
+        self._paint("set_goal", self.goal)
+        self._paint("set_initial", self.start_pose)
+        auto_initial = self._try_auto_initial_pose(notice=False)
+        chain = " → ".join("%d·%s" % (index + 1, "#%s" % node if node is not None else "?")
+                           for index, node in enumerate(labels)) or "按标号顺序"
+        tail = ("；已按起点自动标定，等雷达确认定位后点「▶ 开始导航」" if auto_initial
+                else "；启动定位后会自动按起点标定，再点「▶ 开始导航」")
+        self._notice("%s %.2f m：%s，逐段直连下发 %d 点（不拟合、不重规划），目标 %.2f, %.2f m%s。"
+                     % (label, stroke_length(points), chain, len(path), xg, yg, tail))
+        return True
+
+    def _apply_stroke(self, stroke, label="已绘制"):
+        """手绘 / 加载存档共用：校验 → 曲线平滑 → 标定。
+
+        贴合路网的吸附已移除：路线按实际点列下发，不再用最短路重规划。
         """
         ok, reason = validate_stroke(stroke)
         if not ok:
@@ -1981,19 +2036,16 @@ class NavigationFeature(Feature):
                 return self._notice("绘制线路经过障碍或未知区域，请沿空闲区域重画。", True)
         try:
             fitted = fit_stroke(stroke)
-            if snap:
-                snapped, nodes = snap_stroke(fitted, self.network)
-            else:
-                snapped, nodes = (), ()
         except ValueError as exc:
             return self._notice("路径拟合失败：%s" % exc, True)
         # 新路线确认可用后才丢弃上一轮：避免误触短线条把已画好的路线清掉。
         self._clear_route()
         self._clear_error()
+        self.route_kind = "stroke"
         self.drawn_line = stroke
         self.fitted_path = fitted
-        self.snapped_path = snapped
-        self.snapped_nodes = nodes
+        self.snapped_path = ()
+        self.snapped_nodes = ()
         # 线段首尾即导航起点与目标；起始朝向取起始线段方向，不再让用户手动标定。
         (x0, y0), (x1, y1) = stroke[0], stroke[1]
         (xg, yg), (xp, yp) = stroke[-1], stroke[-2]
@@ -2002,16 +2054,15 @@ class NavigationFeature(Feature):
         self._initial_from_route = False
         self._paint("set_drawn_line", stroke)
         self._paint("set_fitted", fitted)
-        self._paint("set_snapped", snapped)
+        self._paint("set_snapped", ())
         self._paint("set_start", self.start_pose)
         self._paint("set_goal", self.goal)
         self._paint("set_initial", self.start_pose)
         auto_initial = self._try_auto_initial_pose(notice=False)
-        detail = "，贴路网 %d 节点" % len(nodes) if nodes else "，未贴合路网（直接用拟合线）"
         tail = ("；已按起点自动标定，等雷达确认定位后点「▶ 开始导航」" if auto_initial
                 else "；启动定位后会自动按起点标定，再点「▶ 开始导航」")
-        self._notice("%s %.2f m：拟合 %d 点%s，目标 %.2f, %.2f m%s。"
-                     % (label, stroke_length(stroke), len(fitted), detail, xg, yg, tail))
+        self._notice("%s %.2f m：下发 %d 点（按实际绘制线，不再贴合路网），目标 %.2f, %.2f m%s。"
+                     % (label, stroke_length(stroke), len(fitted), xg, yg, tail))
         return True
 
     # -- 路线存档 ---------------------------------------------------------------
@@ -2044,7 +2095,8 @@ class NavigationFeature(Feature):
             vehicle=self.task_vehicle_id,
             created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             length=round(stroke_length(self.drawn_line), 3),
-            snap=bool(self.snapped_path),
+            kind=self.route_kind,
+            snap=False,
             stroke=[[round(float(x), 4), round(float(y), 4)] for x, y in self.drawn_line])
         safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in name).strip() or "route"
         path = os.path.join(self._routes_dir(), safe + ".json")
@@ -2086,7 +2138,7 @@ class NavigationFeature(Feature):
         return routes
 
     def _choose_route(self):
-        """弹出存档菜单；选中即按当前地图重新校验、拟合、贴路网。"""
+        """弹出存档菜单；选中即按当前地图重新校验并还原原来的规划方式。"""
         routes = self.saved_routes()
         if not routes:
             return self._notice("还没有可选路线：先画一条并点「保存路线」。", True)
@@ -2107,7 +2159,7 @@ class NavigationFeature(Feature):
             menu.grab_release()
 
     def load_route(self, path):
-        """加载一条存档，走和手绘完全相同的校验/拟合/贴路网/标定链路。"""
+        """加载一条存档：打点存档按标号直连还原，手绘存档走曲线平滑。"""
         if self._auto_in_progress():
             return self._notice("正在启用导航，等流程完成后再加载路线。", True)
         if self._busy():
@@ -2129,7 +2181,10 @@ class NavigationFeature(Feature):
         except (TypeError, ValueError, IndexError):
             return self._notice("路线文件格式不正确。", True)
         self.ctx.log("加载路线：%s" % path)
-        return self._apply_stroke(stroke, label="已加载", snap=bool(data.get("snap", True)))
+        if str(data.get("kind") or "stroke") == "dots":
+            # 打点存档存的是标号点序列，必须按原顺序直连重建，不能被曲线拟合改形。
+            return self._apply_dotted(stroke, label="已加载")
+        return self._apply_stroke(stroke, label="已加载")
 
     def _clear_route(self):
         """短线条重画/换工程/重置共用：清掉本车全部线路与旧规划状态。"""
@@ -2161,7 +2216,7 @@ class NavigationFeature(Feature):
         """把规划线接入车端当前定位，满足 _check_road 的首点校验。
 
         车端 RoadRuntime._check_road 要求 path[0] 与当前位姿 ≤ 6 cm、朝向差
-        ≤ 1.4 rad。贴路网首节点会吸附到路网（最多偏 0.35 m），AMCL 收敛后
+        ≤ 1.4 rad。打点/绘制的首点可能与 AMCL 收敛后的定位有偏差，
         也会偏离绘制起点；直接下发必然报「路径起点与当前定位不一致」。
         """
         snapshot = self.model.snapshot()
@@ -2190,8 +2245,8 @@ class NavigationFeature(Feature):
             return points, "接入段校验失败，按原规划线"
 
     def launch_route(self):
-        """「▶ 开始导航」：优先用贴路网规划线，无路网时退回曲线拟合线。"""
-        points = self.snapped_path or self.fitted_path
+        """「▶ 开始导航」：直接下发已生成的路线（标号直连或曲线平滑）。"""
+        points = self.fitted_path
         if not points:
             return self._notice("请先在地图上绘制一条路线，再点开始导航。", True)
         try:

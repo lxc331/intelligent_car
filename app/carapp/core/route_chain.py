@@ -13,10 +13,11 @@ CHAIN_STEP = .05
 class RouteNode:
     """单链表节点：只保存自己的坐标和指向下一个节点的引用。"""
 
-    __slots__ = ("x", "y", "next")
+    __slots__ = ("x", "y", "node_id", "next")
 
-    def __init__(self, x, y):
+    def __init__(self, x, y, node_id=None):
         self.x, self.y = float(x), float(y)
+        self.node_id = node_id
         self.next = None
 
     def __repr__(self):
@@ -42,9 +43,9 @@ class RouteChain:
     def end(self):
         return None if self.tail is None else (self.tail.x, self.tail.y)
 
-    def append(self, x, y):
+    def append(self, x, y, node_id=None):
         """追加一个点，且只把它接到当前尾节点上。"""
-        node = RouteNode(x, y)
+        node = RouteNode(x, y, node_id)
         if self.head is None:
             self.head = node
         else:
@@ -82,9 +83,46 @@ class RouteChain:
             node = node.next
         return tuple(result)
 
+    def labelled_points(self):
+        """带路网节点号的点列，供地图显示「序号·节点号」。"""
+        result = []
+        node = self.head
+        while node is not None:
+            result.append((node.x, node.y, node.node_id))
+            node = node.next
+        return tuple(result)
+
     def segments(self):
         points = self.points()
         return tuple(zip(points, points[1:]))
+
+
+def dotted_path(points, step=CHAIN_STEP):
+    """按标号顺序把相邻点用**直线**连接，生成 ``(x, y, yaw)`` 下发点列。
+
+    这里刻意不做圆角拟合、不查最短路、不吸附路网：第 1 个标号点到第 2 个
+    标号点就是一条有向线段，yaw 恒为该线段方向，车头始终朝着这条线走。
+    最后一个点沿用最后一段的朝向。
+    """
+    points = tuple(points or ())
+    if len(points) < 2:
+        return ()
+    result = []
+    for a, b in zip(points, points[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            continue
+        yaw = math.atan2(dy, dx)
+        count = max(1, math.ceil(length / step))
+        for index in range(count):
+            t = index / count
+            result.append((a[0] + dx * t, a[1] + dy * t, yaw))
+    if not result:
+        return ()
+    last = points[-1]
+    result.append((last[0], last[1], result[-1][2]))
+    return tuple(result)
 
 
 def chain_stroke(points, step=CHAIN_STEP):
@@ -99,7 +137,7 @@ def chain_stroke(points, step=CHAIN_STEP):
     result = [points[0]]
     for a, b in zip(points, points[1:]):
         length = math.dist(a, b)
-        count = max(1, int(length / step))
+        count = max(1, math.ceil(length / step))
         for index in range(1, count + 1):
             t = index / count
             result.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
