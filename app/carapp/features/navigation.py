@@ -58,8 +58,9 @@ _NAV_FIELDS = frozenset((
     "cruise", "block_watch", "_picking", "_pick_slot", "_pick_thread", "_pick_log",
     "_pick_until", "_block_log_at", "begin_cruise", "end_cruise", "gate_hold",
     "_supervise_cruise", "_route_pick", "_watch", "_begin_pick", "_wait_paused",
+    "_wait_pick_ready",
     "_flush_pick_log", "_log_block", "_pick_problem", "_pick_camera", "_pick_odometry",
-    "_pick_failed",
+    "_pick_failed", "_pick_pose", "_pick_pose_at",
 ))
 
 
@@ -140,6 +141,9 @@ class NavigationTask(VehicleTask):
         # 一次夹取没做成就不再反复试：原地每 2 秒重试只会重复失败，
         # 还要反复停车。重新「开始导航」或下一段巡航才复位。
         self._pick_failed = False
+        # 最后一次已知位姿：暂停后定位刷新会变慢，夹取沿用它能避免误判过期。
+        self._pick_pose = None
+        self._pick_pose_at = 0.
         self._block_log_at = 0.
 
     @staticmethod
@@ -276,6 +280,9 @@ class NavigationTask(VehicleTask):
         导航页显示的位姿来自 MapModel（TF + AMCL 合成），而 state["pose"] 只有
         `/odom` 一条路——导航时 /odom 未必在更新，夹取一开始就会判「里程计无
         数据或过期」。这里按导航实际使用的来源取，并折算成 monotonic 时间戳。
+
+        车已经暂停（租约 paused、车端不发速度），位姿不会自己变；所以暂时取不到
+        时沿用最后一次已知位姿，而不是直接中止——暂停后 TF 刷新变慢是常态。
         """
         try:
             snap = self.model.snapshot()
@@ -283,12 +290,17 @@ class NavigationTask(VehicleTask):
             snap = None
         if snap and snap.get("pose") is not None and not snap.get("pose_stale"):
             age = snap.get("pose_age")
-            return {"pose": tuple(snap["pose"]),
-                    "seen_at": time.monotonic() - float(age or 0.)}
+            self._pick_pose = tuple(snap["pose"])
+            self._pick_pose_at = time.monotonic() - float(age or 0.)
+            return {"pose": self._pick_pose, "seen_at": self._pick_pose_at}
         state = self.task_state()
         pose = state.get("pose")
         if pose:
-            return {"pose": pose, "seen_at": state.get("pose_seen_at", 0.)}
+            at = state.get("pose_seen_at", 0.) or time.monotonic()
+            self._pick_pose, self._pick_pose_at = tuple(pose), at
+            return {"pose": self._pick_pose, "seen_at": at}
+        if self._pick_pose is not None:
+            return {"pose": self._pick_pose, "seen_at": self._pick_pose_at}
         return None
 
     def _pick_problem(self):
@@ -430,6 +442,24 @@ class NavigationTask(VehicleTask):
             time.sleep(.05)
         return False
 
+    def _wait_pick_ready(self, timeout=5.):
+        """等画面有新帧、并且拿得到一份位姿。
+
+        触发时相机可能正好在抖（现场日志里跟着就是「摄像头连接中断，3 秒后
+        重连」）。刚断流就开夹取，只会在第一帧判「画面超时」而白费一次机会。
+        """
+        deadline = time.monotonic() + timeout
+        watch = self._watch()
+        while time.monotonic() < deadline:
+            if not self._picking:
+                return False
+            snap = watch.tracker.snapshot() or {}
+            fresh = time.monotonic() - float(snap.get("seen_at") or 0.) <= .6
+            if fresh and self._pick_odometry() is not None:
+                return True
+            time.sleep(.1)
+        return False
+
     def _flush_pick_log(self):
         """把夹取线程攒下的提示在主线程播报（Tk 只能在主线程碰）。"""
         while True:
@@ -446,6 +476,11 @@ class NavigationTask(VehicleTask):
                 self._pick_log.put(("车端没有进入暂停，取消本次自动夹取；巡航保持停车。", True))
                 return
             self.ctx.stop_base(vehicle_id)
+            if not self._wait_pick_ready():
+                self._pick_failed = True
+                self._pick_log.put(("画面或定位没有就绪（相机可能刚断流），"
+                                    "取消本次自动夹取；巡航保持停车。", True))
+                return
             section = self._route_pick()
             cfg = self.config()
             ok, detail = nav_pick.run_pick(

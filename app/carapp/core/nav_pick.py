@@ -40,6 +40,11 @@ def run_pick(ctx, vehicle_id, cfg, car, color, tracker, status=lambda text: None
         run_cfg = approach_config(tracking, distance or tracking.get("max_distance") or .8)
     except (TypeError, ValueError) as exc:
         return False, "接近行程参数无效：%s" % exc
+    # 导航夹取时车已经停稳（租约暂停，车端不发速度），位姿只用来累计位移。
+    # 暂停后定位刷新变慢是常态，0.8 s 的新鲜度门槛会让夹取在起步前就中止；
+    # 放宽到本次运行的时限，只保留「完全没有位姿才中止」。
+    run_cfg["odom_timeout"] = max(float(run_cfg.get("odom_timeout", .8)),
+                                  float(run_cfg.get("max_seconds", 45.)))
     actions = (cfg.get("servo") or {}).get("actions") or {}
     state = ctx.state_for(vehicle_id)
     before = {key: value for key, value in (state.get("servo_targets") or {}).items()

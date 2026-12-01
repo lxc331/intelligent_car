@@ -268,6 +268,7 @@ class CruiseGateTests(unittest.TestCase):
                                       poll=lambda: blob())
         self.task._watch = lambda: watch
         self.task._wait_paused = lambda *a, **k: True
+        self.task._wait_pick_ready = lambda *a, **k: True
         self.task.begin_cruise()
         with patch.object(nav_pick, "run_pick", return_value=(True, "动作完成（请确认是否夹住）")):
             self.task._supervise_cruise()
@@ -287,6 +288,7 @@ class CruiseGateTests(unittest.TestCase):
                                       poll=lambda: blob())
         self.task._watch = lambda: watch
         self.task._wait_paused = lambda *a, **k: True
+        self.task._wait_pick_ready = lambda *a, **k: True
         self.task.begin_cruise()
         with patch.object(nav_pick, "run_pick", return_value=(False, "目标丢失")):
             self.task._supervise_cruise()
@@ -454,6 +456,29 @@ class PickOdometryTests(unittest.TestCase):
         self.task.model = types.SimpleNamespace(
             snapshot=lambda: dict(pose=None, pose_age=None, pose_stale=False))
         self.assertIsNone(self.task._pick_odometry())
+
+    def test_a_known_pose_is_reused_after_localization_goes_quiet(self):
+        """暂停后 TF 刷新变慢：沿用最后一次位姿，别判成「没有里程计」。"""
+        self.task._pick_pose, self.task._pick_pose_at = (1., 2., .3), time.monotonic()
+        self.task.model = types.SimpleNamespace(
+            snapshot=lambda: dict(pose=None, pose_age=None, pose_stale=True))
+        odom = self.task._pick_odometry()
+        self.assertEqual(odom["pose"], (1., 2., .3))
+
+    def test_pick_waits_briefly_for_a_fresh_frame(self):
+        """相机刚断流就开夹取只会白费一次机会：等新帧，等不到才放弃。"""
+        self.task._picking = True
+        stale = types.SimpleNamespace(
+            tracker=types.SimpleNamespace(snapshot=lambda: dict(seen_at=0., target=None)))
+        self.task._watch = lambda: stale
+        self.task.model = types.SimpleNamespace(
+            snapshot=lambda: dict(pose=(1., 2., .3), pose_age=.1, pose_stale=False))
+        self.assertFalse(self.task._wait_pick_ready(.2))
+
+        fresh = types.SimpleNamespace(tracker=types.SimpleNamespace(
+            snapshot=lambda: dict(seen_at=time.monotonic(), target=blob())))
+        self.task._watch = lambda: fresh
+        self.assertTrue(self.task._wait_pick_ready(.2))
 
 
 if __name__ == "__main__":
