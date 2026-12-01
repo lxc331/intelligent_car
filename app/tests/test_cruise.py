@@ -134,6 +134,19 @@ class PolicyTests(unittest.TestCase):
         self.assertIs(policy.last_scan,sample)
 
 
+def traffic_stub(**state):
+    """红绿灯联锁替身：拿到 guard_motion/guard_twist 的真实接口，状态可改。"""
+    box = dict(enabled=True, blocked=False, reason="未见红灯，可行驶")
+    box.update(state)
+    stub = types.SimpleNamespace()
+    stub.snapshot = lambda: dict(box)
+    stub.guard_motion = lambda publish: publish(box['blocked'])
+    stub.guard_twist = lambda vx, vy, wz, publish, vehicle_id=None: publish(
+        *((0., 0., 0.) if box['blocked'] else (vx, vy, wz)))
+    stub.set_state = lambda **changes: box.update(changes)
+    return stub
+
+
 class RunnerTests(unittest.TestCase):
     def setUp(self):
         self.sent=[];self.now=100.
@@ -200,6 +213,49 @@ class RunnerTests(unittest.TestCase):
         self.runner.policy.decide=slow;self.runner.running=True
         self.runner.step();self.assertTrue(self.runner.running)
         self.assertEqual(self.sent[-1]['linear']['x'],0.)
+
+    def test_traffic_hold_stops_and_auto_resumes_on_a_fresh_frame(self):
+        self.app.traffic_light=traffic_stub(blocked=True,reason="红灯停车")
+        self.runner.gate.begin();self.runner.running=True;self.runner.cancel.clear()
+        self.runner.step()
+        self.assertEqual(self.sent[-1]['linear']['x'],0.)
+        self.assertEqual(self.runner.gate.owner,'traffic_light')
+        self.assertIn('红绿灯打断巡航',self.runner.phase)
+        # 停车期间旧机动计时作废，放行后从新雷达重新起算。
+        self.assertTrue(self.runner.policy.waiting_for_scan)
+        self.app.traffic_light.set_state(blocked=False,reason="未见红灯，可行驶")
+        self.now=101.;self.monitor.update(scan_message(sequence=9),101.)
+        self.runner.step()
+        self.assertGreater(self.sent[-1]['linear']['x'],0.)
+        self.assertEqual(self.runner.gate.phase,'running')
+
+    def test_released_hold_keeps_zero_until_a_new_frame_arrives(self):
+        self.app.traffic_light=traffic_stub(blocked=True,reason="红灯停车")
+        self.runner.gate.begin();self.runner.running=True;self.runner.cancel.clear()
+        self.runner.step()
+        self.app.traffic_light.set_state(blocked=False,reason="未见红灯，可行驶")
+        self.now=120.                                   # 最后一帧停在 100 s
+        self.runner.step()
+        self.assertEqual(self.runner.gate.phase,'resuming')
+        self.assertIn('雷达数据',self.runner.phase)   # 放行但数据还没到，不能动
+        self.assertEqual(self.sent[-1]['linear']['x'],0.)
+        self.monitor.update(scan_message(sequence=11),120.)
+        self.runner.step()
+        self.assertEqual(self.runner.gate.phase,'running')
+        self.assertGreater(self.sent[-1]['linear']['x'],0.)
+
+    def test_hold_added_from_another_thread_takes_effect_without_a_new_frame(self):
+        # 会车/避障这类功能可能在自己的线程里申请打断，不必等雷达来新帧。
+        import threading
+        self.runner.gate.begin();self.runner.running=True;self.runner.cancel.clear()
+        threading.Thread(target=self.runner.gate.request,
+                         args=('meeting','对面来车，靠边等待',30)).start()
+        for _ in range(50):
+            if self.runner.gate.blocked:break
+            time.sleep(.01)
+        self.runner.step()
+        self.assertEqual(self.sent[-1]['linear']['x'],0.)
+        self.assertIn('会车打断巡航',self.runner.phase)
 
 
 if __name__=='__main__':unittest.main()

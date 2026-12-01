@@ -3,6 +3,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
+from carapp.core.cruise_state import CruiseStateMachine, PRIORITY_TRAFFIC_LIGHT
 from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vendor_lidar import MODE_NAMES, VendorLidarAlgorithm
 from carapp.core.motion_target import capture_target, target_is_current
@@ -92,6 +93,8 @@ class CruiseRunner:
         self.settings = CruiseSettings()
         self.phase = "待机"
         self.policy = CruisePolicy()
+        # 打断/继续的统一入口：红绿灯、后续的避障、会车都通过它接进来。
+        self.gate = CruiseStateMachine(clock=clock)
         # 启动时锁定的控制目标。切车后任务继续把指令发给这台车。
         self.target = ""
         # 逐车雷达数据源：vid -> LaserMonitor。不传时沿用单例 monitor。
@@ -141,6 +144,7 @@ class CruiseRunner:
             self.cancel = threading.Event()
             self.target = capture_target(self.ctx)
             self.running = True
+            self.gate.begin()
             self.ctx.stop_base(self.target)
             self._phase(MODE_NAMES[settings.mode]+"已启动")
             self.thread = threading.Thread(target=self._run,name="cruise-lidar",daemon=True)
@@ -155,6 +159,7 @@ class CruiseRunner:
                 # stop_base(旧目标) 走旧会话补零速，绝不落到新选中的车。
                 self.running = False
                 self.cancel.set()
+                self.gate.end()
                 self.ctx.stop_base(self.target)
                 self._phase("控制目标已断开，巡航已停止")
                 return
@@ -164,32 +169,51 @@ class CruiseRunner:
             # 画面就绪只在 start() 检查（用于录像）；运行中不再因
             # cam_connected 变化终止避障——切车/画面租约切换会让该标志
             # 短暂为 False，后台任务不该因此被打断。
-            elif getattr(self.ctx, "motion_interlock", lambda: {})().get("blocked"):
-                # Restart PID/turn timing from live lidar after the light clears;
-                # time spent parked must not advance an old avoidance maneuver.
-                self.policy.wait_for_scan()
-                decision = (0.,0.,"红绿灯暂停，连续未见红灯后自动继续",False)
             else:
-                scan = self._scan_source().snapshot()
-                decision = self.policy.decide(scan,self.settings,self.clock())
-                if not decision[3] and self.clock()-scan.get("received_at",0.)>LaserMonitor.TIMEOUT:
-                    decision = self.policy.wait_for_scan()
+                decision = self._decision()
             vx,wz,text,fatal = decision
             if fatal:
                 self.running = False
                 self.cancel.set()
+                self.gate.end()
                 self.ctx.stop_base(self.target)
             elif not self.ctx.publish_twist(vx,wz,quiet=True,vehicle_id=self.target):
                 self.running = False
                 self.cancel.set()
+                self.gate.end()
                 self.ctx.stop_base(self.target)
                 text = "底盘指令发送失败，已取消巡航"
             self._phase(text)
+
+    def _sync_interrupts(self):
+        """把轮询式中断源同步进状态机；接入新功能只需在这里加一行。"""
+        interlock = getattr(self.ctx, "motion_interlock", lambda: {})()
+        self.gate.sync("traffic_light", interlock.get("blocked"),
+                       interlock.get("reason") or "交通规则等待放行",
+                       PRIORITY_TRAFFIC_LIGHT)
+
+    def _decision(self):
+        """一轮决策：先看要不要被别的功能打断，再交给雷达算法。"""
+        self._sync_interrupts()
+        self.gate.step()
+        if self.gate.blocked:
+            # 打断期间丢弃旧机动计时：等放行后用新雷达重新起算，
+            # 停车的时间不该推进上一次避障/转向。
+            self.policy.wait_for_scan()
+            return 0.,0.,self.gate.notice,False
+        scan = self._scan_source().snapshot()
+        decision = self.policy.decide(scan,self.settings,self.clock())
+        if not decision[3] and self.clock()-scan.get("received_at",0.)>LaserMonitor.TIMEOUT:
+            decision = self.policy.wait_for_scan()
+        # 打断解除后必须拿到一帧新数据才算真恢复，状态机据此回到 running。
+        self.gate.observe(not self.policy.waiting_for_scan and not decision[3])
+        return decision
 
     def stop(self, reason="已停止巡航"):
         self.cancel.set()
         with self.lock:
             self.running = False
+            self.gate.end()
             self.ctx.stop_base(self.target)
             self._phase(reason)
         if self.thread and self.thread is not threading.current_thread():
@@ -205,6 +229,7 @@ class CruiseRunner:
             with self.lock:
                 self.running = False
                 self.cancel.set()
+                self.gate.end()
                 self._phase("巡航异常，已停止："+str(exc))
         finally:
             self.ctx.stop_base(self.target)
