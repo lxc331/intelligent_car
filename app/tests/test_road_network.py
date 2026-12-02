@@ -13,8 +13,8 @@ VENDOR_SAMPLE = Path(r"D:\项目\intelligent_car-main\.work\vendor_src\src\road_
                      r"\config\road_network.yaml")
 
 
-def node(node_id, x, y, to=(), yaw=None, name=None):
-    return RoadNode(node_id, x, y, yaw, tuple(to), name)
+def node(node_id, x, y, to=(), yaw=None, name=None, traffic_light=False, curves=()):
+    return RoadNode(node_id, x, y, yaw, tuple(to), name, traffic_light, tuple(curves))
 
 
 def grid(width=10, height=10, resolution=.1, origin=(0., 0., 0.), occupied=(), unknown=()):
@@ -71,6 +71,39 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(network.ids(), (4,))
         self.assertEqual(network.source_path, path.resolve())
 
+    def test_traffic_light_node_flag_loads_and_round_trips(self):
+        network = load_road_network(self.write(
+            "waypoints:\n"
+            "- id: 4\n"
+            "  pose: [1, 2]\n"
+            "  traffic_light: true\n"
+            "- id: 5\n"
+            "  pose: [2, 2]\n"
+            "  traffic_light: false\n"))
+        self.assertTrue(network.node(4).traffic_light)
+        self.assertFalse(network.node(5).traffic_light)
+        self.assertEqual([item.id for item in network.traffic_light_nodes()], [4])
+        again = parse_road_network(network.text())
+        self.assertTrue(again.node(4).traffic_light)
+        self.assertFalse(again.node(5).traffic_light)
+
+    def test_curve_control_points_load_and_round_trip(self):
+        network = load_road_network(self.write(
+            "waypoints:\n"
+            "- id: 4\n"
+            "  pose: [1, 2]\n"
+            "  to: [5]\n"
+            "  curve_to:\n"
+            "    5: [2, 3]\n"
+            "- id: 5\n"
+            "  pose: [4, 2]\n"
+            "  to: [4]\n"
+            "  curve_to:\n"
+            "    4: [2, 3]\n"))
+        self.assertEqual(network.curve(4, 5), (2., 3.))
+        again = parse_road_network(network.text())
+        self.assertEqual(again.curve(4, 5), (2., 3.))
+
     def test_malformed_documents_are_rejected(self):
         cases = {
             "top level list": "- id: 0\n  pose: [0, 0]\n",
@@ -96,6 +129,14 @@ class ParseTests(unittest.TestCase):
             "unknown target": "waypoints:\n- id: 0\n  pose: [0, 0]\n  to: [7]\n",
             "duplicate id": "waypoints:\n- id: 0\n  pose: [0, 0]\n- id: 0\n  pose: [1, 1]\n",
             "unknown node field": "waypoints:\n- id: 0\n  pose: [0, 0]\n  colour: red\n",
+            "traffic light not bool": "waypoints:\n- id: 0\n  pose: [0, 0]\n"
+                                      "  traffic_light: 1\n",
+            "curve target missing from to": "waypoints:\n- id: 0\n  pose: [0, 0]\n"
+                                            "  curve_to:\n    1: [1, 1]\n"
+                                            "- id: 1\n  pose: [1, 0]\n",
+            "curve control invalid": "waypoints:\n- id: 0\n  pose: [0, 0]\n"
+                                     "  to: [1]\n  curve_to:\n    1: [1]\n"
+                                     "- id: 1\n  pose: [1, 0]\n",
             "empty name": "waypoints:\n- id: 0\n  pose: [0, 0]\n  name: '  '\n",
             "long name": "waypoints:\n- id: 0\n  pose: [0, 0]\n  name: %s\n" % ("名" * 50),
             "duplicate yaml key": "waypoints:\n- id: 0\n  pose: [0, 0]\n  pose: [1, 1]\n",
@@ -203,6 +244,16 @@ class DensePathTests(unittest.TestCase):
         self.assertAlmostEqual(points[-1][0], 1.)
         self.assertEqual(points[1][2], 0.)                   # 行进方向
         self.assertEqual(points.count(points[-1]), 1)
+
+    def test_curved_edge_uses_its_control_point_without_extra_nodes(self):
+        network = RoadNetwork([
+            node(0, 0., 0., (1,), curves=((1, .5, 1.),)),
+            node(1, 1., 0., ()),
+        ])
+        points = network.dense_path((0, 1), step=.05)
+        self.assertGreater(len(points), 2)
+        self.assertTrue(any(point[1] > .2 for point in points))
+        self.assertEqual(network.ids(), (0, 1))
 
     def test_intermediate_heading_and_goal_yaw(self):
         points = self.network().dense_path((0, 1, 2))

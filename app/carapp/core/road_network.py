@@ -7,6 +7,7 @@ The vendor ships the same on-disk shape in ``road_network/config/*.yaml``::
         pose: [0.0, 0.0, 0.0]      # x, y, yaw（yaw 可省略，省略时用行进方向）
         to: [1, 2]                 # 有向邻接，双向需写两次
         name: 仓库                  # 可选地标名
+        traffic_light: true        # 可选：经过此节点前检查红绿灯
 
 So vendor files load unchanged.  Planning differs on purpose: weighted
 Dijkstra over edge metres (shortest distance) instead of fewest hops, and the
@@ -42,10 +43,22 @@ class RoadNode:
     yaw: float = None
     to: tuple = ()
     name: str = None
+    traffic_light: bool = False
+    curves: tuple = ()
+
+    def __post_init__(self):
+        if not isinstance(self.traffic_light, bool):
+            raise ValueError("路网节点红绿灯标记需要布尔值")
 
     @property
     def pose(self):
         return (self.x, self.y, self.yaw)
+
+    def curve_to(self, target):
+        for node_id, x, y in self.curves:
+            if node_id == target:
+                return float(x), float(y)
+        return None
 
 
 class RoadNetwork:
@@ -67,6 +80,9 @@ class RoadNetwork:
     def ids(self):
         return tuple(self.nodes)
 
+    def traffic_light_nodes(self):
+        return tuple(node for node in self.nodes.values() if node.traffic_light)
+
     def node(self, node_id):
         try:
             return self.nodes[node_id]
@@ -85,6 +101,40 @@ class RoadNetwork:
                 other = self.nodes[target]
                 result.append((node.id, target,
                                math.hypot(other.x - node.x, other.y - node.y)))
+        return tuple(result)
+
+    def curve(self, source, target):
+        """Quadratic Bezier control point for a directed edge, or ``None``."""
+        return self.node(source).curve_to(target)
+
+    def edge_points(self, source, target, step=DEFAULT_STEP):
+        """Sampled ``(x, y, yaw)`` points for one directed edge."""
+        step = _step(step)
+        first, second = self.node(source), self.node(target)
+        control = self.curve(source, target)
+        if control is None:
+            distance = math.hypot(second.x - first.x, second.y - first.y)
+            count = max(1, int(math.ceil(distance / step)))
+            yaw = math.atan2(second.y - first.y, second.x - first.x)
+            return tuple((first.x + (second.x - first.x) * i / count,
+                          first.y + (second.y - first.y) * i / count, yaw)
+                         for i in range(count + 1))
+        cx, cy = control
+        rough_points = [(_quadratic(first.x, cx, second.x, i / 20.),
+                         _quadratic(first.y, cy, second.y, i / 20.))
+                        for i in range(21)]
+        rough = sum(math.dist(rough_points[i - 1], rough_points[i])
+                    for i in range(1, len(rough_points)))
+        count = max(2, int(math.ceil(rough / step)))
+        result = []
+        for index in range(count + 1):
+            t = index / count
+            x = _quadratic(first.x, cx, second.x, t)
+            y = _quadratic(first.y, cy, second.y, t)
+            dx = 2. * (1. - t) * (cx - first.x) + 2. * t * (second.x - cx)
+            dy = 2. * (1. - t) * (cy - first.y) + 2. * t * (second.y - cy)
+            yaw = math.atan2(dy, dx) if abs(dx) + abs(dy) > 1e-12 else 0.
+            result.append((x, y, yaw))
         return tuple(result)
 
     def length(self, source, target):
@@ -170,25 +220,16 @@ class RoadNetwork:
         if len(ids) == 1:
             return ((first.x, first.y, 0. if first.yaw is None else first.yaw),)
         points = []
-        for index, node_id in enumerate(ids):
-            node = self.node(node_id)
-            if index == 0:
-                heading = node.yaw
-                if heading is None:
-                    following = self.node(ids[1])
-                    heading = math.atan2(following.y - node.y, following.x - node.x)
-                points.append((node.x, node.y, heading))
-                continue
-            previous = self.node(ids[index - 1])
-            dx, dy = node.x - previous.x, node.y - previous.y
-            distance = math.hypot(dx, dy)
-            heading = math.atan2(dy, dx) if distance else (previous.yaw or 0.)
-            count = max(1, int(math.ceil(distance / step)))
-            for sample in range(1, count + 1):
-                ratio = sample / count
-                points.append((previous.x + dx * ratio, previous.y + dy * ratio, heading))
-            if node.yaw is not None and index == len(ids) - 1:
-                points[-1] = (points[-1][0], points[-1][1], node.yaw)
+        first = self.node(ids[0])
+        first_edge = self.edge_points(ids[0], ids[1], step)
+        heading = first.yaw if first.yaw is not None else first_edge[0][2]
+        points.append((first.x, first.y, heading))
+        for source, target in zip(ids, ids[1:]):
+            samples = self.edge_points(source, target, step)
+            points.extend(samples[1:])
+        last = self.node(ids[-1])
+        if last.yaw is not None:
+            points[-1] = (points[-1][0], points[-1][1], last.yaw)
         return tuple(points)
 
     def check_map(self, grid):
@@ -261,6 +302,13 @@ class RoadNetwork:
             lines.append("    to: [%s]" % ", ".join(str(target) for target in node.to))
             if node.name is not None:
                 lines.append("    name: %s" % node.name)
+            if node.traffic_light:
+                lines.append("    traffic_light: true")
+            if node.curves:
+                lines.append("    curve_to:")
+                for target, cx, cy in node.curves:
+                    lines.append("      %d: [%s, %s]" % (
+                        target, _short(cx), _short(cy)))
         return "\n".join(lines) + "\n"
 
     def save(self, path):
@@ -303,7 +351,8 @@ def parse_road_network(text, source_path=None):
         values = {}
         for key_node, value_node in node.value:
             key = loader.construct_object(key_node, deep=deep)
-            if not isinstance(key, str) or key in values:
+            if (isinstance(key, bool) or not isinstance(key, (str, int))
+                    or key in values):
                 raise ValueError("路网 YAML 含重复或无效字段")
             values[key] = loader.construct_object(value_node, deep=deep)
         return values
@@ -341,7 +390,7 @@ def parse_road_network(text, source_path=None):
 def _parse_node(entry, index):
     if not isinstance(entry, dict):
         raise ValueError("路网第 %d 个节点需要字段映射" % (index + 1))
-    unknown = set(entry) - {"id", "pose", "to", "name"}
+    unknown = set(entry) - {"id", "pose", "to", "name", "traffic_light", "curve_to"}
     if unknown:
         raise ValueError("路网节点含未知字段：" + ", ".join(sorted(unknown)))
     node_id = entry.get("id")
@@ -374,7 +423,24 @@ def _parse_node(entry, index):
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_NAME:
             raise ValueError("节点 %d 的 name 需要 1–%d 个字符" % (node_id, MAX_NAME))
         name = name.strip()
-    return RoadNode(node_id, x, y, yaw, tuple(ordered), name)
+    traffic_light = entry.get("traffic_light", False)
+    if not isinstance(traffic_light, bool):
+        raise ValueError("节点 %d 的 traffic_light 需要 true 或 false" % node_id)
+    raw_curves = entry.get("curve_to", {})
+    if not isinstance(raw_curves, dict):
+        raise ValueError("节点 %d 的 curve_to 需要映射" % node_id)
+    curves = []
+    for raw_target, control in raw_curves.items():
+        if isinstance(raw_target, bool) or not isinstance(raw_target, int):
+            raise ValueError("节点 %d 的曲线目标需要整数 id" % node_id)
+        if raw_target not in ordered:
+            raise ValueError("节点 %d 的曲线目标 %d 不在 to 列表中" % (node_id, raw_target))
+        if (not isinstance(control, (list, tuple)) or len(control) != 2):
+            raise ValueError("节点 %d 的曲线控制点需要 [x, y]" % node_id)
+        curves.append((raw_target, _finite(control[0], "curve x"),
+                       _finite(control[1], "curve y")))
+    return RoadNode(node_id, x, y, yaw, tuple(ordered), name, traffic_light,
+                    tuple(sorted(curves)))
 
 
 def _finite(value, label):
@@ -393,3 +459,8 @@ def _step(step):
 def _short(value):
     text = "%.4f" % value
     return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _quadratic(first, control, second, t):
+    one_minus = 1. - t
+    return one_minus * one_minus * first + 2. * one_minus * t * control + t * t * second

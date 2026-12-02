@@ -12,6 +12,7 @@ from carapp.core.sandbox_project import load_project
 from carapp.config import avoid_settings, sandbox_footprint
 from carapp.core.navigation_avoidance import AvoidancePolicy, AvoidanceSettings
 from carapp.core.sandbox_route import plan_route
+from carapp.core.traffic_checkpoint import checkpoints_for_nodes
 from carapp.ui.sandbox_registration import SandboxRegistration
 from carapp.ui import theme
 
@@ -153,6 +154,14 @@ class SandboxNavigation:
             end=getattr(f,'end_cruise',None)
             if callable(end):end()
             return
+        checkpoint_getter=getattr(f,'traffic_checkpoint_state',None)
+        checkpoint=checkpoint_getter() if callable(checkpoint_getter) else {}
+        if checkpoint.get('blocked'):
+            # 车端红灯暂停与障碍受阻共用 goal_state=paused。检查点停车必须
+            # 保留原路线等待放行，不能交给避障策略误判为堵路后重新规划。
+            self.policy.reset()
+            self._running=True
+            return
         gate=getattr(f,'cruise',None)
         if gate is not None and gate.blocked:
             # 巡航被夹取（以后还有会车）主动暂停：这里的 paused 不是堵车，
@@ -269,9 +278,21 @@ class SandboxNavigation:
                     if self.policy.state=='rerouting':self.policy.rerouted(False,time.monotonic())
                     f._notice('规划期间位置或控制许可变化，请重新开始导航。',True);continue
                 cost=max(253,min(254,int(self._config().get('navigation',{}).get('sandbox_pass_cost',254))))
+                checkpoints=checkpoints_for_nodes(self.project.network,route.nodes)
+                checkpoint_active=False
+                if checkpoints:
+                    try:
+                        checkpoint_active=f.start_traffic_checkpoint(checkpoints)
+                    except Exception as exc:
+                        if self.policy.state=='rerouting':self.policy.rerouted(False,time.monotonic())
+                        f._notice('红绿灯检查点识别无法启动，已取消发车：%s'%exc,True)
+                        continue
                 accepted=f.session.submit('follow_path',route.points,project_id=self.project.metadata['id'],pass_cost=cost,
                     verify_path=bool(self._config().get('navigation',{}).get('sandbox_verify_path',False)))
                 if accepted:
+                    if not checkpoint_active:
+                        stopper=getattr(f,'stop_traffic_checkpoint',None)
+                        if callable(stopper):stopper()
                     self._running=True
                     begin=getattr(f,'begin_cruise',None)
                     if callable(begin):begin()
@@ -280,6 +301,9 @@ class SandboxNavigation:
                     # 现场会以为没开始而反复点击或停止。
                     f._notice('路径已下发（%.2f m / %d 点），车辆开始沿路网行驶；点“■ 停止导航”可随时停车。'%(route.length,len(route.points)))
                 else:
+                    if checkpoint_active:
+                        stopper=getattr(f,'stop_traffic_checkpoint',None)
+                        if callable(stopper):stopper()
                     if self.policy.state=='rerouting':self.policy.rerouted(False,time.monotonic())
                     f._notice('路径未提交，请等待停车/服务操作完成后重试。',True)
 

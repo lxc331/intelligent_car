@@ -97,6 +97,24 @@ class AppContext:
         control = getattr(self.app, "traffic_light", None)
         return control.snapshot() if control else dict(enabled=False, blocked=False, reason="未开启")
 
+    def signal_receiver(self):
+        """One UDP receiver shared by the broadcast page and sandbox checkpoints."""
+        receiver = getattr(self.app, "_signal_receiver", None)
+        if receiver is not None:
+            return receiver
+        from carapp.core.signal_receiver import DEFAULT_PORT, SignalReceiver
+        settings = self.cfg.get("signal") or {}
+        try:
+            port = int(settings.get("port", DEFAULT_PORT))
+            timeout = float(settings.get("timeout", 3.))
+        except (TypeError, ValueError, OverflowError):
+            port, timeout = DEFAULT_PORT, 3.
+        if not 1 <= port <= 65535 or not math.isfinite(timeout) or timeout <= 0.:
+            port, timeout = DEFAULT_PORT, 3.
+        receiver = SignalReceiver(port, timeout=timeout)
+        self.app._signal_receiver = receiver
+        return receiver
+
     # ---- 控制目标：指令必须落到某台车的会话实例上 ----
     @property
     def active_vehicle_id(self):

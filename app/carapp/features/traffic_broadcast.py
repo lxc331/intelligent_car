@@ -6,7 +6,7 @@
 """
 import tkinter as tk
 
-from carapp.core.signal_receiver import DEFAULT_PORT, SignalReceiver
+from carapp.core.signal_receiver import DEFAULT_PORT, SignalReceiver, lamp_state
 from carapp.features.base import Feature
 from carapp.ui import theme
 
@@ -15,16 +15,6 @@ LAMP_COLORS = {"red": theme.ERR, "yellow": theme.WARN, "green": theme.OK}
 LAMP_CAPTIONS = {"red": "红", "yellow": "黄", "green": "绿"}
 LAMP_NAMES = {"red": "红灯", "yellow": "黄灯", "green": "绿灯"}
 OFF_COLOR = "#3a3a3a"
-ALIASES = {"red": "red", "r": "red", "红灯": "red",
-           "yellow": "yellow", "amber": "yellow", "y": "yellow", "黄灯": "yellow",
-           "green": "green", "g": "green", "绿灯": "green"}
-
-
-def lamp_state(value):
-    """广播里的灯色字段转成 red/yellow/green；无法识别时返回空串。"""
-    return ALIASES.get(str(value or "").strip().lower(), "")
-
-
 class TrafficBroadcastFeature(Feature):
     key = "signal"
     title = "广播灯态"
@@ -61,8 +51,8 @@ class TrafficBroadcastFeature(Feature):
                                anchor="w", justify="left", font=theme.FONT_SMALL,
                                padx=12, pady=8)
         self.detail.pack(fill="x")
-        tk.Label(parent, text="只读展示：路侧广播只用于观察灯态，不参与停车判定，"
-                              "也不会改变任何底盘或舵机指令。",
+        tk.Label(parent, text="本页只读展示；沙盘导航检查点会读取同一份广播，"
+                              "用于红灯/黄灯停车和绿灯放行。",
                  bg=theme.BG, fg=theme.TEXT_DIM, anchor="w",
                  font=theme.FONT_SMALL).pack(fill="x", padx=12, pady=(0, 4))
         self._layout()
@@ -110,6 +100,9 @@ class TrafficBroadcastFeature(Feature):
 
     # ---------- 监听 ----------
     def _make_receiver(self):
+        shared = getattr(self.ctx, "signal_receiver", None)
+        if callable(shared):
+            return shared()
         settings = self.ctx.cfg.get("signal") or {}
         port, timeout = settings.get("port", DEFAULT_PORT), settings.get("timeout", 3.0)
         try:

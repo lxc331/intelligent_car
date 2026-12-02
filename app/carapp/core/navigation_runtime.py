@@ -279,6 +279,27 @@ class NavigationRuntime(RoadRuntime):
             reasons.append('navigator')
         return reasons
 
+    def _drive_blockers(self, now):
+        """Concrete reasons the leased goal is not currently allowed to drive."""
+        reasons = []
+        if self.goal_epoch <= self.revoked_epoch:
+            reasons.append('goal_epoch')
+        if not self.lease.get('allow'):
+            reasons.append('lease_disallow')
+        if int(self.lease.get('epoch', -1)) != self.goal_epoch:
+            reasons.append('lease_epoch')
+        if now > self.lease.get('expires', 0.):
+            reasons.append('lease_expired')
+        for reason in self._ready_reasons():
+            if reason not in reasons:
+                reasons.append(reason)
+        return reasons
+
+    def _drive_failure_detail(self, now):
+        reasons = self._drive_blockers(now)
+        suffix = "（%s）" % "、".join(reasons) if reasons else ""
+        return "控制租约、定位或传感器失效%s，导航已停止；需重新点击开始" % suffix
+
     def _corridor_distance(self):
         """Return ``(measured, distance)`` for the corridor in front of the car.
 
@@ -427,8 +448,15 @@ class NavigationRuntime(RoadRuntime):
     def _resume_motion(self, now):
         if not getattr(self, '_traffic_paused', False):
             return
-        if getattr(self, 'quitting', False) or not self._lease_grants_goal(now) or not self._ready():
-            self._revoke('等待期间控制租约、定位或传感器失效，已取消导航')
+        if getattr(self, 'quitting', False) or not self._lease_grants_goal(now):
+            self._revoke('等待期间' + self._drive_failure_detail(now))
+            return
+        if not self._ready():
+            # The car is already safely paused. A transient scan/pose/odom gap
+            # must not discard the retained goal; keep zero velocity and retry
+            # when the sensor health recovers.
+            self._zero()
+            self.detail = '导航保持暂停：定位或传感器暂不可用，恢复后自动继续'
             return
         if self._traffic_holds():
             return
@@ -474,17 +502,23 @@ class NavigationRuntime(RoadRuntime):
         from geometry_msgs.msg import Twist
         now = time.monotonic()
         if self.goal_state in ('accepted','navigating','paused') and self._traffic_holds():
-            if self._lease_grants_goal(now) and self._ready():
+            if not self._lease_grants_goal(now):
+                self._revoke(self._drive_failure_detail(now))
+            elif self._ready():
                 self._pause_for_traffic()
             else:
-                self._revoke('控制租约、定位或传感器失效，导航已停止；需重新点击开始')
+                # Traffic already requires a stop. Preserve the goal while the
+                # sensor is temporarily stale, then resume the normal red-light
+                # state machine once readiness returns.
+                self._zero()
+                self.detail = '红绿灯等待中：定位或传感器暂不可用，恢复后自动继续'
             return
         allowed = (self.goal_state == 'navigating' and self.goal_handle and
                    self.goal_epoch > self.revoked_epoch and self.lease.get('allow') and
                    int(self.lease.get('epoch',-1)) == self.goal_epoch and
                    now <= self.lease.get('expires',0.) and self._ready())
         if self.goal_state == 'navigating' and not allowed:
-            self._revoke('控制租约、定位或传感器失效，导航已停止；需重新点击开始')
+            self._revoke(self._drive_failure_detail(now))
         if allowed and self.command is not None and now - self.command_at < .35:
             command = self.command
             limit = self.lease.get('traffic_speed_limit') if self.lease.get('traffic_enabled') else None

@@ -1,8 +1,10 @@
 """路线规划方式下拉与打点提交链路（复用导航页的离线装配）。"""
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from carapp.core.road_network import RoadNetwork, RoadNode
+from carapp.core.traffic_checkpoint import TrafficCheckpoint
 from carapp.features.navigation import HINT_DOTS, HINT_STROKE
 # 只借装配，不把父类 TestCase 引进本模块，否则 unittest 会把它的方法也收进来。
 from tests import test_navigation_feature as base
@@ -89,6 +91,45 @@ class RouteStyleTests(unittest.TestCase):
         self.assertEqual(labels, (45, 46, 47))
         self.assertEqual(len(self.feature.dot_chain), 0, "提交成功后清空链")
 
+    def test_checkpoint_flags_come_from_edited_network_nodes(self):
+        self.dots((.1, .2), (.6, .2))
+        nodes = {
+            45: types.SimpleNamespace(id=45, x=.1, y=.2, traffic_light=False),
+            46: types.SimpleNamespace(id=46, x=.6, y=.2, traffic_light=True),
+        }
+        self.feature.network = types.SimpleNamespace(node=lambda node_id: nodes[node_id])
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.finish_dots())
+        self.assertEqual(self.feature.route_checkpoints,
+                         (TrafficCheckpoint(46, .6, .2),))
+
+    def test_traffic_checkpoint_control_lives_in_network_editor(self):
+        texts = [widget.cget("text") for widget in self.feature.edit_bar.winfo_children()
+                 if widget.winfo_class() == "Button"]
+        self.assertIn("红绿灯检查点（设/取消）", texts)
+        self.assertFalse(hasattr(self.feature, "dot_traffic"))
+        self.feature.editor = types.SimpleNamespace(
+            toggle_traffic_light=lambda node_id: (True, ""),
+            traffic_light=lambda node_id: True)
+        self.feature._edit_selected = 46
+        with patch.object(self.feature, "_refresh_edit_overlay") as refresh:
+            self.feature.toggle_edit_traffic_light()
+        refresh.assert_called_once_with()
+        self.assertIn("已设为红绿灯", self.feature._status_text)
+
+    def test_network_editor_curve_mode_uses_curved_connection(self):
+        editor = types.SimpleNamespace(
+            node_near=lambda x, y: 46,
+            connect_curve=Mock(return_value=(True, "已添加右弯曲线")),
+            connect=Mock(return_value=(True, "straight")))
+        self.feature._edit_selected = 45
+        self.feature.edit_curve.set("右弯")
+        with patch.object(self.feature, "_ensure_editor", return_value=editor), \
+                patch.object(self.feature, "_refresh_edit_overlay"):
+            self.feature._network_click(.5, .5)
+        editor.connect_curve.assert_called_once_with(45, 46, -1)
+        editor.connect.assert_not_called()
+
     def test_dotted_route_is_straight_segments_with_segment_headings(self):
         self.dots((.1, .2), (.6, .2), (.6, .7))
         with patch("carapp.features.navigation.valid_target", return_value=True):
@@ -101,6 +142,75 @@ class RouteStyleTests(unittest.TestCase):
         self.assertTrue(all(abs(point[2]) < 1e-9 for point in path
                             if point[1] == .2 and point[0] < .6))
         self.assertTrue(any(abs(point[2] - 1.5708) < .01 for point in path))
+
+    def test_dotted_route_follows_a_direct_curved_network_edge(self):
+        self.dots((.1, .2), (.6, .2))
+        self.feature.network = RoadNetwork([
+            RoadNode(45, .1, .2, to=(46,), curves=((46, .35, .55),)),
+            RoadNode(46, .6, .2),
+        ])
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.finish_dots())
+        self.assertTrue(any(point[1] > .3 for point in self.feature.fitted_path))
+        self.assertEqual(self.feature.drawn_line, ((.1, .2), (.6, .2)))
+
+    def test_checkpoint_initialization_failure_cancels_before_follow_path(self):
+        self.feature.route_kind = "dots"
+        self.feature.fitted_path = ((.1, .2, 0.), (.6, .2, 0.))
+        self.feature.route_checkpoints = (TrafficCheckpoint(46, .6, .2),)
+        self.feature.sandbox.project = types.SimpleNamespace(metadata={"id": "project"})
+        with patch("carapp.features.navigation.checked_path", side_effect=lambda points: points), \
+                patch.object(self.feature, "ready_blockers", return_value=[]), \
+                patch.object(self.feature, "_busy", return_value=False), \
+                patch.object(self.feature, "_launch_points",
+                             return_value=(self.feature.fitted_path, "")), \
+                patch.object(self.feature._task(), "start_traffic_checkpoint",
+                             side_effect=ValueError("识别模型缺失")):
+            self.assertFalse(self.feature.launch_route())
+        self.assertFalse(self.session.calls)
+        self.assertIn("已取消发车", self.feature._status_text)
+
+    def test_checkpoint_is_armed_before_follow_path_and_cruise(self):
+        events = []
+        self.feature.route_kind = "dots"
+        self.feature.fitted_path = ((.1, .2, 0.), (.6, .2, 0.))
+        self.feature.route_checkpoints = (TrafficCheckpoint(46, .6, .2),)
+        self.feature.sandbox.project = types.SimpleNamespace(metadata={"id": "project"})
+        with patch("carapp.features.navigation.checked_path", side_effect=lambda points: points), \
+                patch.object(self.feature, "ready_blockers", return_value=[]), \
+                patch.object(self.feature, "_busy", return_value=False), \
+                patch.object(self.feature, "_launch_points",
+                             return_value=(self.feature.fitted_path, "")), \
+                patch.object(self.feature._task(), "start_traffic_checkpoint",
+                             side_effect=lambda checkpoints: events.append("checkpoint") or True), \
+                patch.object(self.session, "submit",
+                             side_effect=lambda *args, **kwargs: events.append("submit") or True), \
+                patch.object(self.feature._task(), "begin_cruise",
+                             side_effect=lambda: events.append("cruise")):
+            self.assertTrue(self.feature.launch_route())
+        self.assertEqual(events, ["checkpoint", "submit", "cruise"])
+
+    def test_stroke_route_never_arms_a_traffic_checkpoint(self):
+        events = []
+        self.feature.route_kind = "stroke"
+        self.feature.fitted_path = ((.1, .2, 0.), (.6, .2, 0.))
+        self.feature.route_checkpoints = (TrafficCheckpoint(46, .6, .2),)
+        self.feature.sandbox.project = types.SimpleNamespace(metadata={"id": "project"})
+        with patch("carapp.features.navigation.checked_path", side_effect=lambda points: points), \
+                patch.object(self.feature, "ready_blockers", return_value=[]), \
+                patch.object(self.feature, "_busy", return_value=False), \
+                patch.object(self.feature, "_launch_points",
+                             return_value=(self.feature.fitted_path, "")), \
+                patch.object(self.feature._task(), "start_traffic_checkpoint",
+                             side_effect=lambda checkpoints: events.append("checkpoint")), \
+                patch.object(self.feature._task(), "stop_traffic_checkpoint",
+                             side_effect=lambda **kwargs: events.append("stop")), \
+                patch.object(self.session, "submit",
+                             side_effect=lambda *args, **kwargs: events.append("submit") or True), \
+                patch.object(self.feature._task(), "begin_cruise",
+                             side_effect=lambda: events.append("cruise")):
+            self.assertTrue(self.feature.launch_route())
+        self.assertEqual(events, ["submit", "stop", "cruise"])
 
     def test_finish_with_fewer_than_two_points_is_refused(self):
         self.dots((.1, .2))

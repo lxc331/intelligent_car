@@ -86,6 +86,23 @@ class SandboxTests(unittest.TestCase):
             project.path.write_text(json.dumps(meta),encoding='utf8')
             with self.assertRaises(ValueError):load_project(project.path)
 
+    def test_route_planner_follows_curve_control_point(self):
+        from carapp.core.road_network import RoadNetwork, RoadNode
+
+        grid = {"width": 50, "height": 50, "resolution": .05,
+                "origin": (0., 0., 0.), "data": [0] * 2500}
+        network = RoadNetwork([
+            RoadNode(0, .5, .5, to=(1,), curves=((1, 1., 1.2),)),
+            RoadNode(1, 1.5, .5),
+        ])
+        project = types.SimpleNamespace(
+            network=network, keepout=types.SimpleNamespace(grid=grid),
+            localization=types.SimpleNamespace(grid=grid),
+            metadata={"footprint": (.2, .1, .09), "narrow_enabled": True,
+                      "narrow_nodes": [], "edge_widths": {"0:1": .5, "1:0": .5}})
+        route = plan_route(project, (.5, .5, 0.), 1)
+        self.assertTrue(any(point[1] > .65 for point in route.points))
+
     def _blocked_feature(self):
         import json
         from carapp.config import DEFAULTS
@@ -185,6 +202,33 @@ class SandboxTests(unittest.TestCase):
             box.on_status(blocked)
         self.assertEqual(stops, [True])
 
+    def test_traffic_checkpoint_pause_is_not_treated_as_an_obstacle(self):
+        import time as _time
+        from carapp.features.sandbox_navigation import SandboxNavigation
+
+        feature, notices, stops = self._blocked_feature()
+        feature.traffic_checkpoint_state = lambda: dict(
+            blocked=True, observing=True, reason='红绿灯检查点：红灯，停车')
+        box = SandboxNavigation(feature)
+        box.project = types.SimpleNamespace(network=None, metadata={'id': 'x'}, path=Path('offline'))
+        box.route = types.SimpleNamespace(edges=((0, 1),), nodes=(0, 1),
+                                          points=((0., 0., 0.), (.1, 0., 0.)), length=.1)
+        box._running = True
+        clock = [0.]
+        with patch('carapp.features.sandbox_navigation.time.monotonic',
+                   side_effect=lambda: clock[0]), \
+                patch('carapp.features.sandbox_navigation.plan_route',
+                      side_effect=AssertionError('红灯等待不得触发绕行')):
+            paused = dict(goal_state='paused', avoid=dict(blocked=True, distance=.2))
+            box.on_status(paused)
+            clock[0] = 3.
+            box.on_status(paused)
+            box.on_background_tick()
+        self.assertEqual(box.policy.state, 'idle')
+        self.assertTrue(box._running)
+        self.assertEqual(stops, [])
+        self.assertFalse(any('绕行' in text for text in notices))
+
     def test_clear_corridor_restarts_the_route_after_a_blocked_abort(self):
         """The car can drop its goal on an abort; once clear it needs a new one."""
         import time as _time
@@ -273,6 +317,30 @@ class SandboxTests(unittest.TestCase):
         box.on_background_tick()
         self.assertEqual(calls, [])
         self.assertTrue(any('掉头' in text for text in notices))
+
+    def test_planned_route_arms_checkpoints_from_marked_network_nodes(self):
+        from carapp.core.traffic_checkpoint import TrafficCheckpoint
+        from carapp.features.sandbox_navigation import SandboxNavigation
+
+        feature, notices, stops = self._blocked_feature()
+        feature.session = types.SimpleNamespace(submit=Mock(return_value=True))
+        feature.start_traffic_checkpoint = Mock(return_value=True)
+        nodes = {
+            10: types.SimpleNamespace(id=10, x=0., y=0., traffic_light=False),
+            11: types.SimpleNamespace(id=11, x=.1, y=0., traffic_light=True),
+        }
+        box = SandboxNavigation(feature)
+        box.project = types.SimpleNamespace(
+            network=types.SimpleNamespace(node=lambda node_id: nodes[node_id]),
+            metadata={'id': 'x'}, path=Path('offline'))
+        route = types.SimpleNamespace(
+            points=((0., 0., 0.), (.1, 0., 0.)), nodes=(10, 11), length=.1)
+        box.events.put((box.epoch, 'route', (route, (0., 0., 0.), box._plan_seq), None))
+        box._launch = True
+        box.on_background_tick()
+        feature.start_traffic_checkpoint.assert_called_once_with(
+            (TrafficCheckpoint(11, .1, 0.),))
+        self.assertEqual(stops, [])
 
     def test_plan_notices_stay_on_the_page_thread(self):
         """The road planner runs in a worker thread; only the page thread may

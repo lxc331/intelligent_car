@@ -16,6 +16,8 @@ FOOTPRINT = (.20, .10, .09)  # (front, rear, half) — 0.30 x 0.18 m carriage
 BLOCKED = 100  # keep-out grid: 0 free, 100 obstacle, 255 unknown
 MIN_NODE_CLEARANCE = 0.0
 LONGEST_EDGE = 2.0
+CURVE_STEP = .18
+CURVE_BEND = .28
 
 
 def _grid_origin(grid):
@@ -83,8 +85,13 @@ class NetworkEditor:
         self.clearance = _Clearance(self.grid)
         self.footprint = tuple(footprint or project.metadata.get("footprint") or FOOTPRINT)
         self.nodes = {node.id: (float(node.x), float(node.y)) for node in project.network}
+        self.traffic_lights = {node.id for node in project.network if node.traffic_light}
         self.edges = {_edge_key(source, target)
                       for source, target, _metres in project.network.edges()}
+        self.curves = {}
+        for source in project.network:
+            for target, cx, cy in source.curves:
+                self.curves[_edge_key(source.id, target)] = (cx, cy)
         self.next_id = max(self.nodes) + 1 if self.nodes else 0
         self.widths = {_edge_key(int(key.split(":")[0]), int(key.split(":")[1])): float(width)
                        for key, width in (project.metadata.get("edge_widths") or {}).items()}
@@ -121,7 +128,9 @@ class NetworkEditor:
         the window can reload the project to get the old graph back.
         """
         self.nodes.clear()
+        self.traffic_lights.clear()
         self.edges.clear()
+        self.curves.clear()
         self.widths.clear()
         self.next_id = 0
         return "网络已清空；从现在开始放节点连线。"
@@ -141,14 +150,37 @@ class NetworkEditor:
         if node_id not in self.nodes:
             return "没有这个节点"
         self.nodes.pop(node_id)
+        self.traffic_lights.discard(node_id)
         self.edges = {edge for edge in self.edges if node_id not in edge}
+        self.curves = {edge: control for edge, control in self.curves.items()
+                       if node_id not in edge}
         return ""
+
+    def traffic_light(self, node_id):
+        return node_id in self.traffic_lights
+
+    def set_traffic_light(self, node_id, enabled):
+        if node_id not in self.nodes:
+            return "没有这个节点"
+        if enabled:
+            self.traffic_lights.add(node_id)
+        else:
+            self.traffic_lights.discard(node_id)
+        return ""
+
+    def toggle_traffic_light(self, node_id):
+        if node_id not in self.nodes:
+            return None, "没有这个节点"
+        enabled = node_id not in self.traffic_lights
+        self.set_traffic_light(node_id, enabled)
+        return enabled, ""
 
     def remove_edge(self, left, right):
         key = _edge_key(left, right)
         if key not in self.edges:
             return "这两个节点之间没有连线"
         self.edges.discard(key)
+        self.curves.pop(key, None)
         return ""
 
     def connect(self, left, right):
@@ -180,6 +212,44 @@ class NetworkEditor:
         self.widths[key] = width
         return True, "已连边 %d–%d，最窄 %.2f m。" % (left, right, width)
 
+    def connect_curve(self, left, right, bend=1):
+        """Connect two nodes with a smooth planar curve split into short edges."""
+        if bend not in (-1, 1):
+            return False, "曲线方向无效"
+        if left == right or left not in self.nodes or right not in self.nodes:
+            return False, "曲线端点不存在或重复"
+        key = _edge_key(left, right)
+        if key in self.edges:
+            return False, "这两个节点已经连过"
+        ax, ay = self.nodes[left]
+        bx, by = self.nodes[right]
+        dx, dy = bx - ax, by - ay
+        length = math.hypot(dx, dy)
+        if length > LONGEST_EDGE:
+            return False, "单段 %.1f m 太长，请在中间补一个节点" % length
+        if length < .06:
+            return False, "两点太近，无法生成平滑曲线"
+        nx, ny = -dy / length, dx / length
+        mx, my = (ax + bx) / 2., (ay + by) / 2.
+        cx, cy = mx + nx * bend * length * CURVE_BEND, my + ny * bend * length * CURVE_BEND
+        segments = max(3, min(30, int(math.ceil(length / CURVE_STEP))))
+        width = None
+        for index in range(segments + 1):
+            t = index / float(segments)
+            one_minus = 1. - t
+            x = one_minus * one_minus * ax + 2 * one_minus * t * cx + t * t * bx
+            y = one_minus * one_minus * ay + 2 * one_minus * t * cy + t * t * by
+            clear = self.clearance.at(x, y)
+            if clear < 0:
+                return False, "曲线落在未知区域或地图外"
+            width = 2 * clear if width is None else min(width, 2 * clear)
+        self.edges.add(key)
+        self.curves[key] = (cx, cy)
+        self.widths[key] = width
+        direction = "左弯" if bend > 0 else "右弯"
+        return True, "已添加%s曲线 %d–%d，最窄 %.2f m。" % (
+            direction, left, right, width)
+
     # -- output -----------------------------------------------------------------
     def network(self):
         links = {node_id: set() for node_id in self.nodes}
@@ -187,7 +257,12 @@ class NetworkEditor:
             links[left].add(right)
             links[right].add(left)
         return RoadNetwork([RoadNode(node_id, x, y, to=tuple(sorted(links[node_id])),
-                                     name="路口%d" % node_id)
+                                     name="路口%d" % node_id,
+                                     traffic_light=node_id in self.traffic_lights,
+                                     curves=tuple(
+                                         (target,) + self.curves[_edge_key(node_id, target)]
+                                         for target in sorted(links[node_id])
+                                         if _edge_key(node_id, target) in self.curves))
                             for node_id, (x, y) in sorted(self.nodes.items())])
 
     def edge_widths(self):

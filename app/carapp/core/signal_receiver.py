@@ -10,12 +10,45 @@
 报文继续被当成新会话的状态。
 """
 import json
+import math
 import socket
 import threading
 import time
 
 DEFAULT_PORT = 8765
 RECV_TIMEOUT = .4
+ALIASES = {"red": "red", "r": "red", "红灯": "red",
+           "yellow": "yellow", "amber": "yellow", "y": "yellow", "黄灯": "yellow",
+           "green": "green", "g": "green", "绿灯": "green"}
+
+
+def lamp_state(value):
+    """Broadcast colour field to red/yellow/green; unknown values return ''."""
+    return ALIASES.get(str(value or "").strip().lower(), "")
+
+
+def travel_axis(yaw):
+    """Map a world heading to the sandbox broadcast's horizontal/vertical axis.
+
+    Map coordinates use positive y above the x-axis and negative y below it.
+    First/third quadrants use horizontal traffic; second/fourth use vertical.
+    Multi-turn headings are normalized to the equivalent signed angle.
+    """
+    try:
+        value = float(yaw)
+    except (TypeError, ValueError, OverflowError):
+        return "h"
+    if not math.isfinite(value):
+        return "h"
+    angle = math.atan2(math.sin(value), math.cos(value))
+    half_pi = math.pi / 2.
+    if abs(angle) < 1e-9 or abs(abs(angle) - math.pi) < 1e-9:
+        return "h"
+    if abs(abs(angle) - half_pi) < 1e-9:
+        return "v"
+    if angle >= 0.:
+        return "h" if angle < half_pi else "v"
+    return "v" if angle >= -half_pi else "h"
 
 
 class SignalReceiver:
@@ -51,7 +84,12 @@ class SignalReceiver:
         sock = None
         try:
             sock = self.socket_factory(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
             sock.settimeout(RECV_TIMEOUT)
             sock.bind((self.bind_addr, self.port))
         except (OSError, OverflowError) as exc:
@@ -106,31 +144,49 @@ class SignalReceiver:
         return message
 
     def _loop(self, sock):
-        while not self._stop.is_set():
-            try:
-                data, peer = sock.recvfrom(4096)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            message = self._parse(data)
-            if message is None:
-                with self._lock:
-                    self.bad_packets += 1
-                continue
-            with self._lock:
-                self.state = message
-                self.peer = peer[0]
-                self.last_rx = self.clock()
-                self.seq = message.get('seq', 0)
-                self.packets += 1
-                snapshot = self._snapshot_locked()
-            if self.on_update is not None:
+        error = None
+        try:
+            while not self._stop.is_set():
                 try:
-                    # 纯数据回调：异常不能打断收包线程。
-                    self.on_update(snapshot)
-                except Exception:
-                    pass
+                    data, peer = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except ConnectionResetError:
+                    # Windows can surface an ICMP unreachable as a reset on a
+                    # later UDP recv; the long-lived listener must survive it.
+                    continue
+                except OSError as exc:
+                    if not self._stop.is_set():
+                        error = "UDP 接收线程退出：%s" % exc
+                    break
+                message = self._parse(data)
+                if message is None:
+                    with self._lock:
+                        self.bad_packets += 1
+                    continue
+                with self._lock:
+                    self.state = message
+                    self.peer = peer[0]
+                    self.last_rx = self.clock()
+                    self.seq = message.get('seq', 0)
+                    self.packets += 1
+                    snapshot = self._snapshot_locked()
+                if self.on_update is not None:
+                    try:
+                        # 纯数据回调：异常不能打断收包线程。
+                        self.on_update(snapshot)
+                    except Exception:
+                        pass
+        finally:
+            if error is not None:
+                with self._lock:
+                    self.last_error = error
+            try:
+                sock.close()
+            except OSError:
+                pass
+            if self._sock is sock:
+                self._sock = None
 
     # ---------- 对外 ----------
     @property

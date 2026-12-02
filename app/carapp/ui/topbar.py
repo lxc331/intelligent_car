@@ -168,6 +168,13 @@ class TopBar(tk.Frame):
             relief="flat", activebackground=theme.BORDER, font=theme.FONT_SMALL, padx=8)
         self.btn_traffic_light.pack(side="right", padx=2)
 
+        self.btn_native_vision = tk.Button(
+            right, text="小车原生态识别+跟踪功能：读取中",
+            command=getattr(app, "toggle_native_vision", lambda: None),
+            bg=theme.PANEL_2, fg=theme.TEXT_DIM, relief="flat",
+            activebackground=theme.BORDER, font=theme.FONT_SMALL, padx=8)
+        self.btn_native_vision.pack(side="right", padx=2)
+
         self.lbl_conn = _chip(right, "ROS 连接")
         self.lbl_node = _chip(right, "节点数")
         self.lbl_batt = _chip(right, "电池")
@@ -200,6 +207,30 @@ class TopBar(tk.Frame):
         width = max(0, int(getattr(self.app, "camera_width", 0) or 0))
         self.btn_cam_size.config(text="分辨率：%s" % (width or "原始"),
                                  fg=theme.ACCENT if width else theme.TEXT_DIM)
+
+    def update_native_vision_button(self):
+        """Reflect the verified car-side process state, never a guessed toggle."""
+        getter = getattr(self.app, "native_vision_state", None)
+        state = getter() if callable(getter) else {
+            "known": False, "running": False, "busy": False, "error": "不可用"}
+        busy = bool(state.get("busy"))
+        known = bool(state.get("known"))
+        running = bool(state.get("running"))
+        error = str(state.get("error") or "")
+        if busy:
+            text, color = "小车原生态识别+跟踪功能：切换中…", theme.WARN
+        elif running:
+            text, color = "小车原生态识别+跟踪功能：开启", theme.OK
+        elif known:
+            text, color = "小车原生态识别+跟踪功能：关闭", theme.TEXT_DIM
+        else:
+            text, color = "小车原生态识别+跟踪功能：状态未知", theme.WARN
+        self.btn_native_vision.config(
+            text=text, fg=color,
+            relief="sunken" if running and known else "flat",
+            state="disabled" if busy else "normal")
+        if error and not busy:
+            self.btn_native_vision.config(text="小车原生态识别+跟踪功能：异常")
 
     def _choose_camera_width(self):
         """弹出分辨率菜单；选择后对所有车同时生效。"""
@@ -457,6 +488,7 @@ class TopBar(tk.Frame):
             text="红绿灯功能：" + (traffic.get("reason", "等待画面") if enabled else "关闭"),
             fg=theme.WARN if enabled and (blocked or traffic.get("speed_limit") is not None) else theme.OK if enabled else theme.TEXT_DIM,
             relief="sunken" if enabled else "flat")
+        self.update_native_vision_button()
         navigation = st.get("navigation_running", False)
         self.lbl_navigation.config(text="红绿灯暂停" if navigation and enabled and blocked else "前往目标中" if navigation else "未行驶",
                                    fg=theme.WARN if navigation and enabled and blocked else theme.OK if navigation else theme.TEXT_DIM)

@@ -21,6 +21,7 @@ from carapp.ui.navigation_map import NavigationMapPanel
 
 TICK_MS = 120
 HINT = ("左键点空处＝新增节点；点一个节点＝选中（黄圈），再点另一个＝连边，点自己＝取消。"
+        "连边方式可选直线、左弯或右弯；曲线只作为边的平滑形状，不新增节点。"
         "右键拖动平移，滚轮缩放。节点到障碍最短距离为 0 m、彼此 ≥8 cm、"
         "单段 ≤2.0 m；连线不得穿过未知区域或地图外。")
 
@@ -44,8 +45,16 @@ class RoadEditorWindow(tk.Toplevel):
                                    anchor="w", font=theme.FONT_SMALL)
         self.path_label.pack(side="left", fill="x", expand=True, padx=6)
         self._button(bar, "打开工程…", self.ask_open)
+        tk.Label(bar, text="连边", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                 font=theme.FONT_SMALL).pack(side="left", padx=(6, 2))
+        self.curve_mode = tk.StringVar(value="直线")
+        self.curve_menu = tk.OptionMenu(bar, self.curve_mode, "直线", "左弯", "右弯")
+        self.curve_menu.config(bg=theme.PANEL_2, fg=theme.TEXT, highlightthickness=0,
+                               font=theme.FONT_SMALL, anchor="w", width=6)
+        self.curve_menu.pack(side="left", padx=(0, 4))
         self._button(bar, "清空网络", self.clear_network, theme.WARN)
         self._button(bar, "保存路网", self.save, theme.OK)
+        self._button(bar, "红绿灯检查点（设/取消）", self.toggle_traffic_light)
         self._button(bar, "删除选中节点", self.delete_node)
         self._button(bar, "撤销上一条边", self.undo_edge)
         self._button(bar, "取消选中", self.clear_selection)
@@ -99,8 +108,9 @@ class RoadEditorWindow(tk.Toplevel):
         self.map_panel.set_plan([])
         self.map_panel.set_selection(None)
         self.path_label.config(text=str(project.path))
-        self._status("已载入 %s：%d 节点 / %d 边。%s" % (
-            project.path.parent.name, len(editor.nodes), len(editor.edges), HINT))
+        self._status("已载入 %s：%d 节点 / %d 边，红绿灯节点 %d 个。%s" % (
+            project.path.parent.name, len(editor.nodes), len(editor.edges),
+            len(editor.traffic_lights), HINT))
         return True
 
     # -- editing -----------------------------------------------------------------
@@ -130,7 +140,13 @@ class RoadEditorWindow(tk.Toplevel):
             self.selected = None
             self._refresh()
             return self._status("已取消选中。")
-        ok, message = self.editor.connect(self.selected, node)
+        mode = self.curve_mode.get()
+        if mode == "左弯":
+            ok, message = self.editor.connect_curve(self.selected, node, 1)
+        elif mode == "右弯":
+            ok, message = self.editor.connect_curve(self.selected, node, -1)
+        else:
+            ok, message = self.editor.connect(self.selected, node)
         if not ok:
             self._refresh()
             return self._status("连线失败：" + message, True)
@@ -177,6 +193,17 @@ class RoadEditorWindow(tk.Toplevel):
         self.selected = None
         self._refresh()
         return self._status("已删除节点 %d 和它相连的边；改动还没保存。" % node)
+
+    def toggle_traffic_light(self):
+        if self.editor is None or self.selected is None:
+            return self._status("先点一个节点把它选中，再设置红绿灯检查点。", True)
+        node = self.selected
+        enabled, error = self.editor.toggle_traffic_light(node)
+        if error:
+            return self._status(error, True)
+        self._refresh()
+        return self._status("节点 %d %s红绿灯检查点；改动还没保存。" % (
+            node, "已设为" if enabled else "已取消"))
 
     def undo_edge(self):
         if self.editor is None or not self.editor.edges:

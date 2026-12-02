@@ -1,6 +1,6 @@
 {
   "car": {
-    "host": "192.168.149.1",
+    "host": "192.168.167.136",
     "http_port": 8080,
     "ws_port": 9090,
     "subnet_prefix": "192.168.150",
@@ -9,8 +9,8 @@
       "192.168.149"
     ],
     "profile_id": "HW-A0857935",
-    "transport": "wifi",
-    "sta_ssid": ""
+    "transport": "sta",
+    "sta_ssid": "zte-lab"
   },
   "cars": [
     {
@@ -224,7 +224,7 @@
   },
   "cruise": {
     "detection_distance": 0.35,
-    "speed": 0.15,
+    "speed": 0.03,
     "mode": "avoid",
     "scan_angle": 90.0,
     "lidar_type": "standard"
@@ -240,7 +240,7 @@
     "serialize": true
   },
   "navigation": {
-    "speed": 0.15,
+    "speed": 0.1,
     "sandbox_pass_cost": 254,
     "sandbox_footprint": {
       "front": 0.19,
@@ -248,6 +248,27 @@
       "half": 0.08
     },
     "sandbox_verify_path": false,
+    "route_style": "dots",
+    "traffic_checkpoint": {
+      "enabled": true,
+      "approach_distance": 0.2,
+      "stop_distance": 0.05,
+      "red_speed": 0.08,
+      "settle_seconds": 0.3,
+      "signal_timeout": 1.2
+    },
+    "route_pick": {
+      "enabled": false,
+      "block_color": "red",
+      "block_frames": 3,
+      "block_area_min": 0.0015,
+      "block_area_max": 0.12,
+      "block_ratio_min": 0.55,
+      "block_ratio_max": 1.8,
+      "block_center_y": 0.45,
+      "pick_distance": 0.8,
+      "pick_cooldown": 5.0
+    },
     "avoid_enabled": true,
     "avoid_stop_distance": 0.25,
     "avoid_slow_distance": 0.45,
@@ -257,7 +278,13 @@
     "avoid_reroute_after": 1.0,
     "avoid_wait_seconds": 10.0,
     "avoid_give_up_seconds": 0.0,
-    "avoid_max_turn_degrees": 75.0
+    "avoid_max_turn_degrees": 75.0,
+    "startup": {
+      "enabled": false,
+      "project_path": "C:/Users/EdwardTennyson/Desktop/intelligent_car/app/savedMap/sandbox_track_20261102/sandbox.json",
+      "map_path": "",
+      "username": "pi"
+    }
   },
   "traffic_light": {
     "confidence": 0.5,
@@ -341,6 +368,10 @@
     "finish_travel": 0.03,
     "speed_scale": 1.87,
     "track_pitch": 1450
+  },
+  "signal": {
+    "port": 8765,
+    "timeout": 3.0
   },
   "status": {
     "poll_interval": 1.0,

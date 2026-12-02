@@ -1,8 +1,9 @@
-"""Compare the PC port against the unmodified vendor callbacks, without ROS or a car.
+"""Compare unchanged modes and vendor turning against the original callbacks.
 
 The reference is extracted from the bundled source with AST, including its real
 PID implementation.  The tiny NumPy substitute is only the indexing/minimum
 subset used by that source, keeping this test usable with the desktop runtime.
+Avoid-mode front/side gating is intentionally custom and has separate tests.
 """
 import ast
 import math
@@ -265,11 +266,11 @@ class VendorParityTests(unittest.TestCase):
                     scan["ranges"][index] = value
                 self.compare(pair, scan, .1)
 
-    def test_deterministic_stateful_sequences_match_vendor_for_1800_frames(self):
+    def test_follow_and_guard_match_vendor_for_1200_deterministic_frames(self):
         randomizer = random.Random(1025)
         comparisons = 0
         for lidar_type in ("standard", "G4"):
-            for mode in ("avoid", "follow", "guard"):
+            for mode in ("follow", "guard"):
                 pair = self.pair(lidar_type=lidar_type, mode=mode, scan_angle=61.,
                                  detection_distance=.8, speed=.05)
                 now = 0.
@@ -279,15 +280,14 @@ class VendorParityTests(unittest.TestCase):
                     now += randomizer.choice((0., .01, .03, .1, .2, 1., 3.))
                     scan = _scan(randomizer.uniform(.1, 2.), randomizer.uniform(.1, 2.),
                                  lidar_type=lidar_type, scan_angle=61.)
-                    if mode != "avoid":
-                        target = _target(randomizer.uniform(-25., 25.),
-                                         randomizer.uniform(.1, 1.5),
-                                         lidar_type=lidar_type, scan_angle=61.)
-                        scan["ranges"] = [min(a, b) for a, b in zip(scan["ranges"], target["ranges"])]
+                    target = _target(randomizer.uniform(-25., 25.),
+                                     randomizer.uniform(.1, 1.5),
+                                     lidar_type=lidar_type, scan_angle=61.)
+                    scan["ranges"] = [min(a, b) for a, b in zip(scan["ranges"], target["ranges"])]
                     with self.subTest(lidar_type=lidar_type, mode=mode, frame=frame, now=now):
                         self.compare(pair, scan, now)
                     comparisons += 1
-        self.assertEqual(comparisons, 1800)
+        self.assertEqual(comparisons, 1200)
 
 
 if __name__ == "__main__":

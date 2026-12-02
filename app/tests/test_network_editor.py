@@ -109,6 +109,47 @@ class NetworkEditorTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("已经连过", message)
 
+    def test_traffic_light_flag_toggles_and_is_kept_in_the_network(self):
+        node_id, error = self.editor.add_node(1.3, .5)
+        self.assertIsNotNone(node_id, error)
+        enabled, error = self.editor.toggle_traffic_light(node_id)
+        self.assertTrue(enabled)
+        self.assertEqual(error, "")
+        self.assertTrue(self.editor.network().node(node_id).traffic_light)
+        enabled, error = self.editor.toggle_traffic_light(node_id)
+        self.assertFalse(enabled)
+        self.assertEqual(error, "")
+        self.assertFalse(self.editor.network().node(node_id).traffic_light)
+
+    def test_curve_connection_keeps_only_the_two_endpoint_nodes(self):
+        left, _ = self.editor.add_node(1.3, .5)
+        right, _ = self.editor.add_node(1.3, 1.5)
+        before = len(self.editor.nodes)
+        ok, message = self.editor.connect_curve(left, right, 1)
+        self.assertTrue(ok, message)
+        self.assertIn("左弯", message)
+        self.assertEqual(len(self.editor.nodes), before)
+        network = self.editor.network()
+        self.assertIsNotNone(network.curve(left, right))
+        points = network.dense_path((left, right), step=.05)
+        self.assertGreater(len(points), 2)
+        self.assertTrue(any(point[0] < 1.3 for point in points))
+        self.assertTrue(all(length <= 2.0 for _source, _target, length in network.edges()))
+
+    def test_left_and_right_curves_bend_to_opposite_sides(self):
+        def midpoint(bend):
+            editor = NetworkEditor(project_with(corridor_grid()))
+            left, _ = editor.add_node(1.3, .5)
+            right, _ = editor.add_node(1.3, 1.5)
+            self.assertTrue(editor.connect_curve(left, right, bend)[0])
+            cx, cy = editor.network().curve(left, right)
+            return cx, cy
+
+        left_curve = midpoint(1)
+        right_curve = midpoint(-1)
+        self.assertLess(left_curve[0], 1.3)
+        self.assertGreater(right_curve[0], 1.3)
+
 
 @unittest.skipUnless(FIXTURE.is_dir(), "缺少沙盘工程样例")
 class RoadEditorWindowTests(unittest.TestCase):
@@ -140,6 +181,8 @@ class RoadEditorWindowTests(unittest.TestCase):
                 x, y = window.editor.nodes[node]
                 window._click("network", x, y, 0.)
                 self.assertEqual(window.selected, node)
+                window.toggle_traffic_light()
+                self.assertTrue(window.editor.traffic_light(node))
                 window._click("network", x, y, 0.)
                 self.assertIsNone(window.selected)
                 self.assertIn(FIXTURE.name, window.path_label.cget("text"))
@@ -174,11 +217,15 @@ class SaveNetworkTests(unittest.TestCase):
             project = load_project(copy / "sandbox.json")
             before = len(project.network)
             editor = NetworkEditor(project)
+            node_id = min(editor.nodes)
+            self.assertTrue(editor.toggle_traffic_light(node_id)[0])
             editor.remove_node(max(editor.nodes))
             saved = editor.save()
             self.assertEqual(len(saved.network), before - 1)
+            self.assertTrue(saved.network.node(node_id).traffic_light)
             again = load_project(copy / "sandbox.json")
             self.assertEqual(len(again.network), before - 1)
+            self.assertTrue(again.network.node(node_id).traffic_light)
             self.assertTrue(again.metadata["edge_widths"])
 
 

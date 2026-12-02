@@ -730,6 +730,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         runtime.command_at = 999.9
         runtime.last_sent = False
         runtime._ready = lambda:True
+        runtime._ready_reasons = lambda:[]
         runtime._revoke = Mock()
         runtime.base = types.SimpleNamespace(publish=Mock())
         message_module = types.ModuleType('geometry_msgs.msg')
@@ -793,6 +794,19 @@ class RuntimeBoundaryTests(unittest.TestCase):
             runtime.lifecycle_state = dict(amcl=(3, 999.))
             runtime.planner = types.SimpleNamespace(server_is_ready=lambda: False)
             self.assertEqual(runtime._ready_reasons(), ['planner'])
+
+    def test_drive_failure_detail_names_the_concrete_blockers(self):
+        runtime = self.runtime()
+        runtime.goal_epoch = 3
+        runtime.revoked_epoch = 2
+        runtime.lease = dict(allow=True, epoch=3, expires=1001.)
+        runtime._ready_reasons = lambda: ['scan']
+        self.assertEqual(runtime._drive_blockers(1000.), ['scan'])
+        self.assertIn('（scan）', runtime._drive_failure_detail(1000.))
+
+        runtime.lease = dict(allow=False, epoch=2, expires=999.)
+        self.assertEqual(runtime._drive_blockers(1000.),
+                         ['lease_disallow', 'lease_epoch', 'lease_expired', 'scan'])
 
 
 if __name__ == '__main__':

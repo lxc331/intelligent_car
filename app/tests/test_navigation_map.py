@@ -203,6 +203,7 @@ class NavigationMapUITests(unittest.TestCase):
     def test_road_network_overlay_route_and_start_marker_render_on_tick(self):
         network = parse_road_network("waypoints:\n"
             "  - id: 0\n    pose: [2.1, 3.15, 0.0]\n    to: [1]\n"
+            "    traffic_light: true\n"
             "  - id: 1\n    pose: [2.4, 3.15]\n    to: []\n")
         self.panel.set_network(network)
         self.panel.set_start((2.1, 3.15, 0.), 0)
@@ -213,6 +214,7 @@ class NavigationMapUITests(unittest.TestCase):
         self.assertTrue(self.panel.canvas.find_withtag("nav_network"))
         self.assertTrue(self.panel.canvas.find_withtag("nav_start"))
         self.assertTrue(self.panel.canvas.find_withtag("nav_path"))
+        self.assertTrue(self.panel.canvas.find_withtag("nav_traffic"))
         self.panel.set_network(None)
         self.panel.on_tick()
         self.assertFalse(self.panel.canvas.find_withtag("nav_network"))

@@ -162,6 +162,52 @@ class NavigationFeatureTests(unittest.TestCase):
         self.feature.monitor.snapshot.return_value["received_at"] -= 5.
         self.assertFalse(self.feature._ready())
 
+    def test_readiness_cancel_reports_the_actual_blockers(self):
+        with patch.object(self.feature, "ready_blockers",
+                          return_value=["ROS 未连接", "雷达数据未就绪"]), \
+                patch.object(self.feature, "_stop_vehicle") as stop:
+            self.assertTrue(self.feature._cancel_if_not_ready())
+        stop.assert_called_once_with()
+        self.assertEqual(self.feature._status_text,
+                         "导航已取消：ROS 未连接；雷达数据未就绪")
+
+    def test_signal_panel_shows_current_broadcast_for_vehicle_heading(self):
+        class Receiver:
+            running = False
+
+            def start(self):
+                self.running = True
+                return True
+
+            def snapshot(self):
+                return dict(state=dict(h="red", v="green", seq=7, phase="直行红灯"),
+                            age=.2, stale=False, error="")
+
+        self.app._signal_receiver = Receiver()
+        self.feature._start_signal_receiver()
+        self.feature.model.snapshot = Mock(return_value=dict(
+            pose=(0., 0., 0.), pose_stale=False))
+        self.feature._render_signal_broadcast()
+        self.assertEqual(self.feature.signal_current.cget("text"), "当前：红灯")
+        self.assertIn("横向", self.feature.signal_direction.cget("text"))
+        self.assertIn("横向：红灯", self.feature.signal_axes.cget("text"))
+        self.assertIn("纵向：绿灯", self.feature.signal_axes.cget("text"))
+
+        self.feature.model.snapshot.return_value = dict(
+            pose=(0., 0., math.pi / 2), pose_stale=False)
+        self.feature._render_signal_broadcast()
+        self.assertEqual(self.feature.signal_current.cget("text"), "当前：绿灯")
+        self.assertIn("纵向", self.feature.signal_direction.cget("text"))
+
+    def test_cruise_pick_default_is_disabled_and_creates_no_detector(self):
+        task = self.feature._task()
+        self.assertFalse(task.config()["navigation"]["route_pick"]["enabled"])
+        task.begin_cruise()
+        self.assertIsNone(task.block_watch)
+        task._supervise_cruise()
+        self.assertIsNone(task.block_watch)
+        task.end_cruise()
+
     def test_initial_pose_failure_keeps_the_session_alive(self):
         self.feature._handle_event(dict(operation="initial_pose", result={}, error="地图与定位服务尚未激活", target=self.feature.goal))
         self.assertTrue(self.feature.engaged)

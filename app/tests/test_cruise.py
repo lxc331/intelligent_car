@@ -60,6 +60,19 @@ class LaserTests(unittest.TestCase):
                         dict(scan_message(),header=dict(frame_id='wrong',stamp=dict(sec=1,nanosec=1)))):
             monitor=LaserMonitor();monitor.update(message,20.);self.assertTrue(monitor.snapshot()['error'])
 
+    def test_front_left_right_sectors_ignore_the_rear(self):
+        message=scan_message()
+        increment=message['angle_increment']
+        message['ranges'][0]=.72
+        message['ranges'][round(math.radians(70.)/increment)]=.21
+        message['ranges'][round(math.radians(290.)/increment)]=.32
+        message['ranges'][200]=.05
+        monitor=LaserMonitor();monitor.update(message,20.)
+        result=monitor.snapshot()
+        self.assertAlmostEqual(result['front_distance'],.72)
+        self.assertAlmostEqual(result['left_side_distance'],.21)
+        self.assertAlmostEqual(result['right_side_distance'],.32)
+
 
 class PolicyTests(unittest.TestCase):
     def test_single_distance_and_vendor_parameter_ranges(self):
@@ -92,6 +105,36 @@ class PolicyTests(unittest.TestCase):
         monitor=LaserMonitor();monitor.update(message,100.)
         self.assertEqual(policy.decide(monitor.snapshot(),settings,100.)[:2],(.06,0.))
         self.assertFalse(policy.decide(scan(now=135.,sequence=2),settings,135.)[3])
+
+    def test_avoid_front_sector_is_exactly_sixty_degrees(self):
+        policy=CruisePolicy();settings=CruiseSettings()
+        message=scan_message()
+        message['ranges'][round(math.radians(40.)/message['angle_increment'])]=.40
+        monitor=LaserMonitor();monitor.update(message,100.)
+        self.assertEqual(policy.decide(monitor.snapshot(),settings,100.)[:2],(.06,0.))
+
+        message=scan_message(sequence=2)
+        message['ranges'][round(math.radians(20.)/message['angle_increment'])]=.40
+        monitor.update(message,100.1)
+        self.assertEqual(policy.decide(monitor.snapshot(),settings,100.1)[:2],(.01,-.36))
+
+    def test_side_safety_stops_below_fifteen_centimetres_and_ignores_rear(self):
+        settings=CruiseSettings()
+        for key,text in ((78,'左'),(322,'右')):
+            message=scan_message()
+            message['ranges'][key]=.149
+            monitor=LaserMonitor();monitor.update(message,100.)
+            result=CruisePolicy().decide(monitor.snapshot(),settings,100.)
+            self.assertEqual(result[:2],(0.,0.))
+            self.assertIn(text+"侧过近",result[2])
+
+        message=scan_message();message['ranges'][78]=.15
+        monitor=LaserMonitor();monitor.update(message,100.)
+        self.assertEqual(CruisePolicy().decide(monitor.snapshot(),settings,100.)[:2],(.06,0.))
+
+        message=scan_message(sequence=2);message['ranges'][200]=.05
+        monitor.update(message,100.1)
+        self.assertEqual(CruisePolicy().decide(monitor.snapshot(),settings,100.1)[:2],(.06,0.))
 
     def test_follow_moves_forward_and_backward_guard_only_rotates(self):
         forward=CruisePolicy().decide(scan(target=(25,.45)),CruiseSettings(mode='follow'),100.)

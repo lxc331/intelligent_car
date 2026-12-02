@@ -3,6 +3,7 @@ import math
 import tkinter as tk
 
 from carapp.core.navigation_map import valid_target
+from carapp.core.route_chain import dotted_path_on_network
 from carapp.ui import theme
 from carapp.ui.mappanel import MapPanel
 
@@ -174,7 +175,7 @@ class NavigationMapPanel(MapPanel):
         self._render_key = None
 
     def set_dots(self, points):
-        """打点链表的点列（可带路网节点号）；链表本身由业务层持有。"""
+        """打点链表的点列（可带路网节点号和红绿灯标记）。"""
         result = []
         for point in points or ():
             if not isinstance(point, (list, tuple)) or len(point) < 2:
@@ -185,7 +186,11 @@ class NavigationMapPanel(MapPanel):
                 continue
             if not (math.isfinite(x) and math.isfinite(y)):
                 continue
-            result.append((x, y, point[2] if len(point) > 2 else None))
+            node_id = point[2] if len(point) > 2 else None
+            if len(point) > 3:
+                result.append((x, y, node_id, bool(point[3])))
+            else:
+                result.append((x, y, node_id))
         self.dots = tuple(result)
         self._render_key = None
 
@@ -318,7 +323,7 @@ class NavigationMapPanel(MapPanel):
         self._render_key = None
         for tag in ("nav_drawn", "nav_fitted", "nav_snapped", "nav_path",
                     "nav_goal", "nav_start", "nav_initial", "nav_draw",
-                    "nav_select", "nav_route", "nav_network"):
+                    "nav_select", "nav_route", "nav_network", "nav_dots"):
             self.canvas.delete(tag)
         # 路网底图与高亮共用 nav_network；删完立即按空 route 重画底图，
         # 既不残留青色高亮线，也不让底图出现一帧空白。
@@ -349,11 +354,15 @@ class NavigationMapPanel(MapPanel):
         for source, target, _metres in network.edges():
             if (source, target) in route or source not in points or target not in points:
                 continue
-            self.canvas.create_line(*points[source], *points[target],
+            samples = network.edge_points(source, target, step=.03)
+            flat = [value for x, y, _yaw in samples for value in self._point(x, y, geometry)]
+            self.canvas.create_line(*flat,
                                     fill="#3d6b73", width=1, tags="nav_network")
         for source, target in route:
             if source in points and target in points:
-                self.canvas.create_line(*points[source], *points[target],
+                samples = network.edge_points(source, target, step=.03)
+                flat = [value for x, y, _yaw in samples for value in self._point(x, y, geometry)]
+                self.canvas.create_line(*flat,
                                         fill=theme.ACCENT, width=3,
                                         tags=("nav_network", "nav_route"))
         on_route = set(self.route)
@@ -363,8 +372,16 @@ class NavigationMapPanel(MapPanel):
                 theme.ACCENT if node.id in on_route else "#8aa0a6")
             self.canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=color, outline="",
                                     tags="nav_network")
+            if node.traffic_light:
+                self.canvas.create_oval(x - 8, y - 8, x + 8, y + 8,
+                                        outline="#ff4f58", width=2,
+                                        tags=("nav_network", "nav_traffic"))
             self.canvas.create_text(x + 5, y + 5, text=str(node.id), anchor="nw",
                                     fill="#a9c3c8", font=theme.FONT_SMALL, tags="nav_network")
+            if node.traffic_light:
+                self.canvas.create_text(x + 8, y - 9, text="灯", anchor="sw",
+                                        fill="#ff7b82", font=theme.FONT_SMALL,
+                                        tags=("nav_network", "nav_traffic"))
         if self.selection in points:
             x, y = points[self.selection]
             self.canvas.create_oval(x - 8, y - 8, x + 8, y + 8, outline="#ffd166", width=2,
@@ -377,7 +394,8 @@ class NavigationMapPanel(MapPanel):
         super()._draw(visible)
         self.canvas.delete("nav_path", "nav_goal", "nav_initial", "nav_select",
                            "nav_network", "nav_route", "nav_start", "nav_drawn",
-                           "nav_fitted", "nav_snapped", "nav_draw", "nav_dots")
+                           "nav_fitted", "nav_snapped", "nav_draw", "nav_dots",
+                           "nav_traffic")
         if not self._grid:
             return
         geometry = self._geometry()
@@ -385,9 +403,13 @@ class NavigationMapPanel(MapPanel):
             self._draw_network(geometry)
         # 打点链：虚线逐段连接，节点带序号；绿色是起始点，红色是最新点。
         if self.dots:
-            pixels = [self._point(x, y, geometry) for x, y, _ in self.dots]
+            pixels = [self._point(point[0], point[1], geometry) for point in self.dots]
             if len(pixels) > 1:
-                flat = [value for point in pixels for value in point]
+                path = dotted_path_on_network(
+                    [(point[0], point[1]) for point in self.dots],
+                    [point[2] for point in self.dots], self.network)
+                flat = [value for x, y, _yaw in path
+                        for value in self._point(x, y, geometry)]
                 self.canvas.create_line(*flat, fill="#f0a52b", width=2,
                                         dash=(5, 3), tags="nav_dots")
             for index, (x, y) in enumerate(pixels):

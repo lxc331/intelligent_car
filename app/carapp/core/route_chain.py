@@ -125,6 +125,29 @@ def dotted_path(points, step=CHAIN_STEP):
     return tuple(result)
 
 
+def dotted_path_on_network(points, labels, network, step=CHAIN_STEP):
+    """Dotted route using a direct curved network edge when one exists."""
+    points = tuple(points or ())
+    labels = tuple(labels or ())
+    if len(points) < 2:
+        return ()
+    if network is None or len(labels) != len(points):
+        return dotted_path(points, step)
+    result = []
+    for index, (a, b) in enumerate(zip(points, points[1:])):
+        segment = ()
+        try:
+            source, target = int(labels[index]), int(labels[index + 1])
+            if network.curve(source, target) is not None:
+                segment = network.edge_points(source, target, step)
+        except (AttributeError, TypeError, ValueError):
+            segment = ()
+        if not segment:
+            segment = dotted_path((a, b), step)
+        result.extend(segment if index == 0 else segment[1:])
+    return tuple(result)
+
+
 def chain_stroke(points, step=CHAIN_STEP):
     """把节点序列按段线性加密，供现有的校验 / 拟合链路使用。
 

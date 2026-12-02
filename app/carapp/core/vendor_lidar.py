@@ -1,11 +1,14 @@
-"""Port of ClawPi app/app/lidar_controller.py numerical logic, without ROS or Tk.
+"""Port of ClawPi lidar controls with a custom 60-degree avoid safety gate.
 
-The vendor slicing, gains, deadbands, last_act and timed arcs are preserved.
-No servo enter/exit service is called. Transport failures are handled by cruise.py.
+Follow/guard keep the vendor PID path. Avoid keeps its gains, deadbands,
+last_act and timed arcs after applying the front/side sector checks.
+No servo enter/exit service is called; transport failures stay in cruise.py.
 """
 import math
+from carapp.core.laser_scan import SIDE_STOP_DISTANCE, sector_distances
 
 MODE_NAMES = {"avoid":"雷达避障", "follow":"雷达跟随", "guard":"雷达警卫"}
+AVOID_SCAN_ANGLE = 60.
 
 
 class VendorPID:
@@ -64,14 +67,29 @@ class VendorLidarAlgorithm:
         self.diagnostics = {}
 
     def update(self, scan, now):
-        left,right = split_scan(scan,self.scan_angle,self.lidar_type)
+        sectors = sector_distances(scan["ranges"],scan["angle_min"],scan["angle_increment"])
+        scan_angle = AVOID_SCAN_ANGLE if self.mode=="avoid" else self.scan_angle
+        left,right = split_scan(scan,scan_angle,self.lidar_type)
         lv,rv = [v for v in left if _valid(v)],[v for v in right if _valid(v)]
         self.diagnostics = dict(mode=self.mode,left=min(lv) if lv else None,
             right=min(rv) if rv else None,left_count=len(lv),right_count=len(rv),
-            target_distance=None,target_angle=None,hold_until=self.timestamp,last_act=self.last_act)
+            target_distance=None,target_angle=None,hold_until=self.timestamp,last_act=self.last_act,
+            **sectors)
         if self.mode=="avoid":
             if len(lv)<=1 or len(rv)<=1:
                 raise ValueError("避障检测角内有效雷达点不足")
+            left_side,right_side = sectors["left_side_distance"],sectors["right_side_distance"]
+            left_close = left_side is not None and left_side<SIDE_STOP_DISTANCE
+            right_close = right_side is not None and right_side<SIDE_STOP_DISTANCE
+            if left_close or right_close:
+                self.last_act,self.timestamp = 0,now
+                self.command = (0.,0.)
+                if left_close and right_close:
+                    self.phase = "雷达避障：左右两侧过近，停车"
+                else:
+                    self.phase = "雷达避障：%s侧过近，停车" % ("左" if left_close else "右")
+                self.diagnostics.update(hold_until=self.timestamp,last_act=self.last_act)
+                return self.command
             if now<self.timestamp:
                 self.phase = "雷达避障：保持原转弯动作"
                 return self.command
@@ -100,7 +118,7 @@ class VendorLidarAlgorithm:
         if len(valid)<(1 if self.mode=="follow" else 2):
             raise ValueError(MODE_NAMES[self.mode]+"检测角内有效雷达点不足")
         distance = min(valid)
-        angle = -math.radians(self.scan_angle)/2+scan["angle_increment"]*merged.index(distance)
+        angle = -math.radians(scan_angle)/2+scan["angle_increment"]*merged.index(distance)
         self.diagnostics.update(target_distance=distance,target_angle=math.degrees(angle))
         yaw = speed = 0.
         if distance<self.threshold and abs(math.degrees(angle))>5:

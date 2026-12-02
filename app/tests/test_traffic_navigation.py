@@ -26,6 +26,7 @@ class TrafficNavigationTests(unittest.TestCase):
         runtime.command_at = 100.
         runtime.last_sent = True
         runtime._ready = lambda: True
+        runtime._ready_reasons = lambda: []
         runtime._zero = Mock()
         return runtime
 
@@ -130,6 +131,22 @@ class TrafficNavigationTests(unittest.TestCase):
         runtime._zero.assert_called_once()
         runtime._revoke.assert_not_called()
 
+    def test_traffic_hold_survives_a_sensor_gap_without_cancelling(self):
+        runtime = self.runtime()
+        runtime._ready = lambda: False
+        runtime._revoke = Mock()
+        runtime.base = types.SimpleNamespace(publish=Mock())
+        module = types.ModuleType('geometry_msgs.msg')
+        module.Twist = type('Twist', (), {})
+        with patch.dict('sys.modules', {'geometry_msgs': types.ModuleType('geometry_msgs'),
+                                       'geometry_msgs.msg': module}), \
+             patch('carapp.core.navigation_runtime.time.monotonic', return_value=100.):
+            runtime._drive()
+        runtime._zero.assert_called_once()
+        runtime._revoke.assert_not_called()
+        self.assertEqual(runtime.goal_state, 'navigating')
+        self.assertIn('恢复后自动继续', runtime.detail)
+
     def test_resume_waits_for_cancel_result_and_clear_frame(self):
         runtime = self.runtime()
         runtime._pause_for_traffic()
@@ -154,8 +171,8 @@ class TrafficNavigationTests(unittest.TestCase):
         self.assertIsNone(runtime._resume_target)
         self.assertEqual(runtime.revoked_epoch, 7)
 
-    def test_lease_expiry_new_epoch_or_bad_sensors_prevent_resume(self):
-        for condition in ('expiry', 'epoch', 'sensor', 'quitting'):
+    def test_lease_expiry_new_epoch_or_quitting_prevent_resume(self):
+        for condition in ('expiry', 'epoch', 'quitting'):
             with self.subTest(condition=condition):
                 runtime = self.runtime()
                 runtime._pause_for_traffic()
@@ -167,12 +184,28 @@ class TrafficNavigationTests(unittest.TestCase):
                     runtime.lease['epoch'] = 8
                 elif condition == 'quitting':
                     runtime.quitting = True
-                else:
-                    runtime._ready = lambda: False
                 runtime._navigate = Mock()
                 runtime._resume_after_traffic(100.)
                 runtime._navigate.assert_not_called()
                 self.assertIsNone(runtime._resume_target)
+
+    def test_temporary_sensor_gap_keeps_paused_goal_for_retry(self):
+        runtime = self.runtime()
+        runtime._pause_for_traffic()
+        runtime.goal_handle = None
+        runtime.lease['paused'] = False
+        runtime._ready = lambda: False
+        runtime._navigate = Mock()
+        runtime._resume_after_traffic(100.)
+        runtime._navigate.assert_not_called()
+        self.assertEqual(runtime._resume_target, (1., 2., .3))
+        self.assertTrue(runtime._traffic_paused)
+        runtime._zero.assert_called()
+
+        runtime._ready = lambda: True
+        runtime._resume_after_traffic(101.)
+        runtime._navigate.assert_called_once_with(
+            dict(epoch=7, internal_resume=True), (1., 2., .3))
 
     def test_long_wait_result_is_paused_and_resumes_same_goal(self):
         runtime = self.runtime()

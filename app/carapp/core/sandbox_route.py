@@ -30,19 +30,21 @@ def plan_route(project,current,goal,*,blocked=(),max_entry=.25,footprint=None):
             other=source.node(target);yaw=math.atan2(other.y-node.y,other.x-node.x)
             path=((node.x,node.y,yaw),(other.x,other.y,yaw))
             if swept_clear(keepout,path,footprint) and swept_clear(observed,path,footprint):targets.append(target)
-        nodes.append(RoadNode(node.id,node.x,node.y,node.yaw,tuple(targets),node.name))
+        nodes.append(RoadNode(node.id,node.x,node.y,node.yaw,tuple(targets),node.name,
+                              node.traffic_light,node.curves))
     graph=RoadNetwork(nodes)
     candidates=[]
     for first in graph:
         for target in first.to:
-            second=graph.node(target);dx,dy=second.x-first.x,second.y-first.y
-            length=dx*dx+dy*dy
-            t=max(0.,min(1.,((current[0]-first.x)*dx+(current[1]-first.y)*dy)/length)) if length else 0.
-            projection=(first.x+t*dx,first.y+t*dy,math.atan2(dy,dx))
+            edge_points=graph.edge_points(first.id,target,step=.03)
+            nearest=min(edge_points,key=lambda point:math.dist(current[:2],point[:2]))
+            projection=nearest
             if math.dist(current[:2],projection[:2])>max_entry:continue
             try:ids=graph.shortest_path(target,goal)
             except ValueError:continue
-            vertices=[current,projection]+[(graph.node(i).x,graph.node(i).y,0.) for i in ids]
+            entry=edge_points[edge_points.index(nearest):]
+            follow=graph.dense_path(ids,step=.03) if len(ids)>1 else ()
+            vertices=[current]+list(entry)+list(follow[1:])
             path=rounded_path(vertices)
             if not swept_clear(keepout,path,footprint) or not swept_clear(observed,path,footprint):continue
             distance=sum(math.dist(a[:2],b[:2]) for a,b in zip(path,path[1:]))

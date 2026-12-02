@@ -7,7 +7,9 @@ import unittest
 from unittest.mock import Mock
 
 from carapp.core.map_data import MapModel
-from carapp.core.route_chain import RouteChain, RouteNode, chain_stroke, dotted_path
+from carapp.core.road_network import RoadNetwork, RoadNode
+from carapp.core.route_chain import (RouteChain, RouteNode, chain_stroke, dotted_path,
+                                     dotted_path_on_network)
 from carapp.ui.navigation_map import NavigationMapPanel
 
 
@@ -62,7 +64,6 @@ class ChainTests(unittest.TestCase):
         self.assertIsNone(node.next)
         self.assertEqual((node.x, node.y), (2., 3.))
 
-
 class DottedPathTests(unittest.TestCase):
     def test_each_segment_is_a_straight_line_with_its_own_heading(self):
         path = dotted_path(((0., 0.), (.6, 0.), (.6, .4)), step=.05)
@@ -85,6 +86,21 @@ class DottedPathTests(unittest.TestCase):
     def test_fewer_than_two_points_returns_empty(self):
         self.assertEqual(dotted_path(()), ())
         self.assertEqual(dotted_path(((1., 2.),)), ())
+
+    def test_direct_road_curve_is_used_for_a_dotted_segment(self):
+        network = RoadNetwork([
+            RoadNode(0, 0., 0., to=(1,), curves=((1, .5, 1.),)),
+            RoadNode(1, 1., 0.),
+        ])
+        path = dotted_path_on_network(((0., 0.), (1., 0.)), (0, 1), network, step=.05)
+        self.assertTrue(any(point[1] > .2 for point in path))
+        self.assertEqual(path[0][:2], (0., 0.))
+        self.assertEqual(path[-1][:2], (1., 0.))
+
+    def test_non_network_segment_falls_back_to_straight_line(self):
+        network = RoadNetwork([RoadNode(0, 0., 0.), RoadNode(1, 1., 0.)])
+        path = dotted_path_on_network(((0., 0.), (1., 0.)), (0, 1), network, step=.05)
+        self.assertTrue(all(abs(point[1]) < 1e-9 for point in path))
 
 
 class ChainStrokeTests(unittest.TestCase):
@@ -165,7 +181,6 @@ class DotPanelTests(unittest.TestCase):
         self.panel._draw_finish(self.event(60, 40))
         self.assertEqual(self.points, [])
         self.assertEqual(len(self.strokes), 1)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ from carapp.core.credentials import local_password  # noqa: E402
 from carapp.core.vehicle_identity import verify_vehicle_identity  # noqa: E402
 from carapp.core.vehicle_factory import VehicleSessionFactory  # noqa: E402
 from carapp.core.vehicle_policy import auto_connect_specs  # noqa: E402
+from carapp.core.vehicle_process import NativeVisionProcessManager  # noqa: E402
 from carapp.core.vehicle_registry import VehicleRegistry  # noqa: E402
 from carapp.core.vehicle_session import node_graph_summary  # noqa: E402
 from carapp.core.vision import VisionDetector  # noqa: E402
@@ -107,6 +108,13 @@ class App:
 
         self.vision = self._build_vision(cfg)
         self.traffic_light = TrafficLightControl(self.ctx)
+        self.native_vision = NativeVisionProcessManager(
+            username=(cfg.get("terminal") or {}).get("username") or "pi",
+            password=local_password(),
+            port=int((cfg.get("terminal") or {}).get("port") or 22),
+            known_hosts=os.path.join(APP_DIR, "config", "ssh_known_hosts"),
+            log=self.log,
+        )
         self._build_sessions()
 
         self._build_ui()
@@ -171,6 +179,29 @@ class App:
         profile = get_profile(self.cfg, car.get("profile_id"))
         name = ("%s %s" % (profile.get("name"), profile.get("id"))) if profile else "手动地址（未选车辆档案）"
         return "%s · %s · %s" % (name, TRANSPORT_LABELS.get(car.get("transport"), ""), car["host"])
+
+    def native_vision_state(self):
+        """Return cached state and request a throttled real process refresh."""
+        manager = getattr(self, "native_vision", None)
+        session = self.registry.active if hasattr(self, "registry") else None
+        if manager is None or session is None:
+            return dict(known=False, running=False, busy=False, pids=(),
+                        error="尚未连接车辆", updated=0.0)
+        state = manager.snapshot(session.id, session.host, session.name)
+        manager.refresh(session.id, session.host, session.name)
+        return state
+
+    def toggle_native_vision(self):
+        """Toggle the current vehicle's vendor color-tracking process."""
+        manager = getattr(self, "native_vision", None)
+        session = self.registry.active if hasattr(self, "registry") else None
+        if manager is None or session is None:
+            self.log("原生态识别+跟踪：请先连接一辆小车")
+            return False
+        accepted = manager.toggle(session.id, session.host, session.name)
+        if not accepted:
+            self.log("原生态识别+跟踪：进程正在切换或读取，请稍后再试")
+        return accepted
 
     def log(self, msg):
         text = str(msg)
@@ -917,6 +948,9 @@ class App:
             for feat in self.features:
                 feat.on_close()
             self.traffic_light.close()
+            native_vision = getattr(self, "native_vision", None)
+            if native_vision is not None:
+                native_vision.close()
             self.stop_camera()
             registry = getattr(self, "registry", None)
             if registry is not None:

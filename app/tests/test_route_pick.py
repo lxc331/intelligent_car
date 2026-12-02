@@ -221,9 +221,11 @@ class CruiseGateTests(unittest.TestCase):
 
     def setUp(self):
         self.notices = []
+        self.cfg = copy.deepcopy(DEFAULTS)
+        self.cfg["navigation"]["route_pick"]["enabled"] = True
         self.ctx = types.SimpleNamespace(
-            cfg=copy.deepcopy(DEFAULTS), active_vehicle_id="v1",
-            config_for=lambda vid: copy.deepcopy(DEFAULTS),
+            cfg=self.cfg, active_vehicle_id="v1",
+            config_for=lambda vid: self.cfg,
             state_for=lambda vid: types.SimpleNamespace(get=lambda *a: None),
             stop_base=lambda *a, **k: True,
             publish_twist=lambda *a, **k: True,
@@ -376,6 +378,7 @@ class PickPreconditionTests(unittest.TestCase):
 
     def setUp(self):
         self.cfg = copy.deepcopy(DEFAULTS)
+        self.cfg["navigation"]["route_pick"]["enabled"] = True
         self.camera = types.SimpleNamespace(topic="/image_raw")
         self.bridge = types.SimpleNamespace(connected=True)
         self.ctx = types.SimpleNamespace(

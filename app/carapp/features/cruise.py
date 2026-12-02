@@ -10,8 +10,7 @@ from dataclasses import asdict
 
 from carapp.config import save_preferences
 from carapp.core.cruise import CruisePolicy, CruiseRunner, CruiseSettings
-from carapp.core.laser_scan import LaserMonitor
-from carapp.core.vendor_lidar import split_scan
+from carapp.core.laser_scan import LaserMonitor, SIDE_STOP_DISTANCE
 from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.ui import theme
@@ -52,7 +51,6 @@ class CruiseTask(VehicleTask):
         self.runner.stop()
         self.feature._finish_record(self.vehicle_id)
 
-
 class CruiseFeature(Feature):
     key = "cruise"
     title = "自动巡航 + 实时画面"
@@ -61,7 +59,7 @@ class CruiseFeature(Feature):
     keep_task_on_vehicle_change = True
     MODES = {"avoid": "雷达避障", "follow": "雷达跟随", "guard": "雷达警卫"}
     MODE_HELP = {
-        "avoid": "雷达避障：前方扫描范围内的最近距离达到检测距离时，按原策略前进转弯。",
+        "avoid": "雷达避障：正前方只检查 60° 扇形；左右 30–120° 区域小于 0.15 m 时停车；后方忽略。",
         "follow": "雷达跟随：追踪检测距离内的最近目标，会前进、后退和转向；距离控制目标为检测距离的一半。",
         "guard": "雷达警卫：朝向检测距离内的最近目标，只转向，不前进或后退。",
     }
@@ -161,6 +159,10 @@ class CruiseFeature(Feature):
                  bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
                  anchor="w", justify="left", wraplength=1050)
         limits_hint.pack(fill="x", pady=(4, 3))
+        sector_hint = tk.Label(panel, text="正前方扇区为 -30°～+30°；左、右安全区为 ±30°～±120°，任一区小于 0.15 m 时停车；后方雷达不参与避障。",
+                 bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
+                 anchor="w", justify="left", wraplength=1050)
+        sector_hint.pack(fill="x", pady=(0, 3))
         self.mode_help = tk.Label(panel, text=self.MODE_HELP[self.mode.get()], bg=theme.PANEL,
                                   fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
                                   anchor="w", justify="left", wraplength=1050)
@@ -174,6 +176,17 @@ class CruiseFeature(Feature):
         self.sensor = tk.Label(panel, text="雷达：等待 /scan_raw", bg=theme.PANEL,
                                fg=theme.TEXT_DIM, font=theme.FONT_SMALL, anchor="w")
         self.sensor.pack(fill="x")
+        ranges = tk.Frame(panel, bg=theme.PANEL)
+        ranges.pack(fill="x", pady=(2, 0))
+        self.front_range = tk.Label(ranges, text="正前方 --", bg=theme.PANEL,
+                                    fg=theme.TEXT_DIM, font=theme.FONT_MONO)
+        self.front_range.pack(side="left", padx=(0, 22))
+        self.left_range = tk.Label(ranges, text="左方 --", bg=theme.PANEL,
+                                   fg=theme.TEXT_DIM, font=theme.FONT_MONO)
+        self.left_range.pack(side="left", padx=(0, 22))
+        self.right_range = tk.Label(ranges, text="右方 --", bg=theme.PANEL,
+                                    fg=theme.TEXT_DIM, font=theme.FONT_MONO)
+        self.right_range.pack(side="left")
         hint = tk.Label(panel, text="采用原厂雷达避障、跟随和警卫策略，按配置的前方检测角处理雷达数据。"
                             "切页、失焦后继续巡航；雷达超时暂时停车，新数据恢复后自动继续。顶部可停止全部。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
@@ -187,6 +200,7 @@ class CruiseFeature(Feature):
             self.sensor.configure(wraplength=width)
             self.phase.configure(wraplength=width)
             self.mode_help.configure(wraplength=width)
+            sector_hint.configure(wraplength=width)
         panel.bind("<Configure>", wrap)
         self.cam = VehicleVideo(parent, self.ctx)
         self.cam.pack(fill="both", expand=True, pady=(0, 6))
@@ -404,29 +418,43 @@ class CruiseFeature(Feature):
         decision = self.runner.policy.diagnostics
         display_scan = self.runner.policy.last_scan
         if self.runner.running and display_scan and decision.get("scan_sequence") == display_scan["sequence"]:
-            values = decision
+            values = dict(scan, target_distance=decision.get("target_distance"),
+                          target_angle=decision.get("target_angle"))
         else:
-            # Use the same vendor slicing as control, including G4 indexing and
-            # the configured angle; never mix a new scan with an old PID target.
-            values = dict(left=None, right=None, target_distance=None, target_angle=None)
-            if not scan["error"]:
-                left, right = split_scan(scan, self.runner.settings.scan_angle, self.runner.settings.lidar_type)
-                for key, ranges in (("left", left), ("right", right)):
-                    valid = [value for value in ranges if isinstance(value, (int, float))
-                             and not isinstance(value, bool) and math.isfinite(value) and value > 0]
-                    values[key] = min(valid) if valid else None
-        def distance(key):
+            values = scan
+
+        def valid_distance(key):
             value = values.get(key)
-            return "%.2f m" % value if isinstance(value, (int, float)) else "未知"
+            return value if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else None
+
+        def distance(key):
+            value = valid_distance(key)
+            return "%.2f m" % value if value is not None else "--"
+
+        front = valid_distance("front_distance")
+        left = valid_distance("left_side_distance")
+        right = valid_distance("right_side_distance")
+        self.front_range.config(
+            text="正前方 %s" % distance("front_distance"),
+            fg=theme.WARN if front is not None and front <= self.runner.settings.detection_distance
+            else theme.OK if front is not None else theme.TEXT_DIM)
+        self.left_range.config(
+            text="左方 %s" % distance("left_side_distance"),
+            fg=theme.ERR if left is not None and left < SIDE_STOP_DISTANCE
+            else theme.OK if left is not None else theme.TEXT_DIM)
+        self.right_range.config(
+            text="右方 %s" % distance("right_side_distance"),
+            fg=theme.ERR if right is not None and right < SIDE_STOP_DISTANCE
+            else theme.OK if right is not None else theme.TEXT_DIM)
         if values.get("target_distance") is not None:
             target_text = "%s（%.1f°）" % (distance("target_distance"), values["target_angle"])
         else:
-            nearest = [values[key] for key in ("left", "right") if values.get(key) is not None]
+            nearest = [value for value in (front, left, right) if value is not None]
             target_text = "%.2f m" % min(nearest) if nearest else "未知"
         self.phase.config(text=self.runner.phase, fg=theme.WARN if self.runner.policy.waiting_for_scan
                           and self.runner.running else theme.OK if self.runner.running else theme.TEXT)
-        self.sensor.config(text="雷达 %s｜左前 %s｜右前 %s｜最近目标 %s｜%s" %
-                           ("就绪" if fresh else "不可用", distance("left"), distance("right"), target_text,
+        self.sensor.config(text="雷达 %s｜最近目标 %s｜%s" %
+                           ("就绪" if fresh else "不可用", target_text,
                             "延迟 %.2f s" % age if scan["received_at"] else "等待数据"),
                            fg=theme.OK if fresh else theme.ERR)
         self.cam.on_tick(st)

@@ -203,35 +203,30 @@ class VendorCruiseWidgetTests(unittest.TestCase):
             self.assertTrue(self.camera.recording)
             self.assertTrue((Path(folder)/"运行记录.json").exists())
 
-    def test_sensor_text_uses_g4_configured_angle_and_one_decision_frame(self):
+    def test_sector_distances_use_the_latest_scan_and_ignore_the_rear(self):
         feature = self.feature
-        self.app.cfg["cruise"].update(scan_angle=30., lidar_type="G4")
-        feature.mode.set("follow")
-        with patch("carapp.features.cruise.save_preferences"):
-            self.assertTrue(feature.apply_settings())
         message = dict(header=dict(frame_id="lidar_frame", stamp=dict(sec=101, nanosec=1)),
                        angle_min=0., angle_increment=math.tau/400, range_min=.1, range_max=10., ranges=[4.]*400)
-        message["ranges"][0] = .31  # Standard front beam; excluded by vendor G4 indexing.
-        message["ranges"][205] = .75
-        message["ranges"][185] = .82
+        message["ranges"][25] = .75
+        message["ranges"][78] = .82
+        message["ranges"][322] = .90
+        message["ranges"][200] = .05
         now = time.monotonic()
         feature.on_ros_message("/scan_raw", message, now)
         feature.on_tick({})
-        self.assertIn("左前 0.75 m｜右前 0.82 m", feature.sensor.cget("text"))
+        self.assertIn("正前方 0.75 m", feature.front_range.cget("text"))
+        self.assertIn("左方 0.82 m", feature.left_range.cget("text"))
+        self.assertIn("右方 0.90 m", feature.right_range.cget("text"))
         feature.runner.policy.decide(feature.monitor.snapshot(), feature.runner.settings, now)
         feature.runner.running = True
         newer = copy.deepcopy(message)
         newer["header"]["stamp"]["nanosec"] = 2
-        newer["ranges"][205] = .45
+        newer["ranges"][78] = .12
         feature.on_ros_message("/scan_raw", newer, time.monotonic())
         feature.on_tick({})
-        text = feature.sensor.cget("text")
-        self.assertIn("左前 0.75 m｜右前 0.82 m", text)
-        self.assertIn("最近目标 0.75 m", text)
-        self.assertNotIn("0.45", text)
-        feature.runner.running = False
-        feature.on_tick({})
-        self.assertIn("左前 0.45 m｜右前 0.82 m", feature.sensor.cget("text"))
+        self.assertIn("左方 0.12 m", feature.left_range.cget("text"))
+        self.assertIn("右方 0.90 m", feature.right_range.cget("text"))
+        self.assertIn("最近目标 0.12 m", feature.sensor.cget("text"))
 
     def test_global_stop_button_remains_available_with_hidden_cruise(self):
         from carapp.main import App

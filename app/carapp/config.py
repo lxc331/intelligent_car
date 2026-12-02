@@ -174,10 +174,21 @@ DEFAULTS = {
         "sandbox_verify_path": False,
         # 路线规划方式：stroke=按住左键手绘，dots=逐点打点（单链表逐段连接）。
         "route_style": "stroke",
+        # 路网节点上的红绿灯检查点：路线接近后读取沙盘广播，
+        # 红灯时降速，到检查点仍未变绿则停车；绿灯后恢复原速度。
+        "traffic_checkpoint": {
+            "enabled": True,
+            "approach_distance": .20,
+            "stop_distance": .05,
+            "red_speed": .08,
+            "settle_seconds": .3,
+            "signal_timeout": 1.2,
+        },
         # 巡航途中遇到正方形小色块：停车夹取，夹到后继续剩下的路线。
         # 依靠车端租约暂停让 Nav2 保留目标，恢复时从当前位姿接上剩余路径。
         "route_pick": {
-            "enabled": True,
+            # 暂时停用；需要恢复时改回 true。
+            "enabled": False,
             # 找什么颜色的方块（红色/绿色/蓝色/黄色）。
             "block_color": "red",
             # 连续多少帧都成立才停车，避免一闪而过。
@@ -315,7 +326,7 @@ DEFAULTS = {
         # 2026-10-29 用车前路障雷达实测：指令 0.06 m/s 实际约 0.112 m/s，比例 1.87。
         "speed_scale": 1.87,      # 真实速度 / 指令速度，用于把里程换算成真实米数
     },
-    # 路侧红绿灯广播（UDP + JSON）。页面只读展示，不参与停车判定。
+    # 路侧红绿灯广播（UDP + JSON）。广播页只读展示，沙盘检查点也读取它。
     "signal": {"port": 8765, "timeout": 3.0},
     "status": {"poll_interval": 1.0, "nodes_interval": 6.0, "log_lines": 300},
 }

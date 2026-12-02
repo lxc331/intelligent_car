@@ -1,0 +1,153 @@
+{
+  "pytorch": {
+    "model_path": "C:\\Users\\EdwardTennyson\\Desktop\\intelligent_car\\.work\\sandbox_model_training_20261130\\runs\\red_cone_320\\weights\\best.pt",
+    "model_size_bytes": 6465258,
+    "test_metrics": {
+      "metrics/precision(B)": 0.9991609765053718,
+      "metrics/recall(B)": 1.0,
+      "metrics/mAP50(B)": 1.0,
+      "metrics/mAP50-95(B)": 0.9406840684068406,
+      "fitness": 0.9406840684068406
+    },
+    "test_speed_ms_per_image": {
+      "preprocess": 0.13241538489147878,
+      "inference": 6.860700000218527,
+      "loss": 0.000600000091183644,
+      "postprocess": 0.6310923076503409
+    },
+    "operating_point": {
+      "confidence_threshold": 0.25,
+      "iou_threshold": 0.5,
+      "positive_images": 11,
+      "matched_positive_images": 11,
+      "overall_image_recall": 1.0,
+      "negative_images": 15,
+      "false_positive_images": 1,
+      "negative_false_positive_rate": 0.06666666666666667,
+      "mean_detections_per_positive_image": 1.0909090909090908,
+      "size_bins": {
+        "far_lt_0.08": {
+          "positive_images": 4,
+          "matched_images": 4,
+          "image_recall": 1.0
+        },
+        "approach_0.08_to_0.25": {
+          "positive_images": 1,
+          "matched_images": 1,
+          "image_recall": 1.0
+        },
+        "near_ge_0.25": {
+          "positive_images": 6,
+          "matched_images": 6,
+          "image_recall": 1.0
+        }
+      }
+    }
+  },
+  "fp16": {
+    "model_path": "C:\\Users\\EdwardTennyson\\Desktop\\intelligent_car\\.work\\sandbox_model_training_20261130\\exports\\best_openvino_model",
+    "model_size_bytes": 6595302,
+    "test_metrics": {
+      "metrics/precision(B)": 0.9132599763663476,
+      "metrics/recall(B)": 1.0,
+      "metrics/mAP50(B)": 0.9917491749174919,
+      "metrics/mAP50-95(B)": 0.9329207920792081,
+      "fitness": 0.9329207920792081
+    },
+    "test_speed_ms_per_image": {
+      "preprocess": 0.12592692333922828,
+      "inference": 3.4587192308558423,
+      "loss": 0.0004653850807629239,
+      "postprocess": 0.3628999999748955
+    },
+    "operating_point": {
+      "confidence_threshold": 0.25,
+      "iou_threshold": 0.5,
+      "positive_images": 11,
+      "matched_positive_images": 11,
+      "overall_image_recall": 1.0,
+      "negative_images": 15,
+      "false_positive_images": 1,
+      "negative_false_positive_rate": 0.06666666666666667,
+      "mean_detections_per_positive_image": 1.0,
+      "size_bins": {
+        "far_lt_0.08": {
+          "positive_images": 4,
+          "matched_images": 4,
+          "image_recall": 1.0
+        },
+        "approach_0.08_to_0.25": {
+          "positive_images": 1,
+          "matched_images": 1,
+          "image_recall": 1.0
+        },
+        "near_ge_0.25": {
+          "positive_images": 6,
+          "matched_images": 6,
+          "image_recall": 1.0
+        }
+      }
+    },
+    "cpu_latency": {
+      "runs": 120,
+      "p50_ms": 3.2763500003056834,
+      "p95_ms": 3.8808700010122266,
+      "mean_ms": 3.350205833309398,
+      "min_ms": 2.712900000915397,
+      "max_ms": 5.097399996884633
+    }
+  },
+  "int8": {
+    "model_path": "C:\\Users\\EdwardTennyson\\Desktop\\intelligent_car\\.work\\sandbox_model_training_20261130\\exports\\best_int8_openvino_model",
+    "model_size_bytes": 3667407,
+    "test_metrics": {
+      "metrics/precision(B)": 0.9165547133953308,
+      "metrics/recall(B)": 1.0,
+      "metrics/mAP50(B)": 0.9917491749174919,
+      "metrics/mAP50-95(B)": 0.9210396039603962,
+      "fitness": 0.9210396039603962
+    },
+    "test_speed_ms_per_image": {
+      "preprocess": 0.15946153801521107,
+      "inference": 2.044596153819629,
+      "loss": 0.00039230746131999273,
+      "postprocess": 0.3211576924793637
+    },
+    "operating_point": {
+      "confidence_threshold": 0.25,
+      "iou_threshold": 0.5,
+      "positive_images": 11,
+      "matched_positive_images": 11,
+      "overall_image_recall": 1.0,
+      "negative_images": 15,
+      "false_positive_images": 1,
+      "negative_false_positive_rate": 0.06666666666666667,
+      "mean_detections_per_positive_image": 1.0,
+      "size_bins": {
+        "far_lt_0.08": {
+          "positive_images": 4,
+          "matched_images": 4,
+          "image_recall": 1.0
+        },
+        "approach_0.08_to_0.25": {
+          "positive_images": 1,
+          "matched_images": 1,
+          "image_recall": 1.0
+        },
+        "near_ge_0.25": {
+          "positive_images": 6,
+          "matched_images": 6,
+          "image_recall": 1.0
+        }
+      }
+    },
+    "cpu_latency": {
+      "runs": 120,
+      "p50_ms": 2.3834500007069437,
+      "p95_ms": 2.7007850010704715,
+      "mean_ms": 2.4223633331530436,
+      "min_ms": 2.1120999990671407,
+      "max_ms": 3.12820000181091
+    }
+  }
+}
