@@ -171,33 +171,35 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertEqual(self.feature._status_text,
                          "导航已取消：ROS 未连接；雷达数据未就绪")
 
-    def test_signal_panel_shows_current_broadcast_for_vehicle_heading(self):
-        class Receiver:
-            running = False
+    def test_signal_panel_only_shows_the_checkpoint_state_while_observing(self):
+        self.assertEqual(self.feature.signal_title.cget("text"), "当前红绿灯状态")
+        self.feature._task().traffic_checkpoint_state = Mock(return_value={})
+        self.feature._render_signal_broadcast()
+        self.assertEqual(self.feature.signal_current.cget("text"), "")
+        self.assertFalse(self.feature.signal_current.winfo_manager())
 
-            def start(self):
-                self.running = True
-                return True
-
-            def snapshot(self):
-                return dict(state=dict(h="red", v="green", seq=7, phase="直行红灯"),
-                            age=.2, stale=False, error="")
-
-        self.app._signal_receiver = Receiver()
-        self.feature._start_signal_receiver()
-        self.feature.model.snapshot = Mock(return_value=dict(
-            pose=(0., 0., 0.), pose_stale=False))
+        self.feature._task().traffic_checkpoint_state = Mock(return_value=dict(
+            observing=True, signal_ready=True, signal_color="red",
+            red=True, green=False))
         self.feature._render_signal_broadcast()
         self.assertEqual(self.feature.signal_current.cget("text"), "当前：红灯")
-        self.assertIn("横向", self.feature.signal_direction.cget("text"))
-        self.assertIn("横向：红灯", self.feature.signal_axes.cget("text"))
-        self.assertIn("纵向：绿灯", self.feature.signal_axes.cget("text"))
+        self.assertTrue(self.feature.signal_current.winfo_manager())
 
-        self.feature.model.snapshot.return_value = dict(
-            pose=(0., 0., math.pi / 2), pose_stale=False)
+        self.feature._task().traffic_checkpoint_state = Mock(return_value=dict(
+            observing=True, signal_ready=True, signal_color="green",
+            red=False, green=True))
         self.feature._render_signal_broadcast()
         self.assertEqual(self.feature.signal_current.cget("text"), "当前：绿灯")
-        self.assertIn("纵向", self.feature.signal_direction.cget("text"))
+
+        self.feature._task().traffic_checkpoint_state = Mock(return_value={})
+        self.feature._render_signal_broadcast()
+        self.assertEqual(self.feature.signal_current.cget("text"), "")
+        self.assertFalse(self.feature.signal_current.winfo_manager())
+
+        texts = [self.feature.signal_title.cget("text"),
+                 self.feature.signal_current.cget("text")]
+        self.assertFalse(any(word in text for text in texts
+                             for word in ("广播", "横向", "纵向")))
 
     def test_cruise_pick_default_is_disabled_and_creates_no_detector(self):
         task = self.feature._task()
