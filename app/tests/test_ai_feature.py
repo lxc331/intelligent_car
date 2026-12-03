@@ -1,6 +1,7 @@
 """Desktop AI coordination: canceled work cannot execute after reconnect."""
 import copy
 import json
+import math
 import threading
 import time
 import tkinter as tk
@@ -16,6 +17,18 @@ from carapp.model.state import CarState
 
 
 PLAN = json.dumps(dict(actions=[dict(type="move", vx=.06, seconds=.03)], response="前进"))
+IDLE_PLAN = json.dumps(dict(actions=[], response="看好了"))
+EMOTION_CALL = json.dumps(dict(tool="show_emotion", arguments=dict(emotion="开心", seconds=3)))
+DESCRIBE_CALL = json.dumps(dict(tool="describe_current_view", arguments=dict(question="前面有人吗")))
+LIDAR_CALL = json.dumps(dict(tool="get_lidar_distances", arguments=dict(direction="front")))
+
+
+def scan_message():
+    """一帧合法 /scan_raw：360 点、1° 步进、前方 1.2 m。"""
+    ranges = [1.2 if abs(-180 + index) <= 2 else 4.0 for index in range(360)]
+    return dict(header=dict(frame_id="lidar_frame", stamp=dict(sec=1, nanosec=0)),
+                angle_min=-math.pi, angle_increment=math.radians(1),
+                range_min=.05, range_max=12., ranges=ranges)
 
 
 def wait_until(predicate, seconds=1.5):
@@ -280,6 +293,62 @@ class AIFeatureTests(unittest.TestCase):
             callback()
             start.assert_not_called()
 
+    def finish_command(self, replies, text, execute=True, client=None):
+        """跑一条完整指令：工具轮 + 最终动作，直到计划落到本车。"""
+        replies = iter(replies)
+        client = client or types.SimpleNamespace(plan=lambda *a, **k: next(replies),
+                                                 chat=lambda *a, **k: next(replies))
+        with patch('carapp.features.ai_assistant.AIClient', return_value=client):
+            self.feature.submit_command(execute, text=text)
+        deadline = time.monotonic() + 2.
+        while time.monotonic() < deadline:
+            self.tick()
+            if self.feature._plan is not None:
+                return
+            time.sleep(.005)
+        self.fail("AI worker did not finish：%s" % self.feature._status)
+
+    def test_tool_call_publishes_emotion_and_never_moves_the_car(self):
+        self.finish_command([EMOTION_CALL, IDLE_PLAN], "做个开心的表情")
+        self.assertEqual(len(self.sent), 1, "只应发布表情，不应下发底盘速度")
+        self.assertEqual(json.loads(self.sent[0]["data"])["emotion"], "开心")
+        self.assertEqual(self.feature._plan.actions, ())
+        self.assertFalse(self.feature.motion_active)
+        self.assertIn("show_emotion", "\n".join(self.feature._history))
+
+    def test_tool_result_reaches_the_model_before_the_final_plan(self):
+        seen = []
+        replies = iter([LIDAR_CALL, IDLE_PLAN])
+        def chat(messages, **kwargs):
+            seen.append(messages)
+            return next(replies)
+        client = types.SimpleNamespace(plan=lambda *a, **k: next(replies), chat=chat)
+        self.feature.monitor_for(self.feature.ctx.active_vehicle_id).update(
+            scan_message(), time.monotonic())
+        self.finish_command([LIDAR_CALL, IDLE_PLAN], "离前面多远",
+                            execute=False, client=client)
+        self.assertIn("120.0 cm", seen[0][-1]["content"])
+        self.assertEqual(self.feature._plan.actions, ())
+        self.assertEqual(self.sent, [], "测距不应产生任何下发")
+
+    def test_describe_without_vision_model_tells_the_model_instead_of_crashing(self):
+        self.assertEqual(self.feature.vision_model.get(), "", "DeepSeek 默认没有视觉模型")
+        self.finish_command([DESCRIBE_CALL, IDLE_PLAN], "前面有人吗")
+        self.assertIn("没有配置视觉模型", "\n".join(self.feature._history))
+        self.assertEqual(self.feature._plan.actions, ())
+        self.assertEqual(self.sent, [])
+
+    def test_provider_switch_fills_a_matching_vision_model(self):
+        self.feature.provider.set('通义千问')
+        self.feature._provider_changed()
+        self.assertEqual(self.feature.vision_model.get(), 'qwen-vl-plus')
+        self.feature.api_key.set('unit-test-key')
+        self.assertEqual(self.feature._vision_settings().model, 'qwen-vl-plus')
+        self.feature.provider.set('DeepSeek')
+        self.feature._provider_changed()
+        self.assertEqual(self.feature.vision_model.get(), '')
+        self.assertIsNone(self.feature._vision_settings(), "留空时不要构造视觉客户端")
+
 
 class FleetContext:
     """两台车的最小上下文：所有按车查询都返回该车自己的对象。"""
@@ -426,6 +495,19 @@ class AIPerVehicleTests(unittest.TestCase):
         self.feature.on_background_tick(self.ctx.state_for(ID_B).snapshot())
         self.assertIsNone(b.plan, "2 号车的计划应作废")
         self.assertIsNotNone(a.plan, "1 号车的计划不受影响")
+
+    def test_lidar_frames_are_kept_per_vehicle_and_can_be_reset(self):
+        handlers = self.feature.realtime_ros_handlers_for(ID_A)
+        self.assertIn("/scan_raw", handlers)
+        self.assertEqual(self.feature.realtime_ros_handlers(), {},
+                         "active 会话已由 realtime_ros_handlers_for 覆盖，不能重复注册")
+        self.assertEqual(self.feature.ros_subscriptions(), {"/scan_raw": 100})
+        handlers["/scan_raw"](scan_message(), 1.)
+        self.assertTrue(self.feature.monitor_for(ID_A).snapshot()["ranges"])
+        self.assertFalse(self.feature.monitor_for(ID_B).snapshot()["ranges"],
+                         "一台车的雷达帧不能写进另一台车")
+        self.feature.reset_realtime_ros_for(ID_A)
+        self.assertFalse(self.feature.monitor_for(ID_A).snapshot()["ranges"])
 
 
 if __name__ == '__main__':

@@ -260,3 +260,70 @@ class AIPreferencesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AIMultimodalTests(unittest.TestCase):
+    """工具回传与看图：请求体形状、体积上限、Key 不外泄。"""
+
+    def setUp(self):
+        self.client = ai.AIClient(ai.AISettings("https://service.invalid/v1", "vision-model", KEY))
+        self.opener = Mock()
+        self.client._opener = self.opener
+
+    def answer(self, value):
+        response = Reply(value)
+        self.opener.open.return_value = response
+        return response
+
+    def payload(self):
+        return json.loads(self.opener.open.call_args.args[0].data)
+
+    def test_chat_keeps_roles_and_rejects_malformed_histories(self):
+        self.answer(completion("好了"))
+        messages = [{"role": "system", "content": "P"}, {"role": "user", "content": "Q"},
+                    {"role": "assistant", "content": "A"}, {"role": "user", "content": "R"}]
+        self.assertEqual(self.client.chat(messages), "好了")
+        self.assertEqual(self.payload()["messages"], messages)
+        for bad in ([], [{"role": "tool", "content": "x"}], [{"role": "user", "content": ""}],
+                    [{"role": "user", "content": "x" * 16001}], ["x"],
+                    [{"role": "user", "content": [{"type": "audio"}]}],
+                    [{"role": "user", "content": None}]):
+            with self.subTest(bad=str(bad)[:30]), self.assertRaises(ValueError):
+                self.client.chat(bad)
+        self.opener.open.assert_called_once()
+
+    def test_max_tokens_is_bounded(self):
+        for value in (0, 8193, True, "20"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.client.chat([{"role": "user", "content": "x"}], value)
+        self.opener.open.assert_not_called()
+
+    def test_describe_image_sends_data_url_and_no_thinking_fields(self):
+        self.answer(completion("前方有一把椅子"))
+        jpeg = b"\xff\xd8" + b"x" * 200
+        self.assertEqual(self.client.describe_image(jpeg, " 前方有什么 "), "前方有一把椅子")
+        body = self.payload()
+        self.assertEqual(body["model"], "vision-model")
+        parts = body["messages"][-1]["content"]
+        self.assertEqual(parts[0], {"type": "text", "text": "前方有什么"})
+        self.assertEqual(parts[1]["image_url"]["url"],
+                         "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"))
+        self.assertNotIn("enable_thinking", body)
+        self.assertNotIn(KEY, json.dumps(body))
+
+    def test_describe_image_rejects_non_image_oversized_and_blank_questions(self):
+        for image in (b"", b"GIF89a" + b"x" * 200, b"\xff\xd8" + b"x" * ai.MAX_IMAGE_BYTES):
+            with self.subTest(kind=image[:4]), self.assertRaises(ValueError):
+                self.client.describe_image(image, "问题")
+        png = b"\x89PNG\r\n\x1a\n" + b"x" * 200
+        for question in ("", "x" * 401, None):
+            with self.subTest(question=str(question)[:8]), self.assertRaises(ValueError):
+                self.client.describe_image(png, question)
+        self.opener.open.assert_not_called()
+
+    def test_png_frames_are_forwarded_with_their_own_mime(self):
+        self.answer(completion("ok"))
+        png = b"\x89PNG\r\n\x1a\n" + b"x" * 200
+        self.assertEqual(self.client.describe_image(png, "这是什么"), "ok")
+        url = self.payload()["messages"][-1]["content"][1]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/png;base64,"))

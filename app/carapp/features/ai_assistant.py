@@ -1,4 +1,5 @@
 """API text/voice commands, coordinated through the existing motion controls."""
+import json
 import os
 from pathlib import Path
 import queue
@@ -8,8 +9,12 @@ from tkinter import ttk
 
 from carapp.config import APP_DIR
 from carapp.core.ai_actions import AIActionRunner, build_system_prompt, parse_plan
-from carapp.core.ai_client import AIClient, AISettings, load_preferences, save_preferences
+from carapp.core.ai_client import AICancelled, AIClient, AIError, AISettings, load_preferences, save_preferences
+from carapp.core.ai_session import AIToolbox, ToolCallingPlanner
+from carapp.core.ai_tools import ToolError, tool_catalog_text
 from carapp.core.ai_voice import MicrophoneRecorder, start_system_dictation
+from carapp.core.camera import fetch_snapshot
+from carapp.core.laser_scan import LaserMonitor
 from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.ui import theme
@@ -17,10 +22,16 @@ from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.focus import widget_has_focus
 
 PREFERENCES = Path(APP_DIR) / "config" / "ai_settings.json"
+EMOTION_TOPIC = "/lcd_display/emotion"
+EMOTION_TYPE = "std_msgs/msg/String"
+NO_VISION = "没有配置视觉模型，看不到画面；请先在页面上填写视觉模型"
+TOOL_ROUNDS = 2            # 一次指令里最多先看/先测两次，防止模型来回打转
+VISION_TIMEOUT = 30
+# 服务商 -> (Base URL, 文本模型, 视觉模型)；视觉模型留空表示该服务商不能看图。
 PROVIDERS = {
-    "DeepSeek": ("https://api.deepseek.com", "deepseek-flash"),
-    "通义千问": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
-    "自定义兼容接口": ("", ""),
+    "DeepSeek": ("https://api.deepseek.com", "deepseek-flash", ""),
+    "通义千问": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "qwen-vl-plus"),
+    "自定义兼容接口": ("", "", ""),
 }
 STOP_WORDS = frozenset(("停止", "停车", "停下", "停止全部", "急停", "紧急停止", "取消", "stop", "stop all"))
 
@@ -79,6 +90,8 @@ class AIAssistantFeature(Feature):
         self._recording = self._voice_opening = False
         self._recorder = self._asr_client = None
         self._asr_model = self._asr_mode = None
+        # 雷达按车各存一份最新帧：AI 只读快照，不绘制、不进界面队列。
+        self._monitors = {}
         self._history = []
         self._dirty = True
         self._status = "填写 API Key 后连接测试；可发送文字，或使用系统听写。"
@@ -174,9 +187,10 @@ class AIAssistantFeature(Feature):
         except (ValueError, OSError):
             prefs = {}
         self.provider = tk.StringVar(value=prefs.get("provider", "DeepSeek"))
-        default_base,default_model=PROVIDERS.get(self.provider.get(),("",""))
+        default_base,default_model,default_vision=PROVIDERS.get(self.provider.get(),("","",""))
         self.base_url = tk.StringVar(value=prefs.get("base_url", default_base))
         self.model = tk.StringVar(value=prefs.get("model", default_model))
+        self.vision_model = tk.StringVar(value=prefs.get("vision_model", default_vision))
         self.api_key = tk.StringVar(value=os.environ.get("DEEPSEEK_API_KEY", "") if self.provider.get()=="DeepSeek" else "")
         self.asr_mode = tk.StringVar(value=prefs.get("asr_mode", "dashscope"))
         self.asr_url = tk.StringVar(value=prefs.get("asr_base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1"))
@@ -200,6 +214,13 @@ class AIAssistantFeature(Feature):
                  insertbackground=theme.TEXT, relief="flat",font=theme.FONT_SMALL).pack(side="left",fill="x",expand=True,padx=4,ipady=4)
         self.btn_connect = self._button(row, "连接测试", self.test_connection)
         self._button(row, "保存地址与模型", self.save_settings)
+        row = tk.Frame(panel, bg=theme.PANEL)
+        row.pack(fill="x")
+        self._entry(row, "视觉模型（留空则不能看图）", self.vision_model, 0, 26)
+        tk.Label(row, text="与上面的 Base URL / API Key 共用；DeepSeek 没有图像接口，可改填通义 qwen-vl-plus。",
+                 bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
+                 anchor="w", justify="left").grid(row=1, column=1, sticky="w", padx=(10, 4), pady=(2, 6))
+        row.columnconfigure(1, weight=1)
         tk.Checkbutton(panel, text="录音转写 API（独立语音服务，可选）", variable=self.cloud_voice,
             command=self._toggle_voice_config, bg=theme.PANEL, fg=theme.TEXT_DIM, selectcolor=theme.BG,
             activebackground=theme.PANEL, font=theme.FONT_SMALL).pack(anchor="w")
@@ -217,7 +238,8 @@ class AIAssistantFeature(Feature):
         split.add(left,weight=3);split.add(right,weight=3)
         self.peer = tk.Label(left,text="",bg=theme.PANEL,fg=theme.ACCENT,font=theme.FONT_SMALL,anchor="w")
         self.peer.pack(fill="x")
-        tk.Label(left,text="输入指令，例如：前进1秒，然后右转1秒，最后张开夹爪。",
+        tk.Label(left,text="输入指令，例如：前进1秒，然后右转1秒，最后张开夹爪；"
+                 "也可以问：前面有人吗、离障碍多远、做个开心的表情。",
                  bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL,anchor="w",wraplength=500).pack(fill="x",pady=4)
         self.command = tk.Text(left,height=4,bg=theme.BG,fg=theme.TEXT,insertbackground=theme.TEXT,
                                relief="flat",font=theme.FONT,wrap="word")
@@ -233,7 +255,9 @@ class AIAssistantFeature(Feature):
         self.btn_record = self._button(row,"录音并执行",self.toggle_recording)
         self._button(row,"取消 AI 请求",self.stop_all,theme.WARN)
         tk.Label(left,text="系统听写会填入文本，点击发送后执行。录音按钮需配置独立语音 API；最长15秒。\n"
-            "支持前后/平移/转向、云台和夹爪动作；距离与角度按速度时间估算。切页、失焦或断线会取消 AI 任务。",
+            "支持前后/平移/转向、云台和夹爪动作；距离与角度按速度时间估算。\n"
+            "还可先看图、测雷达、显示表情再动作：三个工具都不移动底盘，需要「视觉模型」有值才能看图。\n"
+            "切页、失焦或断线会取消 AI 任务。",
             bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL,justify="left",wraplength=510).pack(fill="x",pady=4)
         self.status = tk.Label(left,text=self._status,bg=theme.PANEL,fg=theme.ACCENT,font=theme.FONT_SMALL,
                                justify="left",anchor="w",wraplength=510)
@@ -246,7 +270,8 @@ class AIAssistantFeature(Feature):
         self.result.config(yscrollcommand=scroll.set)
         self.cam = VehicleVideo(right,self.ctx)
         self.cam.pack(fill="both",expand=True)
-        for variable in (self.provider,self.base_url,self.model,self.api_key,self.asr_mode,self.asr_url,self.asr_model,self.asr_key):
+        for variable in (self.provider,self.base_url,self.model,self.vision_model,self.api_key,
+                         self.asr_mode,self.asr_url,self.asr_model,self.asr_key):
             variable.trace_add("write",self._configuration_changed)
 
     def _configuration_changed(self,*_args):
@@ -274,8 +299,9 @@ class AIAssistantFeature(Feature):
 
     def _provider_changed(self,_event=None):
         self.stop_all()
-        base,model = PROVIDERS.get(self.provider.get(),("",""))
+        base,model,vision = PROVIDERS.get(self.provider.get(),("","",""))
         self.base_url.set(base);self.model.set(model);self.api_key.set("")
+        self.vision_model.set(vision)
 
     def _toggle_voice_config(self):
         if self.cloud_voice.get():
@@ -286,6 +312,7 @@ class AIAssistantFeature(Feature):
     def save_settings(self):
         try:
             save_preferences(PREFERENCES,dict(provider=self.provider.get(),base_url=self.base_url.get(),model=self.model.get(),
+                vision_model=self.vision_model.get(),
                 asr_base_url=self.asr_url.get(),asr_model=self.asr_model.get(),asr_mode=self.asr_mode.get()))
             self._set_status("已保存地址与模型；API Key 不写入配置或日志。")
         except (OSError,ValueError) as exc:
@@ -293,6 +320,13 @@ class AIAssistantFeature(Feature):
 
     def _settings(self):
         return AISettings(self.base_url.get().strip(),self.model.get().strip(),self.api_key.get().strip())
+
+    def _vision_settings(self):
+        """看图用的模型配置；没填视觉模型就返回 None（工具会说明原因）。"""
+        model = self.vision_model.get().strip()
+        if not model:
+            return None
+        return AISettings(self.base_url.get().strip(), model, self.api_key.get().strip())
 
     def _can_request(self):
         if self.closed or self.busy or self.runner.motion_active or self._recording:
@@ -339,11 +373,79 @@ class AIAssistantFeature(Feature):
         if execute and (not self.ctx.state.get("ws_connected") or not self.ctx.state.get("cam_connected")):
             self._set_status("请先连接小车并等待实时画面；离线时可用“仅生成动作”。");return
         try:
-            client=AIClient(self._settings());prompt=build_system_prompt(self.task_config())
+            client=AIClient(self._settings())
+            vision=self._vision_settings()
+            prompt=build_system_prompt(self.task_config(),tools=tool_catalog_text(),rounds=TOOL_ROUNDS)
         except (ValueError,TypeError) as exc:self._set_status(str(exc));return
         self._new_request();cancel=self._cancel
+        vehicle=self._request_vehicle
+        planner=ToolCallingPlanner(client,self._toolbox(vehicle,vision),max_rounds=TOOL_ROUNDS,
+                                   notify=lambda note:self._note(note,vehicle))
         self._append("你",text);self._set_status("正在理解指令并生成动作…")
-        self._launch("plan",lambda:client.plan(text,prompt,cancel_event=cancel),execute)
+        def work():
+            raw=planner.plan(text,prompt,cancel_event=cancel)
+            return raw,tuple(planner.trace)
+        self._launch("plan",work,execute)
+
+    # ---------- 只读/表达工具：表情、画面、雷达（都不动底盘）----------
+    def monitor_for(self,vehicle_id):
+        """该车专属的雷达快照容器；切车后各自保留自己的最新帧。"""
+        vid=vehicle_id or self.ctx.active_vehicle_id or ""
+        monitor=self._monitors.get(vid)
+        if monitor is None:
+            monitor=self._monitors[vid]=LaserMonitor()
+        return monitor
+
+    def ros_subscriptions(self):
+        # 与巡航共用同一条实时通路；AI 只读快照，不绘制、不进界面队列。
+        return {"/scan_raw":100}
+
+    def realtime_ros_handlers_for(self,vehicle_id):
+        return {"/scan_raw":self.monitor_for(vehicle_id).update}
+
+    def reset_realtime_ros_for(self,vehicle_id):
+        monitor=self._monitors.get(vehicle_id)
+        if monitor is not None: monitor.reset()
+
+    def _toolbox(self,vehicle_id,vision=None):
+        """把三个工具接到这台车的实际通路上。
+
+        发布表情走 rosbridge；雷达读上面那份快照；画面直接向车端
+        web_video_server 取一帧快照，不复用界面解码队列。
+
+        ``vision`` 是提交指令时在界面线程取好的视觉模型配置（None 表示未配置）。
+        工具在后台线程执行，不能再读 Tk 变量。
+        """
+        bridge=self.ctx.bridge_for(vehicle_id)
+        config=self.ctx.config_for(vehicle_id)
+        car=config.get("car") or {}
+        topic=(config.get("camera") or {}).get("default_topic","/image_raw")
+        monitor=self.monitor_for(vehicle_id)   # 在界面线程先建好，回调已有绑定的那一份
+        def publish_emotion(emotion,seconds):
+            advertise=getattr(bridge,"advertise",None)
+            if callable(advertise):
+                try: advertise(EMOTION_TOPIC,EMOTION_TYPE)
+                except Exception: pass
+            payload={"emotion":emotion,"duration_seconds":float(seconds),"loop_count":1}
+            return bridge.publish(EMOTION_TOPIC,{"data":json.dumps(payload,ensure_ascii=False)})
+        def snapshot():
+            # 先看配置再取流：没有视觉模型就不必去车端要这一帧。
+            if vision is None:
+                raise ToolError(NO_VISION)
+            if not car.get("host"):
+                raise ToolError("没有车辆地址，取不到画面")
+            return fetch_snapshot(car["host"],int(car.get("http_port",8080) or 8080),topic)
+        def describe(image,question,cancel_event):
+            if vision is None:
+                raise ToolError(NO_VISION)
+            try:
+                return AIClient(vision,VISION_TIMEOUT).describe_image(image,question,cancel_event=cancel_event)
+            except AICancelled: raise
+            except (AIError,ValueError) as exc:
+                raise ToolError("视觉模型调用失败：%s"%exc) from None
+        return AIToolbox(publish_emotion=publish_emotion,
+                         scan=monitor.snapshot,
+                         snapshot=snapshot,describe=describe,log=self.ctx.log)
 
     def execute_plan(self):
         task = self._ai.peek(self.ctx.active_vehicle_id)
@@ -450,7 +552,8 @@ class AIAssistantFeature(Feature):
             if kind=="test":self._set_status("API 已连接，可发送指令。");self._append("连接测试",value)
             elif kind=="plan":
                 target=self._request_vehicle if self._request_vehicle is not None else self.ctx.active_vehicle_id
-                try:plan=parse_plan(value,self.ctx.config_for(target))
+                raw,trace=value if isinstance(value,tuple) else (value,())
+                try:plan=parse_plan(raw,self.ctx.config_for(target))
                 except (ValueError,TypeError) as exc:
                     self._set_status("动作未执行："+str(exc));self._append("动作校验",str(exc));continue
                 # 计划写到它所属的车，而不是「收到回复时正被选中的车」。
@@ -458,6 +561,7 @@ class AIAssistantFeature(Feature):
                 owner.plan,owner.plan_identity=plan,self._car_identity(target)
                 if target != self.ctx.active_vehicle_id:
                     continue
+                for line in trace:self._append("工具",line)
                 self._append("AI",plan.response+"\n"+plan.summary)
                 self._set_status("动作已生成。" if plan.actions else "AI 回复完成，无可执行动作。")
                 if extra and plan.actions:self.execute_plan()

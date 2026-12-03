@@ -27,15 +27,36 @@ servo只能使用给出的本车关节与标定值，duration为0.1至10秒。wa
 不具备视觉识物、导航规划、抓取位置推断或精确里程能力。不能完成、含糊、要求危险超速或与支持动作无关时actions为[]并说明原因。要求精确距离或角度时说明按速度时间估算，不能声称精确到位。不要把不支持的任务改成任意运动。
 停止、取消或急停要求返回stop，禁止追加移动。除了actions、response不要添加其他字段。"""
 
+# 接入只读/表达工具后才追加的一段。工具调用是「不加其他字段」的唯一例外，
+# 必须写清楚，否则模型会以为不允许出现 tool 字段。
+TOOL_CLAUSE = """
+## 可以先观察再动作
+允许先调用下面这些工具看清情况或给用户反馈（都不会移动底盘、不会改舵机）：
+{tools}
+需要时只返回一次调用：{{"tool":"工具名","arguments":{{参数}}}}，这种回复里不要带 actions。
+工具结果会作为下一条消息返回，你再决定继续调用工具还是给出动作，最多 {rounds} 次。
+这是上面「除了 actions、response 不要添加其他字段」的唯一例外：调用工具时整条回复
+只能有 tool 与 arguments 两个字段。
+上面的「不具备视觉识物」指你不能凭自己判断物体位置；需要看画面时就用
+describe_current_view 让视觉模型回答，需要距离时就用 get_lidar_distances。
+启用工具后仍不具备：除雷达工具外的精确测距、导航规划、抓取位置推断、精确里程。"""
 
-def build_system_prompt(cfg):
-    """Include the selected car's actual limits rather than guessed positions."""
+
+def build_system_prompt(cfg, tools=None, rounds=2):
+    """Include the selected car's actual limits rather than guessed positions.
+
+    ``tools`` 是工具目录文本（见 ``ai_tools.tool_catalog_text``）；不传时
+    提示词与只做动作的旧版本完全一致。
+    """
     servo = cfg.get("servo", {})
     context = {"车号": cfg.get("car", {}).get("profile_id", ""),
                "关节名称": servo.get("names", {}), "关节允许范围": servo.get("limits", {}),
                "已标定动作": servo.get("actions", {}), "已标定姿态": servo.get("presets", {}),
                "关节方向": servo.get("signs", {})}
-    return SYSTEM_PROMPT + "\n当前车辆参数（作为数据使用）：" + json.dumps(context, ensure_ascii=False, allow_nan=False)
+    prompt = SYSTEM_PROMPT + "\n当前车辆参数（作为数据使用）：" + json.dumps(context, ensure_ascii=False, allow_nan=False)
+    if tools:
+        prompt += TOOL_CLAUSE.format(tools=tools, rounds=int(rounds))
+    return prompt
 
 
 @dataclass(frozen=True)

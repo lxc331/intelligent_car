@@ -14,8 +14,13 @@ from urllib import error, parse, request
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
-PREFERENCE_KEYS = frozenset(("provider", "base_url", "model", "asr_provider",
-                            "asr_base_url", "asr_model", "asr_mode"))
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+PREFERENCE_KEYS = frozenset(("provider", "base_url", "model", "vision_model",
+                            "asr_provider", "asr_base_url", "asr_model", "asr_mode"))
+VISION_PROMPT = (
+    "你是一台轮式小车的视觉助手。只根据图像里真实可见的内容，用中文简洁回答用户"
+    "关于画面的问题，一般不超过 80 字。看不清、被遮挡或画面里没有该物体时直接说"
+    "看不清或没有，不要推测，不要编造距离、地点或文字。")
 
 
 class AIError(RuntimeError):
@@ -59,6 +64,50 @@ def _text(value, label, limit):
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError("%s包含控制字符" % label)
     return value.strip()
+
+
+def _messages(value):
+    """多轮对话的边界检查：只接受 system/user/assistant 与本适配器支持的部件。"""
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= 24:
+        raise ValueError("对话消息数量无效")
+    total, result = 0, []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("对话消息格式无效")
+        role, content = item.get("role"), item.get("content")
+        if role not in ("system", "user", "assistant"):
+            raise ValueError("对话角色无效")
+        if isinstance(content, str):
+            if not content.strip() or len(content) > 16000:
+                raise ValueError("对话内容为空或过长")
+            total += len(content)
+        elif isinstance(content, (list, tuple)):
+            if not 1 <= len(content) <= 8:
+                raise ValueError("对话消息部件数量无效")
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") not in ("text", "image_url"):
+                    raise ValueError("对话消息部件无效")
+            total += 2048
+        else:
+            raise ValueError("对话内容格式无效")
+        result.append({"role": role, "content": content})
+    if total > 64000:
+        raise ValueError("对话内容过长")
+    return result
+
+
+def _image_data_url(image_bytes):
+    """校验画面字节并转成 data URL；只接受 JPEG/PNG，避免把任意文件发给服务端。"""
+    if not isinstance(image_bytes, (bytes, bytearray)) or not 64 <= len(image_bytes) <= MAX_IMAGE_BYTES:
+        raise ValueError("画面数据为空或超过 3 MB")
+    payload = bytes(image_bytes)
+    if payload[:2] == b"\xff\xd8":
+        mime = "image/jpeg"
+    elif payload[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+    else:
+        raise ValueError("只支持 JPEG 或 PNG 画面")
+    return "data:%s;base64,%s" % (mime, base64.b64encode(payload).decode("ascii"))
 
 
 @dataclass(frozen=True)
@@ -177,6 +226,28 @@ class AIClient:
             raise ValueError("动作提示词为空或过长")
         return self._chat([{"role": "system", "content": system_prompt},
                            {"role": "user", "content": text.strip()}], 2048, cancel_event)
+
+    def chat(self, messages, max_tokens=2048, cancel_event=None):
+        """继续一段对话（工具结果回传用）；不接受空对话或未知角色。"""
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 8192:
+            raise ValueError("max_tokens 应为 1–8192")
+        return self._chat(_messages(messages), max_tokens, cancel_event)
+
+    def describe_image(self, image_bytes, question, cancel_event=None):
+        """把一帧画面交给视觉模型回答问题；返回纯文本描述。"""
+        if not isinstance(question, str) or not question.strip() or len(question) > 400:
+            raise ValueError("请提供不超过 400 字的画面问题")
+        payload = dict(model=self.settings.model, stream=False, max_tokens=600,
+                       messages=[{"role": "system", "content": VISION_PROMPT},
+                                 {"role": "user", "content": [
+                                     {"type": "text", "text": question.strip()},
+                                     {"type": "image_url",
+                                      "image_url": {"url": _image_data_url(image_bytes)}}]}])
+        # 视觉模型不一定接受文本模型的 thinking 开关，这里按最保守的请求体发送。
+        text = self._content(self._json_request(payload, cancel_event))
+        if len(text) > 2000:
+            raise AIError("视觉模型回答过长，请把问题问得更具体")
+        return text
 
     def transcribe(self, wav_bytes, model, *, mode="openai", cancel_event=None):
         if parse.urlsplit(self.settings.base_url).hostname.lower() == "api.deepseek.com":
