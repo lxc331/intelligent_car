@@ -34,10 +34,33 @@ class MappingRecord:
 
     def flush(self):
         with self._lock:
-            # 每个进程一个临时文件名，避免与其它进程/线程的半成品互相覆盖。
-            temporary = self.folder / ("操作记录.json.%d.tmp" % os.getpid())
-            temporary.write_text(json.dumps(self.report, ensure_ascii=False, indent=2), encoding="utf-8")
-            temporary.replace(self.folder / "操作记录.json")
+            # Windows may briefly reject os.replace when antivirus/indexing
+            # opens the freshly written file. Unique names also cover multiple
+            # record instances in one process.
+            temporary = self.folder / (
+                "操作记录.json.%d.%d.%d.tmp" %
+                (os.getpid(), threading.get_ident(), time.monotonic_ns()))
+            try:
+                temporary.write_text(
+                    json.dumps(self.report, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+                for attempt in range(6):
+                    try:
+                        os.replace(temporary, self.folder / "操作记录.json")
+                        break
+                    except PermissionError:
+                        if attempt == 5:
+                            raise
+                        time.sleep(.02 * (attempt + 1))
+            finally:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # The final PermissionError above remains the actionable
+                    # error; a cleanup failure must not hide it.
+                    pass
 
     def frame(self, label, frame):
         if frame:

@@ -85,6 +85,25 @@ class MappingRecordTests(unittest.TestCase):
             self.assertEqual(len(report["events"]), 1 + 4 * 120)
             self.assertEqual([p.name for p in Path(folder).glob("*.tmp")], [])
 
+    def test_windows_transient_replace_lock_is_retried(self):
+        with tempfile.TemporaryDirectory() as folder:
+            record = MappingRecord(folder, Camera(), None)
+            real_replace = __import__("os").replace
+            calls = []
+
+            def flaky_replace(source, target):
+                calls.append((source, target))
+                if len(calls) == 1:
+                    raise PermissionError("temporarily locked")
+                return real_replace(source, target)
+
+            with patch("carapp.core.mapping_record.os.replace",
+                       side_effect=flaky_replace):
+                record.event("重试写入")
+            self.assertEqual(len(calls), 2)
+            report = json.loads((Path(folder)/"操作记录.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["events"][-1]["text"], "重试写入")
+
 
 if __name__ == "__main__":
     unittest.main()
