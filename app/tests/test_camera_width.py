@@ -72,5 +72,53 @@ class SessionCameraWidthTests(unittest.TestCase):
         self.assertFalse(session.set_camera_width(640), "同值不重建")
 
 
+class CameraQualityTests(unittest.TestCase):
+    """JPEG 拉流质量：默认 75，0/None 退回服务端默认，png 不带该参数。"""
+
+    def test_default_url_carries_quality_75(self):
+        stream = CameraStream("127.0.0.1", 8080, "/image_raw", "jpeg", None)
+        self.assertIn("&quality=75", stream.url)
+        self.assertEqual(stream.quality, 75)
+
+    def test_zero_omits_quality(self):
+        stream = CameraStream("127.0.0.1", 8080, "/image_raw", "jpeg", None, quality=0)
+        self.assertNotIn("quality=", stream.url)
+        self.assertEqual(stream.quality, 0)
+
+    def test_none_omits_quality(self):
+        stream = CameraStream("127.0.0.1", 8080, "/image_raw", "jpeg", None, quality=None)
+        self.assertNotIn("quality=", stream.url)
+
+    def test_png_never_carries_quality(self):
+        stream = CameraStream("127.0.0.1", 8080, "/image_raw", "png", None, quality=75)
+        self.assertNotIn("quality=", stream.url)
+        self.assertIn("type=png", stream.url)
+
+    def test_quality_and_width_coexist(self):
+        stream = CameraStream("127.0.0.1", 8080, "/image_raw", "jpeg", None,
+                              width=480, quality=60)
+        self.assertIn("&quality=60", stream.url)
+        self.assertTrue(stream.url.endswith("&width=480&height=-1"), stream.url)
+
+    def test_out_of_range_is_clamped(self):
+        self.assertEqual(CameraStream("h", 1, "/t", "jpeg", None, quality=150).quality, 100)
+        self.assertEqual(CameraStream("h", 1, "/t", "jpeg", None, quality=-5).quality, 0)
+        self.assertEqual(CameraStream("h", 1, "/t", "jpeg", None, quality="abc").quality, 0)
+
+
+class SessionCameraQualityTests(unittest.TestCase):
+    def test_quality_reaches_the_stream_and_defaults_to_75(self):
+        session = make_session("HW-A", "192.168.167.118", stream=True)
+        self.addCleanup(session.stop)
+        session.start()
+        self.assertEqual(session.camera.quality, 75)
+        session.stop()
+
+        session = make_session("HW-Q", "192.168.167.118", stream=True, camera_quality=0)
+        self.addCleanup(session.stop)
+        session.start()
+        self.assertEqual(session.camera.quality, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

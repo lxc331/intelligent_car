@@ -68,6 +68,7 @@ class App:
             camera_topic=cfg["camera"].get("default_topic", "/image_raw"),
             camera_mode="jpeg" if HAS_PIL else "png",
             camera_width=cfg["camera"].get("width") or 0,
+            camera_quality=cfg["camera"].get("quality", 75),
             base_topic=cfg["base"].get("topic", "/controller/cmd_vel"),
             log=self.log,
             on_message=self._on_session_message,

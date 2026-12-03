@@ -39,6 +39,7 @@ class RosBridge:
         self._thread = None
         self._subs = {}          # topic -> throttle_ms
         self._sub_types = {}     # topic -> explicit type, usable before publishers start
+        self._pub_types = {}     # topic -> 已声明的发布类型，重连后补发
         self._svc_waiters = {}   # id -> callback
         self._svc_seq = 0
 
@@ -94,6 +95,18 @@ class RosBridge:
     def publish(self, topic, msg):
         return self._send({"op": "publish", "topic": topic, "msg": msg})
 
+    def advertise(self, topic, message_type):
+        """先声明话题类型，再 publish。
+
+        ``/lcd_display/emotion`` 这类话题只有订阅者、没有发布者，rosbridge
+        不一定能从图里推断出类型；显式 advertise 一次更稳。声明过的类型会
+        在重连后自动补发，避免断线重连后第一次发布丢失。
+        """
+        if not topic or not message_type:
+            return False
+        self._pub_types[topic] = message_type
+        return self._send({"op": "advertise", "topic": topic, "type": message_type})
+
     def subscribe(self, topic, throttle_ms=0, *, message_type=None):
         self._subs[topic] = throttle_ms
         if message_type is not None:
@@ -110,6 +123,7 @@ class RosBridge:
         """清空订阅表；连接即将关闭时用，不再逐个发 unsubscribe。"""
         self._subs.clear()
         self._sub_types.clear()
+        self._pub_types.clear()
 
     def _subscription_payload(self, topic, throttle_ms):
         payload = {"op": "subscribe", "topic": topic}
@@ -183,6 +197,9 @@ class RosBridge:
                 # 重连后把之前的订阅补回来
                 for topic, throttle in list(self._subs.items()):
                     ws.send_text(json.dumps(self._subscription_payload(topic, throttle)))
+                for topic, message_type in list(self._pub_types.items()):
+                    ws.send_text(json.dumps({"op": "advertise", "topic": topic,
+                                             "type": message_type}))
                 ws.sock.settimeout(None)
                 threading.Thread(target=self._heartbeat, args=(ws, heartbeat_done),
                                  name="ros-heartbeat:%s" % self.label, daemon=True).start()

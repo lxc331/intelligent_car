@@ -5,6 +5,9 @@
     jpeg —— 需要 Pillow 解码（画质好、带宽约 4~6 Mbps、约 10 fps）
     png  —— 用 Tk 自带解码，零依赖（带宽约 20 Mbps、约 7 fps）
 
+JPEG 模式默认带 quality=75：车端 q95 每帧约 138 KB，q75 约减半，
+画面在 480 宽下看不出差别；改成 0 则退回服务端默认值。
+
 线程只负责"拆帧 + 计数 + 可选落盘"，解码交给 UI 主线程，避免 Tk 跨线程崩溃。
 """
 
@@ -13,11 +16,27 @@ import queue
 import struct
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 JPEG_SOI = b"\xff\xd8"
 JPEG_EOI = b"\xff\xd9"
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+# web_video_server 的 quality 默认 95；降到 75 时车端 JPEG 编码负担和空口占用
+# 都明显下降，画面细节在 480 宽下几乎看不出差别。
+DEFAULT_QUALITY = 75
+
+
+def normalize_quality(value):
+    """把配置里的质量值收敛成 0（不追加参数）或 1-100。"""
+    try:
+        quality = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if quality <= 0:
+        return 0
+    return max(1, min(100, quality))
 
 
 def parse_size(payload, mode):
@@ -52,7 +71,7 @@ def parse_size(payload, mode):
 class CameraStream(threading.Thread):
     RETRY_SECONDS = 3
     def __init__(self, host, http_port, topic, mode, frame_q, log=None, connection_guard=None,
-                 frame_handler=None, width=0):
+                 frame_handler=None, width=0, quality=DEFAULT_QUALITY):
         super().__init__(daemon=True, name="camera")
         self.host = host
         self.http_port = http_port
@@ -61,6 +80,9 @@ class CameraStream(threading.Thread):
         # 画面宽度（像素）；0 表示不缩放，直接用相机原始分辨率。
         # web_video_server 支持 width/-1 的组合：只给宽度，高度按原始比例算。
         self.width = max(0, int(width or 0))
+        # JPEG 质量（1-100）；0 表示不追加该参数，用服务端默认值。
+        # 只在 jpeg 模式生效：png 是无损格式，没有质量档位。
+        self.quality = normalize_quality(quality)
         self.frame_q = frame_q
         self.log = log or (lambda text: None)
         self.connection_guard = connection_guard
@@ -68,6 +90,8 @@ class CameraStream(threading.Thread):
 
         self.url = "http://%s:%d/stream?topic=%s&type=%s" % (
             host, http_port, topic, "mjpeg" if mode == "jpeg" else "png")
+        if self.mode == "jpeg" and self.quality:
+            self.url += "&quality=%d" % self.quality
         if self.width:
             self.url += "&width=%d&height=-1" % self.width
 
@@ -294,3 +318,48 @@ class CameraStream(threading.Thread):
                 except Exception:
                     pass
             threading.Thread(target=close_response, daemon=True).start()
+
+
+MAX_SNAPSHOT_BYTES = 3 * 1024 * 1024
+SNAPSHOT_TIMEOUT = 6.
+
+
+def snapshot_url(host, http_port, topic="/image_raw", width=0):
+    """web_video_server 的单帧快照地址；不启动 MJPEG 流。
+
+    默认沿用车上文档里的 ``/snapshot?topic=`` 原始分辨率写法；给出 width 时
+    才追加缩放参数。
+    """
+    url = "http://%s:%d/snapshot?topic=%s" % (host, int(http_port),
+                                             urllib.parse.quote(topic, safe="/"))
+    if width:
+        url += "&width=%d" % int(width)
+    return url
+
+
+def fetch_snapshot(host, http_port, topic="/image_raw", *, timeout=SNAPSHOT_TIMEOUT,
+                   max_bytes=MAX_SNAPSHOT_BYTES, opener=None, width=0):
+    """取一帧 JPEG 快照给视觉模型用。
+
+    只下载、不解码，也不碰界面队列：调用方应在后台线程调用。返回的字节以
+    ``\\xff\\xd8`` 开头（JPEG），可以直接做 base64 放进多模态请求。
+    """
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("没有可用的车辆地址")
+    if not topic.startswith("/") or any(char.isspace() for char in topic):
+        raise ValueError("图像话题名称无效")
+    open_url = opener.open if opener is not None else urllib.request.urlopen
+    request = urllib.request.Request(snapshot_url(host.strip(), http_port, topic, width),
+                                     headers={"User-Agent": "ClawPi-Desktop-AI/1"})
+    try:
+        with open_url(request, timeout=timeout) as response:
+            payload = response.read(max_bytes + 1)
+    except Exception as exc:
+        raise ValueError("取画面失败：%s" % str(exc)[:80]) from None
+    if not payload:
+        raise ValueError("画面为空")
+    if len(payload) > max_bytes:
+        raise ValueError("画面过大（超过 %d MB）" % (max_bytes // (1024 * 1024)))
+    if not (payload.startswith(JPEG_SOI) or payload.startswith(PNG_SIG)):
+        raise ValueError("画面既不是 JPEG 也不是 PNG")
+    return payload

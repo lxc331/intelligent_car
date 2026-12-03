@@ -9,7 +9,7 @@
 · 后面要加"每车不同的摄像头话题/限速"，只改工厂，不动会话本身。
 """
 
-from carapp.core.camera import CameraStream
+from carapp.core.camera import DEFAULT_QUALITY, CameraStream, normalize_quality
 from carapp.core.realtime_ros import RealtimeRosDelivery
 from carapp.core.rosbridge import RosBridge
 from carapp.core.vehicle_session import (DEFAULT_MAX_SPEED, DEFAULT_MAX_TURN,
@@ -35,6 +35,7 @@ class VehicleSessionFactory:
 
     def __init__(self, *, ws_port=9090, http_port=8080,
                  camera_topic="/image_raw", camera_mode="jpeg", camera_width=0,
+                 camera_quality=DEFAULT_QUALITY,
                  base_topic="/controller/cmd_vel",
                  log=None, on_message=None,
                  identity_provider_factory=None, calibration_for=None,
@@ -48,6 +49,8 @@ class VehicleSessionFactory:
         self.camera_mode = camera_mode
         # 画面宽度（0=原始）：新建会话也沿用当前设置，切车/加车不会掉回原分辨率。
         self.camera_width = max(0, int(camera_width or 0))
+        # JPEG 质量（0=服务端默认）；新建会话沿用，改完需要重启 app 生效。
+        self.camera_quality = normalize_quality(camera_quality)
         self.base_topic = base_topic
         self.log = log or (lambda text: None)
         self.on_message = on_message
@@ -98,6 +101,7 @@ class VehicleSessionFactory:
             camera_topic=camera_topic or self.camera_topic,
             camera_mode=self.camera_mode,
             camera_width=self.camera_width,
+            camera_quality=self.camera_quality,
             base_topic=self.base_topic,
             sta_ssid=profile.get("sta_ssid", "") if transport == "sta" else "",
             calibration=calibration,
