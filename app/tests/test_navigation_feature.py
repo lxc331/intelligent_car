@@ -201,14 +201,50 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertFalse(any(word in text for text in texts
                              for word in ("广播", "横向", "纵向")))
 
-    def test_cruise_pick_default_is_disabled_and_creates_no_detector(self):
-        task = self.feature._task()
-        self.assertFalse(task.config()["navigation"]["route_pick"]["enabled"])
-        task.begin_cruise()
-        self.assertIsNone(task.block_watch)
-        task._supervise_cruise()
-        self.assertIsNone(task.block_watch)
-        task.end_cruise()
+    def test_signal_panel_shows_broadcast_receiver_state(self):
+        class _Receiver:
+            port = 8765
+            running = True
+
+            def __init__(self, snapshot):
+                self._snapshot = snapshot
+
+            def snapshot(self):
+                return dict(self._snapshot)
+
+        self.feature.active = False
+        self.feature.__dict__["_broadcast_receiver"] = _Receiver(dict(
+            state={"type": "traffic_signal", "h": "red", "v": "green", "seq": 7},
+            peer="192.168.167.60", age=.4, packets=12, bad=0,
+            stale=False, error=None))
+        self.feature._render_signal_broadcast()
+        text = self.feature.signal_broadcast.cget("text")
+        self.assertIn("0.4s 前", text)
+        self.assertIn("192.168.167.60", text)
+        self.assertIn("12 包", text)
+        self.assertIn("横向 红 · 纵向 绿", text)
+
+        self.feature.__dict__["_broadcast_receiver"] = _Receiver(dict(
+            state=None, peer=None, age=None, packets=0, bad=0,
+            stale=True, error=None))
+        self.feature._render_signal_broadcast()
+        self.assertIn("未收到报文",
+                      self.feature.signal_broadcast.cget("text"))
+
+        self.feature.__dict__["_broadcast_receiver"] = _Receiver(dict(
+            state={"h": "red", "v": "red"}, peer="192.168.167.60", age=5.2,
+            packets=12, bad=2, stale=True, error=None))
+        self.feature._render_signal_broadcast()
+        text = self.feature.signal_broadcast.cget("text")
+        self.assertIn("已超时", text)
+        self.assertIn("坏包 2", text)
+
+        self.feature.__dict__["_broadcast_receiver"] = None
+        self.feature.__dict__["_signal_start_error"] = "绑定端口 8765 失败"
+        self.feature._render_signal_broadcast()
+        text = self.feature.signal_broadcast.cget("text")
+        self.assertIn("监听未启动", text)
+        self.assertIn("绑定端口", text)
 
     def test_initial_pose_failure_keeps_the_session_alive(self):
         self.feature._handle_event(dict(operation="initial_pose", result={}, error="地图与定位服务尚未激活", target=self.feature.goal))

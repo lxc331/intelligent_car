@@ -1,7 +1,6 @@
 """Import a saved map, localize, preview a path and explicitly navigate to a goal."""
 import json
 import math
-import importlib.util
 import os
 from pathlib import Path
 import queue
@@ -14,10 +13,8 @@ from datetime import datetime
 from tkinter import filedialog, simpledialog, ttk
 
 from carapp.config import APP_DIR, DEFAULTS, avoid_settings, save_preferences
-from carapp.core import nav_pick
-from carapp.core.block_watch import BlockWatch, block_limits
 from carapp.core.credentials import local_password
-from carapp.core.cruise_state import CruiseStateMachine, PRIORITY_PICK
+from carapp.core.cruise_state import CruiseStateMachine
 from carapp.core.drawn_route import (clean_stroke, fit_stroke,
                                      stroke_length, validate_stroke)
 from carapp.core.laser_scan import LaserMonitor
@@ -26,7 +23,7 @@ from carapp.core.navigation_path import checked_path, interpolate
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.navigation_map import load_navigation_map, valid_target
 from carapp.core.navigation_record import NavigationRecord
-from carapp.core.pick_reference import frame_topic_ok
+from carapp.core.signal_receiver import lamp_state
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
@@ -63,13 +60,8 @@ _NAV_FIELDS = frozenset((
     "stop_traffic_checkpoint", "update_traffic_checkpoint",
     "motion_interlock",
     "_auto",
-    # 沿路线巡航的中断状态机与沿途色块检测（夹取借它「暂停—执行—继续」）。
-    "cruise", "block_watch", "_picking", "_pick_slot", "_pick_thread", "_pick_log",
-    "_pick_until", "_block_log_at", "begin_cruise", "end_cruise", "gate_hold",
-    "_supervise_cruise", "_route_pick", "_watch", "_begin_pick", "_wait_paused",
-    "_wait_pick_ready",
-    "_flush_pick_log", "_log_block", "_pick_problem", "_pick_camera", "_pick_odometry",
-    "_pick_failed", "_pick_pose", "_pick_pose_at",
+    # 沿路线巡航的中断状态机（红绿灯、避障、会车共用「暂停—执行—继续」）。
+    "cruise", "begin_cruise", "end_cruise", "gate_hold", "_supervise_cruise",
 ))
 
 # 两种路线规划方式：拖拽手绘 vs 逐点打点（单链表逐段连接）。
@@ -172,21 +164,8 @@ class NavigationTask(VehicleTask):
         self._checkpoint_camera_active = False
         # 「启用导航」的自动链路按车存放：两台车可以同时各自在启动途中。
         self._auto = dict(stage="idle", vehicle_id=vehicle_id, since=0.)
-        # 沿路线巡航的中断状态机：夹取（以及后续的会车）借它「暂停—执行—继续」。
+        # 沿路线巡航的中断状态机：红绿灯、避障、会车借它「暂停—执行—继续」。
         self.cruise = CruiseStateMachine()
-        self.block_watch = None
-        self._pick_log = queue.Queue()
-        self._pick_slot = {}
-        self._picking = False
-        self._pick_thread = None
-        self._pick_until = 0.
-        # 一次夹取没做成就不再反复试：原地每 2 秒重试只会重复失败，
-        # 还要反复停车。重新「开始导航」或下一段巡航才复位。
-        self._pick_failed = False
-        # 最后一次已知位姿：暂停后定位刷新会变慢，夹取沿用它能避免误判过期。
-        self._pick_pose = None
-        self._pick_pose_at = 0.
-        self._block_log_at = 0.
 
     @staticmethod
     def _identity_of(feature, vehicle_id):
@@ -288,35 +267,8 @@ class NavigationTask(VehicleTask):
 
     def accept_frame(self, timestamp, payload, mode):
         self._last_frame = timestamp, payload, mode
-        # 巡航态（含被占位暂停、等待恢复）期间持续喂帧：识别线程不能因为
-        # 状态机暂时 interrupted 就断粮，否则诊断日志会误报「画面里没有目标」。
-        if self.block_watch is not None and self.cruise.phase != "idle":
-            # 与「一键追踪夹取」同一条规则：只有 /image_raw 原图能用于伺服。
-            # 压缩流、带标注的结果图颜色和位置都被改过，宁可不用。
-            if frame_topic_ok(self._pick_camera()):
-                self.block_watch.submit(payload)
 
-    # ---- 沿路线巡航：被夹取打断、完成后继续剩下的路线 ----
-    def _route_pick(self):
-        return (self.config().get("navigation") or {}).get("route_pick") or {}
-
-    def _watch(self):
-        """沿途色块检测器：首次巡航时建，之后复用同一条后台线程。"""
-        if self.block_watch is None:
-            section = self._route_pick()
-            self.block_watch = BlockWatch(
-                color=section.get("block_color", "red"),
-                frames=int(section.get("block_frames", 3) or 3),
-                limits=block_limits(section))
-        return self.block_watch
-
-    def _pick_camera(self):
-        """这台车当前的相机视图；没有会话/替身缺属性时返回 None。"""
-        try:
-            return self.task_camera()
-        except Exception:
-            return None
-
+    # ---- 沿路线巡航：红绿灯/避障等中断源借状态机「暂停—执行—继续」 ----
     def _checkpoint_observer(self):
         if self._traffic_checkpoint is not None:
             return self._traffic_checkpoint
@@ -415,55 +367,6 @@ class NavigationTask(VehicleTask):
                     speed_limit=min(limits) if limits else None,
                     reason=reason, traffic_checkpoint=dict(checkpoint))
 
-    def _pick_odometry(self):
-        """夹取伺服用的位姿：优先导航自己的定位，回退会话的 /odom。
-
-        导航页显示的位姿来自 MapModel（TF + AMCL 合成），而 state["pose"] 只有
-        `/odom` 一条路——导航时 /odom 未必在更新，夹取一开始就会判「里程计无
-        数据或过期」。这里按导航实际使用的来源取，并折算成 monotonic 时间戳。
-
-        车已经暂停（租约 paused、车端不发速度），位姿不会自己变；所以暂时取不到
-        时沿用最后一次已知位姿，而不是直接中止——暂停后 TF 刷新变慢是常态。
-        """
-        try:
-            snap = self.model.snapshot()
-        except Exception:
-            snap = None
-        if snap and snap.get("pose") is not None and not snap.get("pose_stale"):
-            age = snap.get("pose_age")
-            self._pick_pose = tuple(snap["pose"])
-            self._pick_pose_at = time.monotonic() - float(age or 0.)
-            return {"pose": self._pick_pose, "seen_at": self._pick_pose_at}
-        state = self.task_state()
-        pose = state.get("pose")
-        if pose:
-            at = state.get("pose_seen_at", 0.) or time.monotonic()
-            self._pick_pose, self._pick_pose_at = tuple(pose), at
-            return {"pose": self._pick_pose, "seen_at": at}
-        if self._pick_pose is not None:
-            return {"pose": self._pick_pose, "seen_at": self._pick_pose_at}
-        return None
-
-    def _pick_problem(self):
-        """导航途中夹取的前置条件，等价于「一键追踪夹取」的 require_camera()。
-
-        页面版点按钮时会先查这三项并直接报原因；无人值守这条路以前没有，
-        于是话题不对、桥断了都只表现为「什么都没发生」。
-        """
-        if not frame_topic_ok(self._pick_camera()):
-            camera = self._pick_camera()
-            return ("实时画面不是 /image_raw 原始图像（当前 %s）"
-                    % (getattr(camera, "topic", "?") or "?"))
-        bridge = (self.ctx.bridge_for(self.vehicle_id)
-                  if callable(getattr(self.ctx, "bridge_for", None))
-                  else getattr(self.ctx, "bridge", None))
-        # 拿不到桥对象时不做判断（离线替身），能拿到就必须是连着的。
-        if bridge is not None and not getattr(bridge, "connected", False):
-            return "小车尚未连接"
-        if importlib.util.find_spec("PIL") is None:
-            return "缺少 Pillow，视觉检测不可用"
-        return ""
-
     def _cruise_log(self, text):
         """巡航态的生命周期日志；日志出口不可用时静默跳过。"""
         log = getattr(self.ctx, "log", None)
@@ -474,221 +377,30 @@ class NavigationTask(VehicleTask):
                 pass
 
     def begin_cruise(self):
-        """路线已下发：进入巡航态，开始盯前方有没有正方形小方块。"""
+        """路线已下发：进入巡航态。"""
         self.cruise.begin()
-        self._pick_until = 0.
-        self._pick_failed = False       # 新的一段巡航重新给一次机会
-        self._pick_pose, self._pick_pose_at = None, 0.
-        section = self._route_pick()
-        if section.get("enabled", True):
-            self._watch().start()
-            self._cruise_log("巡航夹取：检测已启动（%s，连续 %s 帧确认）"
-                             % (section.get("block_color", "red"),
-                                section.get("block_frames", 3)))
-        else:
-            if self.block_watch is not None:
-                self.block_watch.stop()
-                self.block_watch = None
-            self._cruise_log("巡航夹取：检测未启动（route_pick.enabled=false）")
+        self._cruise_log("巡航开始")
 
     def end_cruise(self):
-        """巡航结束（到达/取消/停止）：撤销占位并停掉色块检测。"""
-        self._cruise_log("巡航夹取：检测已停止")
+        """巡航结束（到达/取消/停止）：撤销红绿灯检查点并结束状态机。"""
         self.stop_traffic_checkpoint()
-        runner = self._pick_slot.pop("runner", None)
-        if runner is not None:
-            try:
-                runner.cancel()
-            except Exception:
-                pass
-        self._picking = False
-        self.cruise.release("pick")
         self.cruise.end()
-        if self.block_watch is not None:
-            self.block_watch.stop()
 
     def gate_hold(self):
-        """给车端租约看的占位视图：夹取期间让导航停在原地等它做完。"""
+        """给车端租约看的占位视图：红绿灯等中断期间让导航停在原地。"""
         hold = self.cruise.hold
         if hold is None:
             return dict(blocked=False, reason="")
         return dict(blocked=True, reason=hold.reason)
 
     def _supervise_cruise(self):
-        """巡航心跳：前方出现小方块就停车夹取，夹到后继续剩下的路线。"""
-        # 夹取线程不碰界面：它只往队列里写，这里在主线程统一播报。
-        self._flush_pick_log()
+        """巡航心跳：推进中断状态机，解除后在控制数据就绪时自动恢复。"""
         if self.cruise.phase == "idle":
             return
         self.cruise.step()
         if self.cruise.phase == "resuming" and self._last_goal_state == "navigating":
             # 车端已从当前位姿接上剩余路径继续跑，状态机也回到 running。
             self.cruise.observe(True)
-        section = self._route_pick()
-        if not section.get("enabled", True):
-            return
-        watch = self._watch()
-        # 诊断永远先写：即使状态机被占位、目标没接上、话题不对，现场也要能
-        # 看到「画面里到底有没有方块」，否则看起来就是「压根没检测」。
-        self._log_block(watch, section)
-        if self.cruise.phase != "running" or self._picking or self.cruise.blocked:
-            return
-        if self._pick_failed:
-            # 已经试过并失败：方块还在也先不试，等重新开始导航。
-            return
-        if self._pick_problem():
-            # 话题不对 / 断连 / 没有 Pillow：画面根本进不来，别空跑。
-            return
-        if time.monotonic() < self._pick_until:
-            return
-        if self._last_goal_state != "navigating":
-            # 目标还没接上、已暂停或已结束：这时看到方块不能去驱动底盘。
-            return
-        interlock = getattr(self.ctx, "motion_interlock", None)
-        if callable(interlock):
-            try:
-                state = interlock() or {}
-            except Exception:
-                state = {}
-            if state.get("enabled") and state.get("blocked"):
-                # 红灯/待放行时不能驱动底盘去夹取，等放行后下一轮再说。
-                return
-        blob = watch.poll()
-        if not blob:
-            return
-        self._begin_pick(blob)
-
-    def _log_block(self, watch, section):
-        """每 2 s 往日志写一条检测实况：没触发时能一眼看出卡在哪一步。"""
-        if self._picking:
-            return                      # 夹取过程另有阶段提示，这里不重复刷
-        now = time.monotonic()
-        if now - self._block_log_at < 2.:
-            return
-        self._block_log_at = now
-        log = getattr(self.ctx, "log", None)
-        if not callable(log):
-            return
-        problem = self._pick_problem()
-        hold = self.cruise.hold
-        if hold is not None:
-            state = "；巡航被占位暂停（%s）" % hold.reason
-        elif self.cruise.phase != "running":
-            state = "；状态机 %s" % self.cruise.phase
-        else:
-            state = ""
-        if problem:
-            log("巡航夹取：暂不可用——" + problem + state)
-            return
-        blob, reason = watch.sample()
-        if blob is None:
-            text = "巡航夹取：画面里没有红色目标"
-        elif reason:
-            text = ("巡航夹取：色块 x=%.2f y=%.2f 占比 %.2f%% → 忽略：%s"
-                    % (blob.get("x", 0.), blob.get("y", 0.),
-                       float(blob.get("area") or 0.) * 100, reason))
-        else:
-            text = ("巡航夹取：色块 x=%.2f y=%.2f 占比 %.2f%% → 达到门槛，累计确认帧"
-                    % (blob.get("x", 0.), blob.get("y", 0.),
-                       float(blob.get("area") or 0.) * 100))
-        log(text + state)
-
-    def _begin_pick(self, blob):
-        self._picking = True
-        self.cruise.request("pick", "发现正方形色块，停车夹取", PRIORITY_PICK)
-        self._notice("巡航中检测到正方形色块（x=%.2f y=%.2f 占比 %.3f），停车夹取。"
-                     % (blob.get("x", 0.), blob.get("y", 0.), blob.get("area", 0.)))
-        self._pick_thread = threading.Thread(target=self._pick_worker, args=(blob,),
-                                             name="nav-pick", daemon=True)
-        self._pick_thread.start()
-
-    def _wait_paused(self, timeout=2.5):
-        """等车端真的停在原地（租约暂停生效）再让夹取动作驱动底盘。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._last_goal_state in ("paused", "blocked"):
-                return True
-            if not self._picking:
-                return False
-            time.sleep(.05)
-        return False
-
-    def _wait_pick_ready(self, timeout=5.):
-        """等画面有新帧、并且拿得到一份位姿。
-
-        触发时相机可能正好在抖（现场日志里跟着就是「摄像头连接中断，3 秒后
-        重连」）。刚断流就开夹取，只会在第一帧判「画面超时」而白费一次机会。
-        """
-        deadline = time.monotonic() + timeout
-        watch = self._watch()
-        while time.monotonic() < deadline:
-            if not self._picking:
-                return False
-            snap = watch.tracker.snapshot() or {}
-            fresh = time.monotonic() - float(snap.get("seen_at") or 0.) <= .6
-            if fresh and self._pick_odometry() is not None:
-                return True
-            time.sleep(.1)
-        return False
-
-    def _flush_pick_log(self):
-        """把夹取线程攒下的提示在主线程播报（Tk 只能在主线程碰）。"""
-        while True:
-            try:
-                text, error = self._pick_log.get_nowait()
-            except queue.Empty:
-                return
-            self._notice(text, error)
-
-    def _pick_worker(self, blob):
-        vehicle_id = self.vehicle_id
-        try:
-            if not self._wait_paused():
-                self._pick_failed = True
-                self._pick_log.put(("车端没有进入暂停，取消本次自动夹取；继续剩余路线。", True))
-                return
-            self.ctx.stop_base(vehicle_id)
-            if not self._wait_pick_ready():
-                self._pick_failed = True
-                self._pick_log.put(("画面或定位没有就绪（相机可能刚断流），"
-                                    "取消本次自动夹取；继续剩余路线。", True))
-                return
-            section = self._route_pick()
-            cfg = self.config()
-            ok, detail = nav_pick.run_pick(
-                self.ctx, vehicle_id, cfg, self.car_config(),
-                section.get("block_color", "red"), self._watch().tracker,
-                status=lambda text: self._pick_log.put((text, False)),
-                distance=section.get("pick_distance"),
-                holder=self._pick_slot,
-                odometry=self._pick_odometry)
-            if not self._picking:            # 期间被「停止导航」取消了
-                return
-            if not ok:
-                # 同一次巡航不再重试：位姿/标定这类问题不会自己好，反复试只会
-                # 让车在原地每 2 秒重复「停车→失败」。
-                self._pick_failed = True
-                self._pick_log.put(("自动夹取未完成：%s；已跳过这个方块，继续剩余路线"
-                                    "（本次巡航不再自动重试）。" % detail, True))
-                return
-            self._pick_log.put(("夹取完成，继续巡航：从当前位置接上剩余路线。", False))
-            # 先冷却一段：万一没夹稳，别在原地反复停车夹取。
-            self._pick_until = time.monotonic() + float(section.get("pick_cooldown", 5.))
-        except Exception as exc:
-            self._pick_failed = True
-            self._pick_log.put(("自动夹取异常：%s；继续剩余路线（本次巡航不再自动重试）。"
-                                % exc, True))
-        finally:
-            self._pick_slot.pop("runner", None)
-            self._picking = False
-            # 占位必须无条件撤销。以前只有成功时才 release，失败后状态机会一直
-            # 停在 interrupted：车端租约持续 paused（车不动），accept_frame 不再
-            # 投帧、_supervise_cruise 也直接早退，连诊断日志都不写——现场看起来
-            # 就成了「这次压根没检测到色块」。
-            if self.cruise.holding("pick"):
-                self.cruise.release("pick")
-                self.cruise.step()              # interrupted → resuming
-                self.cruise.observe(True)       # 交还底盘，直接回到 running
 
     # ---- 沙盘工程要的页面方法（都按本车上下文执行） ----
     def _notice(self, text, error=False):
@@ -982,6 +694,12 @@ class NavigationFeature(Feature):
         self.signal_current = tk.Label(
             self.signal_panel, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
             font=theme.FONT_TITLE, anchor="w", justify="left", wraplength=170)
+        # 广播实况：是否收到、最后一包多久前、对端与包数、横向/纵向灯色。
+        # 排查「等待信号」时要能分清「广播没来」和「收到了但检查点条件没满足」。
+        self.signal_broadcast = tk.Label(
+            self.signal_panel, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
+            font=theme.FONT_SMALL, anchor="w", justify="left", wraplength=170)
+        self.signal_broadcast.pack(fill="x", pady=(6, 0))
         split.add(self.map_panel, weight=1)
         split.add(self.cam, weight=1)
         split.add(self.signal_panel, weight=0)
@@ -2736,14 +2454,49 @@ class NavigationFeature(Feature):
         self._signal_start_error = ""
         return receiver
 
+    @staticmethod
+    def _lamp_text(value):
+        """报文里的灯色字段转成面板上的单字；未知留横杠。"""
+        return {"red": "红", "yellow": "黄", "green": "绿"}.get(lamp_state(value), "—")
+
+    def _signal_broadcast_text(self, receiver):
+        """广播实况：未启动 / 未收到 / 最后一包时间 · 对端 · 包数 + 横纵灯色。
+
+        原来只显示「当前：等待信号」，分不清是广播没来、监听没起来，还是收到了
+        但检查点的时间/轴向条件没满足；这一行把接收侧的事实直接摆出来。
+        """
+        reason = self.__dict__.get("_signal_start_error") or ""
+        if receiver is None:
+            return ("广播：监听未启动" + ("（%s）" % reason if reason else ""), True)
+        snap = receiver.snapshot()
+        error = snap.get("error") or ""
+        if error and not receiver.running:
+            return ("广播：监听中断（%s）" % error, True)
+        port = getattr(receiver, "port", 8765)
+        packets = int(snap.get("packets") or 0)
+        bad = int(snap.get("bad") or 0)
+        age = snap.get("age")
+        if not packets or age is None:
+            return ("广播：未收到报文（UDP %s）" % port, True)
+        peer = snap.get("peer") or "?"
+        suffix = (" · 坏包 %d" % bad) if bad else ""
+        if snap.get("stale"):
+            return ("广播：已超时 %.1fs · %d 包%s\n%s"
+                    % (age, packets, suffix, peer), True)
+        state = snap.get("state") or {}
+        rows = "横向 %s · 纵向 %s" % (self._lamp_text(state.get("h")),
+                                      self._lamp_text(state.get("v")))
+        return ("广播：%.1fs 前 · %d 包%s\n%s\n%s"
+                % (age, packets, suffix, rows, peer), False)
+
     def _render_signal_broadcast(self):
-        if not hasattr(self, "signal_current"):
+        if not hasattr(self, "signal_current") or not hasattr(self, "signal_broadcast"):
             return
         receiver = self.__dict__.get("_broadcast_receiver")
         now = time.monotonic()
         if (self.active and now >= self._signal_retry_at
                 and (receiver is None or not receiver.running)):
-            self._start_signal_receiver()
+            receiver = self._start_signal_receiver() or receiver
             self._signal_retry_at = now + 3.
         checkpoint = self._task().traffic_checkpoint_state()
         visible = bool(checkpoint.get("observing"))
@@ -2761,13 +2514,18 @@ class NavigationFeature(Feature):
                 current_text, color = "当前：等待信号", theme.TEXT_DIM
             else:
                 current_text, color = "当前：未知", theme.WARN
-        signature = (visible, current_text, color)
+        broadcast_text, broadcast_warn = self._signal_broadcast_text(receiver)
+        signature = (visible, current_text, color, broadcast_text, broadcast_warn)
         if signature == self._signal_signature:
             return
         self._signal_signature = signature
+        self.signal_broadcast.config(
+            text=broadcast_text,
+            fg=theme.WARN if broadcast_warn else theme.TEXT_DIM)
         self.signal_current.config(text=current_text, fg=color)
         if visible:
-            self.signal_current.pack(fill="x", pady=(12, 0))
+            self.signal_current.pack(fill="x", pady=(12, 0),
+                                     before=self.signal_broadcast)
         else:
             self.signal_current.pack_forget()
 
