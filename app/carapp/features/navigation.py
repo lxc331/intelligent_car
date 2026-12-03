@@ -31,7 +31,6 @@ from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
 from carapp.core.route_chain import RouteChain, dotted_path, dotted_path_on_network
-from carapp.core.signal_receiver import lamp_state, travel_axis
 from carapp.core.traffic_checkpoint import (TrafficCheckpointObserver,
                                             TrafficCheckpointSettings,
                                             checkpoints_for_nodes)
@@ -976,25 +975,13 @@ class NavigationFeature(Feature):
         self._paint("set_localization", False, "请启动导航定位，并标定实际位置与朝向")
         self.cam = VehicleVideo(split, self.ctx, panel_factory=MappingCamera)
         self.signal_panel = tk.Frame(split, bg=theme.PANEL, padx=10, pady=8, width=190)
-        tk.Label(self.signal_panel, text="红绿灯广播", bg=theme.PANEL, fg=theme.TEXT,
-                 font=theme.FONT_BOLD, anchor="w").pack(fill="x")
+        self.signal_title = tk.Label(
+            self.signal_panel, text="当前红绿灯状态", bg=theme.PANEL, fg=theme.TEXT,
+            font=theme.FONT_BOLD, anchor="w")
+        self.signal_title.pack(fill="x")
         self.signal_current = tk.Label(
-            self.signal_panel, text="当前：等待广播", bg=theme.PANEL, fg=theme.TEXT_DIM,
+            self.signal_panel, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
             font=theme.FONT_TITLE, anchor="w", justify="left", wraplength=170)
-        self.signal_current.pack(fill="x", pady=(12, 8))
-        self.signal_direction = tk.Label(
-            self.signal_panel, text="行驶方向：未知", bg=theme.PANEL, fg=theme.TEXT_DIM,
-            font=theme.FONT_SMALL, anchor="w")
-        self.signal_direction.pack(fill="x")
-        self.signal_axes = tk.Label(
-            self.signal_panel, text="横向：未知\n纵向：未知", bg=theme.PANEL,
-            fg=theme.TEXT_DIM, font=theme.FONT_SMALL, anchor="w", justify="left")
-        self.signal_axes.pack(fill="x", pady=(8, 0))
-        self.signal_detail = tk.Label(
-            self.signal_panel, text="UDP 广播未收到", bg=theme.PANEL,
-            fg=theme.TEXT_DIM, font=theme.FONT_SMALL, anchor="w", justify="left",
-            wraplength=170)
-        self.signal_detail.pack(fill="x", pady=(12, 0))
         split.add(self.map_panel, weight=1)
         split.add(self.cam, weight=1)
         split.add(self.signal_panel, weight=0)
@@ -2756,59 +2743,33 @@ class NavigationFeature(Feature):
         now = time.monotonic()
         if (self.active and now >= self._signal_retry_at
                 and (receiver is None or not receiver.running)):
-            receiver = self._start_signal_receiver()
+            self._start_signal_receiver()
             self._signal_retry_at = now + 3.
-        if receiver is None:
-            state = {}
+        checkpoint = self._task().traffic_checkpoint_state()
+        visible = bool(checkpoint.get("observing"))
+        if not visible:
+            current_text, color = "", theme.TEXT_DIM
         else:
-            try:
-                state = receiver.snapshot()
-            except Exception as exc:
-                state = dict(state=None, age=None, stale=True, error=str(exc))
-        message = state.get("state") or {}
-        task = self._task()
-        snapshot = task.model.snapshot()
-        pose = snapshot.get("pose") if not snapshot.get("pose_stale") else None
-        axis = travel_axis(pose[2]) if pose is not None else None
-        current = lamp_state(message.get(axis)) if axis else ""
-        horizontal = lamp_state(message.get("h"))
-        vertical = lamp_state(message.get("v"))
-        stale = bool(state.get("stale"))
-        error = state.get("error") or self._signal_start_error
-        if error:
-            current_text, color = "当前：接收失败", theme.ERR
-        elif not message:
-            current_text, color = "当前：等待广播", theme.TEXT_DIM
-        elif stale:
-            current_text, color = "当前：广播超时", theme.WARN
-        elif current:
-            current_text, color = "当前：" + SIGNAL_NAMES[current], SIGNAL_COLORS[current]
-        else:
-            current_text, color = "当前：灯色未知", theme.WARN
-        direction = ("横向" if axis == "h" else "纵向") if axis else "未知"
-        axis_text = "横向：%s\n纵向：%s" % (
-            SIGNAL_NAMES.get(horizontal, "未知"),
-            SIGNAL_NAMES.get(vertical, "未知"))
-        age = state.get("age")
-        details = []
-        if message:
-            details.append("序号 %s" % message.get("seq", "—"))
-            details.append("阶段 %s" % (message.get("phase") or "—"))
-            details.append("更新 %s" % ("—" if age is None else "%.1f s 前" % age))
-        else:
-            details.append("UDP 广播未收到")
-        if error:
-            details.append(str(error))
-        elif stale and message:
-            details.append("广播已超时，禁止作为放行依据")
-        signature = (current_text, color, direction, axis_text, "\n".join(details))
+            signal_color = checkpoint.get("signal_color")
+            if signal_color not in SIGNAL_NAMES:
+                signal_color = "red" if checkpoint.get("red") else (
+                    "green" if checkpoint.get("green") else None)
+            if signal_color in SIGNAL_NAMES:
+                current_text = "当前：" + SIGNAL_NAMES[signal_color]
+                color = SIGNAL_COLORS[signal_color]
+            elif not checkpoint.get("signal_ready"):
+                current_text, color = "当前：等待信号", theme.TEXT_DIM
+            else:
+                current_text, color = "当前：未知", theme.WARN
+        signature = (visible, current_text, color)
         if signature == self._signal_signature:
             return
         self._signal_signature = signature
         self.signal_current.config(text=current_text, fg=color)
-        self.signal_direction.config(text="行驶方向：" + direction)
-        self.signal_axes.config(text=axis_text)
-        self.signal_detail.config(text="\n".join(details))
+        if visible:
+            self.signal_current.pack(fill="x", pady=(12, 0))
+        else:
+            self.signal_current.pack_forget()
 
     def on_background_tick(self, st):
         """每台车按自己的状态各 tick 一次；界面只显示当前那台。"""
