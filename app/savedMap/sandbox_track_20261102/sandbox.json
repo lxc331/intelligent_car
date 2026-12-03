@@ -230,7 +230,7 @@
     "roads.yaml": "f66a2a6ce9fa715bd823634430d74f91c5a8b6304a2c4b083590730282d8fbdf",
     "keepout.pgm": "cb395d6fe661a143801de3372982e4cd37f6bf5c846217fffb9768646308964b",
     "keepout.yaml": "d438083cb53666c904e2df206f266d4837d11f2b26aa3c1c1d07d8cd798ba684",
-    "road_network.yaml": "e10377e76fd32eb0803ff943d22c03f0afa10cfe5a415e34b7360536286a2887"
+    "road_network.yaml": "ff7ad5bd52f2d81de0c72282f07922ff328ba5495afd091188f7e37ae39fd0a8"
   },
   "footprint": [
     0.2,

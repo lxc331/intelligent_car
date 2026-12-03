@@ -88,6 +88,7 @@ waypoints:
     pose: [1.5565, -1.1204]
     to: [173, 288]
     name: 路口170
+    traffic_light: true
   - id: 171
     pose: [2.1783, -1.2788]
     to: [149, 172, 188]
@@ -315,6 +316,7 @@ waypoints:
     pose: [2.4597, 0.6217]
     to: [175, 230]
     name: 路口281
+    traffic_light: true
   - id: 282
     pose: [0.4298, -0.3619]
     to: [119, 211, 283]
