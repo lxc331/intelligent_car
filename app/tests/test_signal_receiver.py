@@ -9,7 +9,7 @@ import unittest
 
 from carapp.features.base import AppContext
 from carapp.core.signal_receiver import (DEFAULT_PORT, RECV_TIMEOUT, SignalReceiver,
-                                         travel_axis)
+                                         corrected_lamp_message, travel_axis)
 
 
 def wait_until(predicate, timeout=1.):
@@ -214,28 +214,45 @@ class SignalReceiverTests(unittest.TestCase):
         self.assertIs(first, second)
         self.assertEqual((first.port, first.timeout), (9001, .7))
 
+    def test_signal_listening_flag_is_shared_at_app_level(self):
+        app = types.SimpleNamespace(cfg={})
+        context = AppContext(app)
+        self.assertFalse(context.signal_listening_enabled())
+        context.set_signal_listening_enabled(True)
+        self.assertTrue(context.signal_listening_enabled())
+        context.set_signal_listening_enabled(False)
+        self.assertFalse(context.signal_listening_enabled())
+
 
 class TravelAxisTests(unittest.TestCase):
     def test_full_quadrants_select_the_requested_axis(self):
         for degrees in (10., 30., 80., 190., 210., 260.):
             with self.subTest(degrees=degrees):
-                self.assertEqual(travel_axis(math.radians(degrees)), "h")
+                self.assertEqual(travel_axis(math.radians(degrees)), "v")
         for degrees in (100., 120., 170., 280., 300., 350.):
             with self.subTest(degrees=degrees):
-                self.assertEqual(travel_axis(math.radians(degrees)), "v")
+                self.assertEqual(travel_axis(math.radians(degrees)), "h")
 
     def test_boundaries_follow_the_main_axis(self):
-        self.assertEqual(travel_axis(0.), "h")
-        self.assertEqual(travel_axis(math.pi / 2.), "v")
-        self.assertEqual(travel_axis(math.pi), "h")
-        self.assertEqual(travel_axis(3. * math.pi / 2.), "v")
+        self.assertEqual(travel_axis(0.), "v")
+        self.assertEqual(travel_axis(math.pi / 2.), "h")
+        self.assertEqual(travel_axis(math.pi), "v")
+        self.assertEqual(travel_axis(3. * math.pi / 2.), "h")
 
     def test_negative_and_multiturn_angles_are_normalized(self):
-        self.assertEqual(travel_axis(math.radians(-30.)), "v")
-        self.assertEqual(travel_axis(math.radians(-120.)), "h")
-        self.assertEqual(travel_axis(math.radians(30.) + math.tau * 3), "h")
-        self.assertEqual(travel_axis(float("nan")), "h")
+        self.assertEqual(travel_axis(math.radians(-30.)), "h")
+        self.assertEqual(travel_axis(math.radians(-120.)), "v")
+        self.assertEqual(travel_axis(math.radians(30.) + math.tau * 3), "v")
+        self.assertEqual(travel_axis(float("nan")), "v")
 
+    def test_red_and_green_are_swapped_but_yellow_is_unchanged(self):
+        view = corrected_lamp_message(dict(
+            h="red", v="green", phase="横向红灯，纵向绿灯"))
+        self.assertEqual((view["h"], view["v"]), ("green", "red"))
+        self.assertEqual(view["phase"], "横向绿灯，纵向红灯")
+
+        yellow = corrected_lamp_message(dict(h="yellow", v="red"))
+        self.assertEqual((yellow["h"], yellow["v"]), ("yellow", "green"))
 
 if __name__ == "__main__":
     unittest.main()

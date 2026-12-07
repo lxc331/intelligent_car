@@ -3,8 +3,11 @@ from dataclasses import dataclass
 import math
 import time
 
-from carapp.core.signal_receiver import lamp_state, travel_axis
+from carapp.core.signal_receiver import (corrected_lamp_message, lamp_state,
+                                         travel_axis)
 from carapp.core.traffic_scene import limit_twist
+
+GREEN_COUNTDOWN_STOP_SECONDS = 2.
 
 
 @dataclass(frozen=True)
@@ -36,9 +39,9 @@ def checkpoints_for_nodes(network, node_ids):
 @dataclass(frozen=True)
 class TrafficCheckpointSettings:
     enabled: bool = True
-    approach_distance: float = .20
-    stop_distance: float = .05
-    red_speed: float = .08
+    approach_distance: float = .40
+    stop_distance: float = .10
+    red_speed: float = .04
     settle_seconds: float = .3
     signal_timeout: float = 1.2
     camera_pitch: int = 1720
@@ -81,9 +84,9 @@ class TrafficCheckpointSettings:
             return value if math.isfinite(value) else fallback
         return cls(
             enabled=bool(values.get("enabled", True)),
-            approach_distance=number("approach_distance", .20),
-            stop_distance=number("stop_distance", .05),
-            red_speed=number("red_speed", .08),
+            approach_distance=number("approach_distance", .40),
+            stop_distance=number("stop_distance", .10),
+            red_speed=number("red_speed", .04),
             settle_seconds=number("settle_seconds", light.get("confirm_settle", .3)),
             signal_timeout=number("signal_timeout", values.get("frame_timeout", 1.2)),
             camera_pitch=int(light.get("confirm_pitch", 1720)),
@@ -109,7 +112,7 @@ class TrafficCheckpointPolicy:
                     speed_limit=None, reason="", checkpoint_node=None,
                     distance=None, at_checkpoint=False, red=False,
                     green=False, clear=False, signal_ready=False, signal_age=None,
-                    signal_axis=None, signal_color=None)
+                    signal_axis=None, signal_color=None, signal_countdown=None)
 
     def start(self, checkpoints):
         parsed = tuple(checkpoints or ())
@@ -163,7 +166,8 @@ class TrafficCheckpointPolicy:
                 signal_ready=bool(self._last.get("signal_ready")),
                 signal_age=self._last.get("signal_age"),
                 signal_axis=self._axis,
-                signal_color=self._last.get("signal_color"))
+                signal_color=self._last.get("signal_color"),
+                signal_countdown=self._last.get("signal_countdown"))
         else:
             self._last = self._empty()
         return self.snapshot()
@@ -207,18 +211,28 @@ class TrafficCheckpointPolicy:
         red = bool(signal.get("red"))
         green = bool(signal.get("green"))
         clear = bool(signal.get("clear"))
-        at_checkpoint = distance <= self.settings.stop_distance
+        countdown = signal.get("countdown")
+        at_checkpoint = distance < self.settings.stop_distance
         if self._red_latched:
             if not signal_ready or not clear:
-                reason = ("红绿灯检查点：广播红灯/黄灯，停车"
-                          if signal_ready else "红绿灯检查点：等待有效广播，停车")
+                if not signal_ready:
+                    reason = "红绿灯检查点：等待有效广播，停车"
+                elif red:
+                    reason = "红绿灯检查点：广播红灯/黄灯，停车"
+                elif green and countdown is None:
+                    reason = "红绿灯检查点：绿灯倒计时未就绪，停车"
+                elif green:
+                    reason = "红绿灯检查点：绿灯倒计时不足，停车"
+                else:
+                    reason = "红绿灯检查点：广播灯态未知，停车"
                 self._last = dict(
                     enabled=True, blocked=True, observing=True,
                     speed_limit=None, reason=reason,
                     checkpoint_node=checkpoint.node_id, distance=distance,
                     at_checkpoint=at_checkpoint, red=red, green=green, clear=clear,
                     signal_ready=signal_ready, signal_age=age,
-                    signal_axis=signal.get("axis"), signal_color=signal.get("color"))
+                    signal_axis=signal.get("axis"), signal_color=signal.get("color"),
+                    signal_countdown=countdown)
                 return self.snapshot()
             self._index += 1
             self._observing_since = None
@@ -236,7 +250,8 @@ class TrafficCheckpointPolicy:
                     distance=distance, at_checkpoint=at_checkpoint,
                     red=False, green=green, clear=True,
                     signal_ready=True, signal_age=age,
-                    signal_axis=old_axis, signal_color=signal.get("color"))
+                    signal_axis=old_axis, signal_color=signal.get("color"),
+                    signal_countdown=countdown)
             return self.snapshot()
         blocked = False
         speed_limit = None
@@ -264,8 +279,17 @@ class TrafficCheckpointPolicy:
                                       distance=distance, at_checkpoint=True, red=False,
                                       green=green, clear=True, signal_ready=True, signal_age=age,
                                       signal_axis=old_axis,
-                                      signal_color=signal.get("color"))
+                                      signal_color=signal.get("color"),
+                                      signal_countdown=countdown)
                 return self.snapshot()
+            elif green and countdown is None:
+                blocked = True
+                self._red_latched = True
+                reason = "红绿灯检查点：绿灯倒计时未就绪，停车"
+            elif green:
+                blocked = True
+                self._red_latched = True
+                reason = "红绿灯检查点：绿灯倒计时不足，停车"
             else:
                 blocked = True
                 reason = "红绿灯检查点：广播灯态未知，停车"
@@ -288,22 +312,37 @@ class TrafficCheckpointPolicy:
                         distance=distance, at_checkpoint=False,
                         red=False, green=green, clear=True,
                         signal_ready=True, signal_age=age,
-                        signal_axis=old_axis, signal_color=signal.get("color"))
+                        signal_axis=old_axis, signal_color=signal.get("color"),
+                        signal_countdown=countdown)
                 return self.snapshot()
             blocked = True
-            self._red_latched = bool(signal_ready and red)
-            reason = ("红绿灯检查点：广播红灯/黄灯，停车"
-                      if signal_ready and red
-                      else "红绿灯检查点：无法确认放行，停车")
-        elif signal_ready and red:
+            self._red_latched = bool(signal_ready and (red or green))
+            if signal_ready and red:
+                reason = "红绿灯检查点：广播红灯/黄灯，停车"
+            elif signal_ready and green and countdown is None:
+                reason = "红绿灯检查点：绿灯倒计时未就绪，停车"
+            elif signal_ready and green:
+                reason = "红绿灯检查点：绿灯倒计时不足，停车"
+            else:
+                reason = "红绿灯检查点：无法确认放行，停车"
+        else:
+            # The whole approach zone is a listening and low-speed zone. Waiting
+            # for the first valid broadcast must not keep the car at cruise speed
+            # until it is already at the stop line.
             speed_limit = self.settings.red_speed
-            reason = "前方红绿灯检查点：广播红灯/黄灯，减速"
+            if signal_ready and red:
+                reason = "前方红绿灯检查点：红灯/黄灯，低速接近并监听"
+            elif signal_ready and green:
+                reason = "前方红绿灯检查点：绿灯，低速接近并监听"
+            else:
+                reason = "前方红绿灯检查点：正在监听广播，低速接近"
         self._last = dict(enabled=True, blocked=blocked, observing=True,
                           speed_limit=speed_limit, reason=reason,
                           checkpoint_node=checkpoint.node_id, distance=distance,
                           at_checkpoint=at_checkpoint, red=red, green=green, clear=clear,
                           signal_ready=signal_ready, signal_age=age,
-                          signal_axis=self._axis, signal_color=signal.get("color"))
+                          signal_axis=self._axis, signal_color=signal.get("color"),
+                          signal_countdown=countdown)
         return self.snapshot()
 
 
@@ -330,10 +369,12 @@ class TrafficCheckpointObserver:
             snapshot = self.snapshot_source() or {}
         except Exception as exc:
             return dict(available=False, error=str(exc), age=None)
-        state = snapshot.get("state") or {}
+        state = corrected_lamp_message(snapshot.get("state") or {})
         axis = self.policy.axis or self._axis(pose)
         color = lamp_state(state.get(axis))
-        clear = color == "green"
+        countdown = self._countdown(state.get("countdown"))
+        clear = (color == "green" and countdown is not None
+                 and countdown > GREEN_COUNTDOWN_STOP_SECONDS)
         return dict(
             available=bool(state) and bool(color) and not snapshot.get("stale"),
             error=snapshot.get("error") or "",
@@ -342,7 +383,18 @@ class TrafficCheckpointObserver:
             color=color or "",
             red=color in ("red", "yellow"),
             green=color == "green",
-            clear=clear)
+            clear=clear,
+            countdown=countdown)
+
+    @staticmethod
+    def _countdown(value):
+        try:
+            countdown = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if isinstance(value, bool) or not math.isfinite(countdown) or countdown < 0.:
+            return None
+        return int(math.ceil(countdown))
 
     @staticmethod
     def _axis(pose):

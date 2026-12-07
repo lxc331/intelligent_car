@@ -205,15 +205,17 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertGreater(task._launched_at, 0.)
         self.assertEqual(task._ready_miss_since, 0.)
 
-    def test_signal_panel_shows_each_vehicle_checkpoint_state(self):
+    def test_signal_panel_shows_each_vehicle_only_while_observing(self):
         self.assertEqual(self.feature.signal_title.cget("text"), "当前红绿灯状态")
         task_a, task_b = self.feature._task(ID_A), self.feature._task(ID_B)
         task_a.traffic_checkpoint_state = Mock(return_value={})
         task_b.traffic_checkpoint_state = Mock(return_value={})
         self.feature._render_signal_broadcast()
         rows = self.feature.signal_rows
-        self.assertEqual(rows[ID_A][1].cget("text"), "1 号车：未检测到红绿灯")
-        self.assertEqual(rows[ID_B][1].cget("text"), "2 号车：未检测到红绿灯")
+        self.assertEqual(rows[ID_A][1].cget("text"), "")
+        self.assertEqual(rows[ID_B][1].cget("text"), "")
+        self.assertFalse(rows[ID_A][1].winfo_manager())
+        self.assertFalse(rows[ID_B][1].winfo_manager())
 
         task_a.traffic_checkpoint_state = Mock(return_value=dict(
             observing=True, signal_ready=True, signal_color="red",
@@ -223,6 +225,8 @@ class NavigationFeatureTests(unittest.TestCase):
         self.feature._render_signal_broadcast()
         self.assertEqual(rows[ID_A][1].cget("text"), "1 号车：红灯")
         self.assertEqual(rows[ID_B][1].cget("text"), "2 号车：等待信号")
+        self.assertTrue(rows[ID_A][1].winfo_manager())
+        self.assertTrue(rows[ID_B][1].winfo_manager())
 
         task_a.traffic_checkpoint_state = Mock(return_value=dict(
             observing=True, signal_ready=True, signal_color="green",
@@ -230,7 +234,7 @@ class NavigationFeatureTests(unittest.TestCase):
         self.feature._render_signal_broadcast()
         self.assertEqual(rows[ID_A][1].cget("text"), "1 号车：绿灯")
 
-    def test_signal_panel_keeps_the_last_light_after_leaving_the_checkpoint(self):
+    def test_signal_panel_hides_the_light_after_leaving_the_checkpoint(self):
         task = self.feature._task(ID_A)
         task.traffic_checkpoint_state = Mock(return_value=dict(
             observing=True, signal_ready=True, signal_color="red", red=True))
@@ -240,14 +244,8 @@ class NavigationFeatureTests(unittest.TestCase):
 
         task.traffic_checkpoint_state = Mock(return_value={})
         self.feature._render_signal_broadcast()
-        self.assertEqual(label.cget("text"), "1 号车：红灯",
-                         "刚离开检查点仍短暂显示上一帧")
-
-        state, _seen_at = self.feature._signal_last[ID_A]
-        self.feature._signal_last[ID_A] = (
-            state, time.monotonic() - self.feature.SIGNAL_LINGER - 1.)
-        self.feature._render_signal_broadcast()
-        self.assertEqual(label.cget("text"), "1 号车：未检测到红绿灯")
+        self.assertEqual(label.cget("text"), "")
+        self.assertFalse(label.winfo_manager())
 
     def test_signal_panel_shows_broadcast_receiver_state(self):
         class _Receiver:
@@ -270,8 +268,7 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertIn("0.4s 前", text)
         self.assertIn("192.168.167.60", text)
         self.assertIn("12 包", text)
-        self.assertNotIn("横向", text)
-        self.assertNotIn("纵向", text)
+        self.assertFalse(any(word in text for word in ("广播", "横向", "纵向")))
 
         self.feature.__dict__["_broadcast_receiver"] = _Receiver(dict(
             state=None, peer=None, age=None, packets=0, bad=0,
@@ -294,6 +291,16 @@ class NavigationFeatureTests(unittest.TestCase):
         text = self.feature.signal_broadcast.cget("text")
         self.assertIn("监听未启动", text)
         self.assertIn("绑定端口", text)
+    def test_navigation_never_starts_the_receiver_while_the_broadcast_switch_is_off(self):
+        receiver = Mock(running=False, last_error=None)
+        receiver.start.return_value = True
+        self.app._signal_receiver = receiver
+        self.assertIsNone(self.feature._start_signal_receiver())
+        receiver.start.assert_not_called()
+
+        self.feature.ctx.set_signal_listening_enabled(True)
+        self.assertIs(self.feature._start_signal_receiver(), receiver)
+        receiver.start.assert_called_once_with()
 
     def test_initial_pose_failure_keeps_the_session_alive(self):
         self.feature._handle_event(dict(operation="initial_pose", result={}, error="地图与定位服务尚未激活", target=self.feature.goal))
@@ -1641,6 +1648,7 @@ class NavigationDrawnRouteTests(unittest.TestCase):
             self.assertTrue(self.feature.load_route(path))
         self.assertEqual(self.feature.route_kind, "dots")
         self.assertEqual(self.feature.drawn_line, ((.2, .2), (.8, .2), (.8, .6)))
+        self.assertEqual(self.feature.map_panel.drawn, ())
         # 直连：第一段所有点的 yaw 都是 0，第二段都是 90 度。
         headings = tuple(round(point[2], 3) for point in self.feature.fitted_path)
         self.assertIn(0., headings)

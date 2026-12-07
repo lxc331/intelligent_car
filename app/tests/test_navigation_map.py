@@ -215,10 +215,35 @@ class NavigationMapUITests(unittest.TestCase):
         self.assertTrue(self.panel.canvas.find_withtag("nav_start"))
         self.assertTrue(self.panel.canvas.find_withtag("nav_path"))
         self.assertTrue(self.panel.canvas.find_withtag("nav_traffic"))
+        network_item = self.panel.canvas.find_withtag("nav_network")[0]
+        self.assertEqual(self.panel.canvas.itemcget(network_item, "arrow"), "last")
+        route_item = self.panel.canvas.find_withtag("nav_route")[0]
+        self.assertEqual(self.panel.canvas.itemcget(route_item, "arrow"), "last")
         self.panel.set_network(None)
         self.panel.on_tick()
         self.assertFalse(self.panel.canvas.find_withtag("nav_network"))
         self.assertFalse(self.panel.canvas.find_withtag("nav_start"))
+
+    def test_dotted_route_edges_are_not_redrawn_as_raw_gray_lines(self):
+        network = parse_road_network("waypoints:\n"
+            "  - id: 0\n    pose: [2.1, 3.15]\n    to: [1]\n"
+            "  - id: 1\n    pose: [2.4, 3.15]\n    to: []\n")
+        self.panel.set_network(network)
+        self.panel.set_dots(((2.1, 3.15, 0), (2.4, 3.15, 1)))
+        self.panel.on_tick()
+        self.assertTrue(self.panel.canvas.find_withtag("nav_route"))
+        self.assertFalse(self.panel.canvas.find_withtag("nav_drawn"))
+
+    def test_right_to_left_edges_put_the_arrow_at_the_target_endpoint(self):
+        network = parse_road_network("waypoints:\n"
+            "  - id: 0\n    pose: [2.4, 3.15]\n    to: [1]\n"
+            "  - id: 1\n    pose: [2.1, 3.15]\n    to: []\n")
+        self.panel.set_network(network)
+        self.panel.set_route((0, 1))
+        self.panel.set_plan(network.dense_path((0, 1)))
+        self.panel.on_tick()
+        route_item = self.panel.canvas.find_withtag("nav_route")[0]
+        self.assertEqual(self.panel.canvas.itemcget(route_item, "arrow"), "last")
 
     def test_replacing_model_clears_same_revision_raster_and_partial_selection(self):
         self.panel._select_start(types.SimpleNamespace(x=3, y=4))

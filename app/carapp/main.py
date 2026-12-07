@@ -83,6 +83,8 @@ class App:
         # 全局画面显示模式：active=只显示顶栏选中的车，all=所有已连接车辆同屏。
         # 它决定拉几条视频流，所以放在 App 上，任何页面都读同一个值。
         self.video_mode = normalize_mode((cfg.get("camera") or {}).get("show_mode"))
+        # 广播灯态页的监听开关。默认关闭，打开后才允许导航启用红绿灯检查点。
+        self._signal_listening_enabled = False
         # 按车的帧订阅：多车同屏时每格只收自己那台车的帧。
         self._session_frame_listeners = {}
         self.logpanel = None
