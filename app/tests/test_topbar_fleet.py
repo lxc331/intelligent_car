@@ -3,7 +3,7 @@ import copy
 import tkinter as tk
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from carapp.config import DEFAULTS
 from carapp.core.connection_profiles import TRANSPORT_LABELS
@@ -77,6 +77,35 @@ class FleetBarTests(unittest.TestCase):
         self.bar.update_state(self.state())
         self.bar._activate_vehicle("HW-10CCA58E")
         self.app.change_host.assert_not_called()
+
+    def test_power_off_asks_first_and_can_be_cancelled(self):
+        self.app.registry.active = types.SimpleNamespace(
+            host="192.168.167.118", name="1 号车")
+        self.bar.power = Mock()
+        with patch("carapp.ui.topbar.messagebox.askyesno", return_value=False) as ask:
+            self.bar._power_off()
+        ask.assert_called_once()
+        self.bar.power.shutdown.assert_not_called()
+
+    def test_power_off_only_targets_the_active_car(self):
+        self.app.registry.active = types.SimpleNamespace(
+            host="192.168.167.118", name="1 号车")
+        self.bar.power = Mock()
+        with patch("carapp.ui.topbar.messagebox.askyesno", return_value=True), \
+                patch("carapp.ui.topbar.threading.Thread") as thread:
+            self.bar._power_off()
+        thread.assert_called_once()
+        args = thread.call_args.kwargs["args"]
+        self.assertEqual(args[0], "192.168.167.118")
+        self.assertEqual(args[4], "1 号车")
+        thread.return_value.start.assert_called_once()
+
+    def test_power_worker_tells_the_user_to_wait_for_the_led(self):
+        self.bar.power = Mock()
+        self.bar.power.shutdown.return_value = (True, "已下发关机指令")
+        self.bar._shutdown_worker("192.168.167.118", "pi", "x", 22, "1 号车")
+        text = self.app.log.call_args[0][0]
+        self.assertIn("指示灯熄灭", text)
 
     def test_manual_session_appears_as_extra_pill(self):
         self.sessions.append(snapshot("manual:192.168.150.9", "手动地址",

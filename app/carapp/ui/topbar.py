@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """顶部状态条：左边是小车地址与控制按钮，右边是实时状态灯。"""
 
+import threading
 import tkinter as tk
-from tkinter import ttk, simpledialog
+from tkinter import messagebox, ttk, simpledialog
 
 from carapp.ui import theme
 from carapp.core.connection_profiles import TRANSPORT_LABELS, endpoint_for
+from carapp.core.credentials import local_password
 from carapp.core.vehicle_policy import vehicle_specs
+from carapp.core.vehicle_power import VehiclePower
 
 # 会话状态 -> (圆点, 颜色, 短标签)。原因太长，车辆条上只放短标签。
 STATUS_LOOK = {
@@ -140,6 +143,22 @@ class TopBar(tk.Frame):
         right = tk.Frame(self, bg=theme.PANEL)
         right.pack(fill="x", padx=10, pady=(3, 7))
 
+        # 关机按钮：电脑电源符号（圆环 + 顶部竖线）。只关当前车，先弹确认框。
+        # 先于「停止全部」pack，才会排在最右上角。
+        self._log = getattr(app, "log", None) or (lambda text: None)
+        self.power = VehiclePower(log=self._log)
+        self.btn_power = tk.Canvas(right, width=26, height=26, bg=theme.PANEL,
+                                   highlightthickness=0, bd=0, cursor="hand2")
+        self._power_ring = self.btn_power.create_arc(
+            5, 5, 21, 21, start=110, extent=320, style="arc",
+            outline=theme.TEXT, width=2)
+        self._power_bar = self.btn_power.create_line(
+            13, 3, 13, 13, fill=theme.TEXT, width=2, capstyle="round")
+        self.btn_power.pack(side="right", padx=(8, 2))
+        self.btn_power.bind("<Button-1>", lambda _event: self._power_off())
+        self.btn_power.bind("<Enter>", lambda _event: self._paint_power(theme.ERR))
+        self.btn_power.bind("<Leave>", lambda _event: self._paint_power(theme.TEXT))
+
         # Reserve the stop button before status chips, including narrow windows.
         self.btn_stop_all = tk.Button(right, text="■ 停止全部", command=app.stop_all_motion,
                                      bg=theme.PANEL_2, fg=theme.ERR, relief="flat",
@@ -187,6 +206,47 @@ class TopBar(tk.Frame):
         self.sync_selection()
 
     # ---------- 交互 ----------
+    def _paint_power(self, color):
+        try:
+            self.btn_power.itemconfig(self._power_ring, outline=color)
+            self.btn_power.itemconfig(self._power_bar, fill=color)
+        except tk.TclError:
+            pass
+
+    def _power_off(self):
+        """确认后只关闭当前界面对应的那台车，不动其他已连接的车。"""
+        session = None
+        registry = getattr(self.app, "registry", None)
+        if registry is not None:
+            session = getattr(registry, "active", None)
+        host = str(getattr(session, "host", "") or self.var_host.get() or "").strip()
+        name = (getattr(session, "name", "") or self.var_car.get()
+                or self.app.cfg.get("car", {}).get("profile_id") or "当前车辆")
+        if not host:
+            messagebox.showwarning("无法关机", "没有可用的车辆地址。", parent=self)
+            return
+        if not messagebox.askyesno(
+                "确认关机",
+                "是否确认关机？\n\n车辆：%s\n地址：%s\n\n"
+                "会先停止车端程序，再执行系统关机；\n"
+                "关机后请等待指示灯熄灭，再断开电源。" % (name, host),
+                parent=self, default=messagebox.NO):
+            return
+        terminal = self.app.cfg.get("terminal") or {}
+        self._log("正在关闭 %s（%s）…" % (name, host))
+        threading.Thread(
+            target=self._shutdown_worker,
+            args=(host, terminal.get("username") or "pi", local_password(),
+                  int(terminal.get("port") or 22), name),
+            name="vehicle-power", daemon=True).start()
+
+    def _shutdown_worker(self, host, username, password, port, name):
+        ok, detail = self.power.shutdown(host, username, password, port)
+        if ok:
+            self._log("%s：%s。请等待指示灯熄灭后再断开电源。" % (name, detail))
+        else:
+            self._log("%s 关机失败：%s" % (name, detail))
+
     @staticmethod
     def _car_label(car):
         return "%s · %s" % (car.get("name", ""), car.get("id", ""))
