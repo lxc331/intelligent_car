@@ -27,6 +27,32 @@ def wifi_ssid():
         return ""
 
 
+def nearby_ssids():
+    """附近正在广播的 SSID 列表。
+
+    车辆在 STA 模式下接入实验室局域网；如果它没能连上，就会退回自己的热点
+    （如 ``HW-10CCA58E``）。这时配置里的 STA 地址根本不存在，连接只会超时，
+    用这份列表就能把"地址错了"和"车在热点模式"区分开。
+    """
+    if os.name != "nt":
+        return []
+    try:
+        output = _run(["netsh", "wlan", "show", "networks", "mode=bssid"])
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = []
+    for line in output.splitlines():
+        text = line.strip()
+        # 逐行判断，别用跨行正则：输出里还有 BSSID / Network type 等行，
+        # 跨行匹配会把下一行的属性当成 SSID。
+        if not text.upper().startswith("SSID"):
+            continue
+        value = text.partition(":")[2].strip()
+        if value:
+            names.append(value)
+    return names
+
+
 def require_wifi(ssid):
     """两车热点 IP 相同；SSID 未确认时禁止将另一台当成已选车辆。"""
     if not ssid:

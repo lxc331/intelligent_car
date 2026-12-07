@@ -338,6 +338,28 @@ class VehicleSession:
         self.state.update(cam_connected=False, cam_size=None, cam_fps=0.0)
         return True
 
+    def restart_bridge(self):
+        """强制重建 ROS 连接线程（不动相机、不动后台任务的归属）。
+
+        ``RosBridge`` 自己有无限重试，正常情况不需要这个；它是给两种场景兜底：
+        连接线程异常退出/卡死时看门狗自愈，以及用户点车辆条要求"立刻重连"。
+        返回是否真的重建（未启动或已连接时不动正在工作的连接）。
+        """
+        with self._lock:
+            bridge = self.bridge
+            started = self.started
+        if not started or bridge is None:
+            return False
+        if getattr(bridge, "connected", False):
+            return False
+        restart = getattr(bridge, "restart", None)
+        if not callable(restart):
+            return False
+        restart()
+        self.state.update(ws_connected=False, ws_detail="正在重连")
+        self.log("重建 ROS 连接：%s（%s）" % (self.name, self.host))
+        return True
+
     def set_camera_width(self, width):
         """切换画面分辨率：只重建这一路视频流，ROS 连接与导航都不受影响。
 

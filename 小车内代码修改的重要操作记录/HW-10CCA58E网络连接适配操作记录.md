@@ -66,3 +66,34 @@ before/files_manifest.json、before/network.json与predeploy_inventory.json含�
 ## 后续：多车协同适配（2026-11-27 ~ 11-28）
 
 为适配电脑端「一车一会话」的并行控制，本车（192.168.167.118，STA/SSID `zte-lab`）在 `start_node.sh` 与容器 `~/.zshrc` 各写入一次 `ROS_LOCALHOST_ONLY=1`，把 DDS 限制在本机；隔离后节点数 63 → 33、重名节点 30 → 0，跨车 `cmd_vel` 投递 8/20 → 0/20，`/image_raw` 恢复正常发布（约 18 Hz）。相机固定曝光实验因帧率下降已全部回退，V4L2 恢复驱动默认 `auto_exposure=3`。完整改动、备份文件名、验证数据与回滚步骤见 [两车DDS隔离与视频流适配操作记录](两车DDS隔离与视频流适配操作记录.md)。
+
+---
+
+# 2026-12-04 12:00 现场恢复：首选模式被留在 AP，改回 STA
+
+**现象**：app 配置为一号车 STA `192.168.167.118`，打开后一直
+`rosbridge 连接失败：time out`（重试第 20 次仍未连上）。
+
+**车端实际状态**（此时可通过热点进入，电脑连 `HW-10CCA58E` / `hiwonder`）：
+- `nmcli device status`：`wlan0 connected hiwonder-wlan0-ap`，地址 `192.168.149.1/24`
+- `wifi_conf.py`：**`WIFI_MODE = 1`**（首选 AP），`WIFI_STA_SSID='zte-lab'`、`WIFI_STA_PASSWORD` 仍在
+- `hiwonder-wlan0-client`（zte-lab）配置存在，`autoconnect=no`（与设计一致）
+- 结论：不是网络故障，也不是密码丢失；是**保存的首选模式被留在了 AP**，
+  开机直接开热点，STA 的 192.168.167.118 根本不存在。
+
+**改动**：`/home/pi/hiwonder-toolbox/wifi_conf.py` 中 `WIFI_MODE` 由 `1` 改回 `2`，
+执行 `systemctl restart wifi.service`。
+
+- 备份：`/home/pi/hiwonder-toolbox/wifi_conf.py.bak-20261204-114950`
+- 未改动 `wifi.py` / `wifi_recovery.py` / NetworkManager 连接配置。
+
+**验证**（电脑回到以太网 192.168.167.1 侧）：
+- `wlan0` 变为 `192.168.167.118/24`，`wifi.service` 于 12:00 前后重启成功
+- 8080 返回 200；WebSocket 握手到 9090 用时 0.03 s
+- 车端 8080/9090 均在 LISTEN，ROS 栈正常
+
+**回退**：把 `WIFI_MODE` 改回 `1` 并 `systemctl restart wifi.service` 即回到热点优先；
+或在 app 的「Wi-Fi 配置」里重新选择 AP 模式。
+
+**注意**：`WIFI_MODE=1` 不会由连线失败自动产生（`wifi_recovery` 的临时 AP 不写回模式），
+只会在显式选择 AP 模式时写入。若再次出现"开机只发热点"，先看 `WIFI_MODE`。

@@ -18,6 +18,12 @@ from carapp.core.ws import WebSocket
 
 class RosBridge:
     RETRY_SECONDS = 3
+    # 刚启动/刚断线时用更短的等待节奏：车端业务服务开机后约 60~90 秒才就绪，
+    # 3 秒退避叠加 6 秒连接超时会让"服务刚起来"到"界面连上"之间空转十几秒。
+    FAST_RETRY_SECONDS = 1.0
+    FAST_RETRY_ATTEMPTS = 20
+    # 局域网内握手远用不到 6 秒；短超时让失败尝试尽快进入下一次重试。
+    CONNECT_TIMEOUT = 2.5
     HEARTBEAT_SECONDS = 4
     DEAD_SECONDS = 12
     WATCHDOG_SECONDS = 1
@@ -51,6 +57,11 @@ class RosBridge:
         self._last_message_at = 0.0
         self._connected_since = 0.0
         self._connect_count = 0          # 成功建立的连接次数（含首次）
+        # 重试节奏与看门狗：_attempts 记录「连续失败次数」，_last_attempt_at 供
+        # 上层判断这条连接线程是还在努力、还是已经卡死需要重建。
+        self._attempts = 0
+        self._last_attempt_at = 0.0
+        self._last_failure_text = ""
 
     # ---------- 对外接口 ----------
     @property
@@ -183,15 +194,20 @@ class RosBridge:
     def _run(self):
         while not self._stop.is_set():
             heartbeat_done = threading.Event()
+            self._attempts += 1
+            self._last_attempt_at = time.monotonic()
+            connected_ok = False
             try:
                 if self.connection_guard:
                     self.connection_guard()
-                ws = WebSocket(self.host, self.port, timeout=6)
+                ws = WebSocket(self.host, self.port, timeout=self.CONNECT_TIMEOUT)
                 with self._lock:
                     if self._stop.is_set():
                         ws.close()
                         return
                     self._ws = ws
+                connected_ok = True
+                self._attempts = 0
                 self._set_connected(True, "ws://%s:%d" % (self.host, self.port))
                 self.log("已连接 rosbridge ws://%s:%d" % (self.host, self.port))
                 # 重连后把之前的订阅补回来
@@ -210,11 +226,59 @@ class RosBridge:
             except Exception as exc:
                 self._set_connected(False, str(exc))
                 if not self._stop.is_set():
-                    self.log("rosbridge 断开：%s，3 秒后重连" % exc)
+                    self._log_failure(exc, connected_ok)
             finally:
                 heartbeat_done.set()
                 self._close()
-            self._stop.wait(self.RETRY_SECONDS)
+            self._stop.wait(self.retry_delay(connected_ok))
+
+    def _log_failure(self, exc, was_connected=False):
+        """失败日志要节流：一台离线车按 1 秒节奏重试会把日志面板刷满。"""
+        text = str(exc)
+        first = self._attempts <= 1
+        changed = text != self._last_failure_text
+        self._last_failure_text = text
+        if not (first or changed or self._attempts % 10 == 0):
+            return
+        self.log("rosbridge 连接失败：%s，%s后重试（第 %d 次）"
+                 % (exc, self.retry_delay_text(was_connected), self._attempts))
+
+    def retry_delay(self, was_connected=False):
+        """连续失败时先快后慢；刚断线的重试用正常间隔，避免抖动时刷屏。
+
+        ``min`` 是给测试留的：把 ``RETRY_SECONDS`` 调小之后，快节奏也要跟着
+        变小，否则"连接恢复"的用例会白等。
+        """
+        if was_connected:
+            return self.RETRY_SECONDS
+        if self._attempts <= self.FAST_RETRY_ATTEMPTS:
+            return min(self.FAST_RETRY_SECONDS, self.RETRY_SECONDS)
+        return self.RETRY_SECONDS
+
+    def retry_delay_text(self, was_connected=False):
+        delay = self.retry_delay(was_connected)
+        return ("%.0f 秒" % delay) if delay >= 1 else ("%.1f 秒" % delay)
+
+    def stalled(self, seconds=12.0):
+        """连接线程是否已经不再努力（死了或长时间没有发起新尝试）。
+
+        正常情况下线程每轮都会更新 _last_attempt_at，所以这里为真只可能是
+        线程异常退出、或卡在某个不返回的调用里，需要上层重建。
+        """
+        thread = self._thread
+        if thread is not None and not thread.is_alive():
+            return True
+        last = self._last_attempt_at
+        return bool(last) and (time.monotonic() - last) > seconds
+
+    def restart(self):
+        """强制重建连接线程；供看门狗和"点一下车就重连"使用。
+
+        ``stop()`` 会等服务线程退出（最多 2 秒），因此调用方应在后台线程里
+        调用，或接受这次短暂等待。
+        """
+        self.stop()
+        self.start()
 
     def _heartbeat(self, ws, done):
         """有线拔插/断电可能不产生 TCP EOF，用 ping/pong 检测失活。"""

@@ -21,7 +21,8 @@ if APP_DIR not in sys.path:
 from carapp.config import (effective_calibration, effective_config, load_config,
                            save_config, save_preferences)  # noqa: E402
 from carapp.core.discovery import scan as scan_net  # noqa: E402
-from carapp.core.connection import diagnose, require_wifi, search_prefixes  # noqa: E402
+from carapp.core.connection import (diagnose, nearby_ssids, require_wifi,  # noqa: E402
+                                    search_prefixes, wifi_ssid)
 from carapp.core.connection_profiles import (apply_connection, get_profile, plan_connection,
                                              TRANSPORT_LABELS)  # noqa: E402
 from carapp.core.credentials import local_password  # noqa: E402
@@ -90,6 +91,9 @@ class App:
         self._ui_queue = queue.Queue()
         self._scan_running = False
         self._connection_notice = None
+        # 长断线解释：session.id -> 首次发现断线的时间 / 是否已解释过
+        self._outage_since = {}
+        self._outage_hint = {}
         self._nodes_timer = None
         self._recover_timer = None
         self._tick_timer = None
@@ -304,6 +308,9 @@ class App:
     # active 模式：只有当前车拉流；all 模式：所有已连接车辆同屏，全部拉流。
     # 两种模式都只由这里决定，页面不需要自己开流。
     STREAM_OWNER_UI = "ui"
+
+    # 连不上多久之后给一次"为什么"的解释（含 AP 模式判断），只解释一次。
+    OUTAGE_HINT_SECONDS = 20
 
     def _stream_targets(self):
         """当前显示模式下应该拉流的会话 id 集合。
@@ -703,6 +710,13 @@ class App:
                  % (session.name, session.id, session.host))
         if not session.started:
             session.start()
+        else:
+            # 已经在跑但没连上：点这台车应当立刻重试一次，而不是什么都不做
+            # （重建会等旧线程退出，放后台，别卡住界面）。
+            snap = session.snapshot()
+            if not snap["ws_connected"]:
+                threading.Thread(target=session.restart_bridge,
+                                 name="retry-bridge:%s" % session.id, daemon=True).start()
         self._bind_interlock()
         # 画面按 _stream_targets() 的租约集合拉流：active 之外，后台任务仍在跑的
         # 旧车会保留租约，任务结束后自动释放。话题用各车自己的，不沿用旧车选过的。
@@ -740,23 +754,117 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _auto_recover(self):
-        """显示当前车的连接状态；断线由会话自己重试，不自动换车。"""
+        """显示当前车的连接状态；断线由会话自己重试，不自动换车。
+
+        除了报状态，这里还兜底「重试线程已经不在了」的情况：会话级重试是
+        无限循环，但如果那根线程异常退出（或卡在不返回的调用里），界面就会
+        永远停在"连接中"，点车辆条也没有任何反应。发现超过 12 秒没有发起过
+        新尝试就重建连接，让启动顺序不再影响能不能连上。
+        """
         if self._closing:
             return
         active = self.registry.active
         if active is None:
             ready = (False, False)
+            detail = ""
         else:
             snap = active.snapshot()
             ready = (snap["ws_connected"], snap["cam_connected"])
+            detail = str(active.state.get("ws_detail") or "")
+        self._heal_stalled_sessions()
+        self._explain_long_outage()
         if ready != self._connection_notice:
             self._connection_notice = ready
             if ready == (True, True):
                 self.log("ROS 与画面均已就绪")
             else:
-                self.log("正在等待当前车辆的%s，连接会持续重试；可点「连接诊断」查看网段和服务状态" %
-                         ("ROS 和画面" if not any(ready) else ("画面" if ready[0] else "ROS")))
+                hint = ("；ROS：%s" % detail[:40]) if (detail and not ready[0]) else ""
+                self.log("正在等待当前车辆的%s%s，连接会持续重试；可点「连接诊断」查看网段和服务状态" %
+                         ("ROS 和画面" if not any(ready) else ("画面" if ready[0] else "ROS"), hint))
         self._recover_timer = self.root.after(5000, self._auto_recover)
+
+    def _explain_long_outage(self):
+        """长时间连不上时给一次可执行的解释，而不是一直刷 timeout。
+
+        车没接入局域网时会退回自己的热点（SSID 与车辆 ID 同名）；这时配置里的
+        STA 地址必然超时，用户看到"连接失败"却不知道该去连热点。每段断线只解释
+        一次，连上后重置。
+        """
+        now = time.monotonic()
+        # 旧测试会绕过 __init__ 造 App，这里按需补建，别让诊断影响主循环。
+        outage_since = getattr(self, "_outage_since", None)
+        if outage_since is None:
+            outage_since = self._outage_since = {}
+        outage_hint = getattr(self, "_outage_hint", None)
+        if outage_hint is None:
+            outage_hint = self._outage_hint = {}
+        for session in self.registry.all():
+            if not session.started or session.snapshot()["ws_connected"]:
+                outage_since.pop(session.id, None)
+                outage_hint.pop(session.id, None)
+                continue
+            since = outage_since.setdefault(session.id, now)
+            if now - since < self.OUTAGE_HINT_SECONDS or session.id in outage_hint:
+                continue
+            outage_hint[session.id] = True
+            threading.Thread(target=self._explain_unreachable,
+                             args=(session.id, session.name, session.transport),
+                             name="explain:%s" % session.id, daemon=True).start()
+
+    def _car_ap_ssid(self, vehicle_id):
+        """这台车自己的热点名；旧配置里叫 ssid，和局域网 SSID 不是一个东西。"""
+        for profile in (self.cfg.get("cars") or []):
+            if str(profile.get("id") or "") == str(vehicle_id):
+                return str(profile.get("ssid") or "")
+        return ""
+
+    def _explain_unreachable(self, vehicle_id, name, transport):
+        try:
+            ssids = nearby_ssids()
+        except Exception:
+            ssids = []
+        ap_ssid = self._car_ap_ssid(vehicle_id) if transport == "sta" else ""
+        if ap_ssid and ap_ssid in ssids:
+            try:
+                current = wifi_ssid()
+            except Exception:
+                current = ""
+            if current == ap_ssid:
+                self.log("%s 处于热点模式，电脑已经连在它的热点上了：把顶部接入方式切到"
+                         "「AP 热点」即可（地址 192.168.149.1），不用改地址。" % name)
+            else:
+                self.log("%s 没有接入局域网：检测到它的热点 %s 正在广播（车处于热点模式）。"
+                         "请把电脑连到该热点，再改用「AP 热点」方式连接 192.168.149.1。"
+                         % (name, ap_ssid))
+        elif transport == "sta":
+            self.log("%s 仍不可达：当前网段没有它的服务。刚开机时车端服务约需 60~90 秒就绪；"
+                     "长期不通请点「自动搜索」查找它此刻的地址。" % name)
+
+    def _heal_stalled_sessions(self):
+        """所有已启动但没连上的会话：重试线程卡死就重建，不等用户手动点。"""
+        healing = getattr(self, "_healing_sessions", None)
+        if healing is None:
+            healing = self._healing_sessions = set()
+        for session in self.registry.all():
+            if not session.started or session.id in healing:
+                continue
+            bridge = session.bridge
+            if bridge is None or getattr(bridge, "connected", False):
+                continue
+            stalled = getattr(bridge, "stalled", None)
+            if not callable(stalled) or not stalled():
+                continue
+            self.log("%s 的连接重试已停滞，正在重建连接" % session.name)
+            healing.add(session.id)
+
+            def _run(session=session):
+                try:
+                    session.restart_bridge()
+                finally:
+                    healing.discard(session.id)
+
+            threading.Thread(target=_run, name="heal-bridge:%s" % session.id,
+                             daemon=True).start()
 
     def diagnose_connection(self, callback):
         import copy
