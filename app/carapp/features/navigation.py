@@ -23,7 +23,6 @@ from carapp.core.navigation_path import checked_path, interpolate
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.navigation_map import load_navigation_map, valid_target
 from carapp.core.navigation_record import NavigationRecord
-from carapp.core.signal_receiver import lamp_state
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
@@ -62,6 +61,7 @@ _NAV_FIELDS = frozenset((
     "_auto",
     # 沿路线巡航的中断状态机（红绿灯、避障、会车共用「暂停—执行—继续」）。
     "cruise", "begin_cruise", "end_cruise", "gate_hold", "_supervise_cruise",
+    "_ready_miss_since", "_launched_at",
 ))
 
 # 两种路线规划方式：拖拽手绘 vs 逐点打点（单链表逐段连接）。
@@ -78,6 +78,28 @@ HINT_STROKE = ("在地图上按住左键画一条路线，松开即完成曲线�
                "地图、工程与连接参数在「修改配置」里设置，保存后立即生效。")
 SIGNAL_NAMES = {"red": "红灯", "yellow": "黄灯", "green": "绿灯"}
 SIGNAL_COLORS = {"red": theme.ERR, "yellow": theme.WARN, "green": theme.OK}
+
+# 车端 ready_reasons 的短名 → 现场能读懂的说明。lifecycle:<name> 单独处理。
+READY_REASON_LABELS = {
+    "launch": "Nav2 进程未运行",
+    "localized": "AMCL 未定位",
+    "scan": "雷达无数据",
+    "odom": "里程计无数据",
+    "planner": "规划器未就绪",
+    "navigator": "导航器未就绪",
+}
+
+
+def ready_reason_text(names):
+    """把车端的 ready_reasons 列表拼成中文，用于「车端定位未就绪」的括号。"""
+    texts = []
+    for name in tuple(names or ()):
+        name = str(name)
+        if name.startswith("lifecycle:"):
+            texts.append("节点 %s 未激活" % name.split(":", 1)[1])
+        else:
+            texts.append(READY_REASON_LABELS.get(name, name))
+    return "、".join(texts)
 HINT_DOTS = ("打点路线：依次左键点击**路网节点**，第一个点是起始点，之后每个点只与上一个点相连；"
              "节点显示「标号·路网编号」，如 1·#45 → 2·#46 → …。"
              "路网编辑时标成红绿灯检查点的节点，在路线经过时会自动触发云台识别。"
@@ -166,6 +188,9 @@ class NavigationTask(VehicleTask):
         self._auto = dict(stage="idle", vehicle_id=vehicle_id, since=0.)
         # 沿路线巡航的中断状态机：红绿灯、避障、会车借它「暂停—执行—继续」。
         self.cruise = CruiseStateMachine()
+        # 就绪去抖：连续未就绪的起点，以及本次发车时间（发车后有一段宽限）。
+        self._ready_miss_since = 0.
+        self._launched_at = 0.
 
     @staticmethod
     def _identity_of(feature, vehicle_id):
@@ -432,6 +457,9 @@ class NavigationFeature(Feature):
     # 一个连接一套导航实例：切车只是换界面显示，另一台车的导航照常跑。
     keep_task_on_vehicle_change = True
 
+    # 离开检查点后保留最后一次灯态的时间：刚过线时不要立刻变成「未检测到」。
+    SIGNAL_LINGER = 2.5
+
     def __init__(self, ctx):
         super().__init__(ctx)
         self.active = self.closed = False
@@ -443,6 +471,8 @@ class NavigationFeature(Feature):
         self._signal_start_error = ""
         self._signal_signature = None
         self._signal_retry_at = 0.
+        # 离开检查点后保留最后一次灯态几秒，避免刚过线就变成「未检测到」。
+        self._signal_last = {}      # vehicle_id -> (state, monotonic)
 
     # ---------- 按车代理 ----------
     def _task(self, vehicle_id=None):
@@ -691,15 +721,20 @@ class NavigationFeature(Feature):
             self.signal_panel, text="当前红绿灯状态", bg=theme.PANEL, fg=theme.TEXT,
             font=theme.FONT_BOLD, anchor="w")
         self.signal_title.pack(fill="x")
-        self.signal_current = tk.Label(
-            self.signal_panel, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
-            font=theme.FONT_TITLE, anchor="w", justify="left", wraplength=170)
-        # 广播实况：是否收到、最后一包多久前、对端与包数、横向/纵向灯色。
+        # 按车各一行：多车并行时两台的检查点状态要能同时看到，不再只显示当前车。
+        self.signal_rows = {}
+        for vid, name in self._signal_vehicles():
+            row = tk.Label(self.signal_panel, text="", bg=theme.PANEL,
+                           fg=theme.TEXT_DIM, font=theme.FONT_BOLD, anchor="w",
+                           justify="left", wraplength=170)
+            row.pack(fill="x", pady=(8, 0))
+            self.signal_rows[vid] = (name, row)
+        # 广播实况：是否收到、最后一包多久前、对端与包数。
         # 排查「等待信号」时要能分清「广播没来」和「收到了但检查点条件没满足」。
         self.signal_broadcast = tk.Label(
             self.signal_panel, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
             font=theme.FONT_SMALL, anchor="w", justify="left", wraplength=170)
-        self.signal_broadcast.pack(fill="x", pady=(6, 0))
+        self.signal_broadcast.pack(fill="x", pady=(10, 0))
         split.add(self.map_panel, weight=1)
         split.add(self.cam, weight=1)
         split.add(self.signal_panel, weight=0)
@@ -932,6 +967,13 @@ class NavigationFeature(Feature):
     AUTO_TIMEOUT = 120.
     # 状态轮询超时不再等同于定位失效（见 _handle_event）。
     STATUS_RETRY_LIMIT = 3
+    # 就绪检查去抖：AMCL 刚接受初始位姿、雷达/里程计瞬时抖动都会让 ready 闪一下。
+    # 一次 False 就取消会把正常发车掐掉；连续这么久仍不满足才按故障处理。
+    # ROS 断开、SSH 断开、雷达断流、底盘被占等硬故障仍然立即取消。
+    READY_GRACE = 1.5
+    # 刚发车后的宽限：给 AMCL 收敛和第一帧雷达留时间，期间 ready=False 只观察。
+    READY_GRACE_AFTER_LAUNCH = 4.
+    SOFT_BLOCKER = "车端定位未就绪"
 
     def _reset_for_fresh_start(self):
         """清掉上一次导航/绘制留下的一切状态，等同首次打开本页。"""
@@ -1107,12 +1149,12 @@ class NavigationFeature(Feature):
                 if not remote.get("busy") and self._auto_retry(auto, "connect", 5.):
                     self.connect()
                 return
-            if not st.get("ws_connected") or not st.get("cam_connected"):
+            if not st.get("ws_connected"):
                 return
             if remote.get("running"):
                 if self._record is None:
                     # 服务在跑但录像没建起来（上一次 start 被并发操作撞掉）：
-                    # 补一条，否则「开始导航」永远被「导航录像未开始」挡住。
+                    # 补一条，保证这次导航有录像；缺失不再阻挡导航本身。
                     self._start_record()
                 auto["stage"] = "done"
                 self._notice("启动配置已完成：载入地图 → 载入工程 → 连接 / 检查 → 启动导航定位。")
@@ -1650,7 +1692,7 @@ class NavigationFeature(Feature):
         设计前提是「一次导航只调一次」：它会在提交前建一条录像记录，失败时
         再把这条记录关掉。自动链路重试、或用户重复点击时，第二次调用必须先
         判断记录是不是自己建的，否则会把在飞那次的录像关掉，服务起来了却
-        没有录像，界面永远卡在「导航录像未开始」。
+        没有录像。
         """
         remote = self.session.snapshot() if self.session else {}
         st = self.task_state().snapshot()
@@ -1665,9 +1707,6 @@ class NavigationFeature(Feature):
             return False
         if remote.get("running") or self._busy() or self.motion_in_use_here():
             self._notice("请先停止其他运动；导航服务已启动时请先结束服务。", True)
-            return False
-        if not st.get("cam_connected"):
-            self._notice("请等待实时画面恢复，以便直接在电脑记录导航。", True)
             return False
         owner = False
         try:
@@ -2290,20 +2329,14 @@ class NavigationFeature(Feature):
         if not remote.get("running"):
             reasons.append("导航定位未启动（点“启动导航定位”）")
         elif not remote.get("ready"):
-            reasons.append("车端定位未就绪（等待按绘制路线起点自动标定后的雷达确认）")
+            # 车端已经给了具体项：直接报出来，避免只有一句笼统的「未就绪」。
+            detail = ready_reason_text(remote.get("ready_reasons"))
+            reasons.append("车端定位未就绪（%s）" % detail if detail
+                           else "车端定位未就绪（等待按绘制路线起点自动标定后的雷达确认）")
         if not state.get("ws_connected"):
             reasons.append("ROS 未连接")
-        # 「未显示，暂不拉流」是显示状态，不是故障：导航由车端 Nav2 自己跑，
-        # 后台车暂时不显示画面不该撤销运动租约（否则车端报「控制心跳中断」）。
-        not_streaming = str(state.get("cam_error") or "").startswith("未显示")
-        if not state.get("cam_connected") and not not_streaming:
-            reasons.append("实时画面未连接")
-        record = self._record
-        if record is None:
-            reasons.append("导航录像未开始（启动导航定位后自动开始）")
-        elif not not_streaming and (record.camera is not self.task_camera()
-                                    or not getattr(record.camera, "recording", False)):
-            reasons.append("实时画面未在录制")
+        # 画面与录像不再是导航前置条件：车端 Nav2 自己跑，PC 画面只用于录像和
+        # 显示。相机断流时继续导航，只影响录像内容，避免把显示故障变成停车。
         if scan.get("error") or now - scan.get("received_at", 0) >= .8:
             reasons.append("雷达数据未就绪")
         if self.motion_in_use_here():
@@ -2316,7 +2349,21 @@ class NavigationFeature(Feature):
     def _cancel_if_not_ready(self):
         blockers = self.ready_blockers()
         if not blockers:
+            self._ready_miss_since = 0.
             return False
+        now = time.monotonic()
+        # 「车端定位未就绪」是可恢复的瞬时状态：发车后宽限 + 连续超时才算故障。
+        # 其余阻断项（ROS/SSH/雷达/底盘占用）是真故障，保持立即取消。
+        soft = all(text.startswith(self.SOFT_BLOCKER) for text in blockers)
+        if soft:
+            if self._launched_at and now - self._launched_at < self.READY_GRACE_AFTER_LAUNCH:
+                return False
+            if not self._ready_miss_since:
+                self._ready_miss_since = now
+            if now - self._ready_miss_since < self.READY_GRACE:
+                return False
+        else:
+            self._ready_miss_since = 0.
         detail = "；".join(blockers)
         self._stop_vehicle()
         self._notice("导航已取消：" + detail, True)
@@ -2454,16 +2501,46 @@ class NavigationFeature(Feature):
         self._signal_start_error = ""
         return receiver
 
+    def _signal_vehicles(self):
+        """面板要显示的车：配置里的车按顺序，再补已连接但不在配置里的会话。"""
+        rows, seen = [], set()
+        for car in (self.ctx.cfg.get("cars") or []):
+            vid = str(car.get("id") or "").strip()
+            if vid and vid not in seen:
+                seen.add(vid)
+                rows.append((vid, car.get("name") or vid))
+        registry = getattr(self.ctx.app, "registry", None)
+        if registry is not None:
+            for session in registry.all():
+                if session.id not in seen:
+                    seen.add(session.id)
+                    rows.append((session.id, session.name or session.id))
+        return rows
+
     @staticmethod
-    def _lamp_text(value):
-        """报文里的灯色字段转成面板上的单字；未知留横杠。"""
-        return {"red": "红", "yellow": "黄", "green": "绿"}.get(lamp_state(value), "—")
+    def _signal_row_text(name, state):
+        """一台车的检查点状态：红灯/绿灯/等待信号/未检测到红绿灯。
+
+        ``state`` 为空表示当前既不在检查点、也没有可保留的最近灯态；
+        只要拿到状态就按它自己的行驶方向显示（signal_color 已按轴取色）。
+        """
+        state = state or {}
+        if not state:
+            return "%s：未检测到红绿灯" % name, theme.TEXT_DIM
+        color = state.get("signal_color")
+        if color not in SIGNAL_NAMES:
+            color = "red" if state.get("red") else (
+                "green" if state.get("green") else None)
+        if color in SIGNAL_NAMES:
+            return "%s：%s" % (name, SIGNAL_NAMES[color]), SIGNAL_COLORS[color]
+        if not state.get("signal_ready"):
+            return "%s：等待信号" % name, theme.TEXT_DIM
+        return "%s：未知" % name, theme.WARN
 
     def _signal_broadcast_text(self, receiver):
-        """广播实况：未启动 / 未收到 / 最后一包时间 · 对端 · 包数 + 横纵灯色。
+        """广播实况：未启动 / 未收到 / 最后一包时间 · 对端 · 包数。
 
-        原来只显示「当前：等待信号」，分不清是广播没来、监听没起来，还是收到了
-        但检查点的时间/轴向条件没满足；这一行把接收侧的事实直接摆出来。
+        只描述接收侧的事实，不重复横向/纵向灯色（灯的判断在每台车那两行里）。
         """
         reason = self.__dict__.get("_signal_start_error") or ""
         if receiver is None:
@@ -2483,14 +2560,11 @@ class NavigationFeature(Feature):
         if snap.get("stale"):
             return ("广播：已超时 %.1fs · %d 包%s\n%s"
                     % (age, packets, suffix, peer), True)
-        state = snap.get("state") or {}
-        rows = "横向 %s · 纵向 %s" % (self._lamp_text(state.get("h")),
-                                      self._lamp_text(state.get("v")))
-        return ("广播：%.1fs 前 · %d 包%s\n%s\n%s"
-                % (age, packets, suffix, rows, peer), False)
+        return ("广播：%.1fs 前 · %d 包%s\n%s"
+                % (age, packets, suffix, peer), False)
 
     def _render_signal_broadcast(self):
-        if not hasattr(self, "signal_current") or not hasattr(self, "signal_broadcast"):
+        if not hasattr(self, "signal_rows") or not hasattr(self, "signal_broadcast"):
             return
         receiver = self.__dict__.get("_broadcast_receiver")
         now = time.monotonic()
@@ -2498,36 +2572,32 @@ class NavigationFeature(Feature):
                 and (receiver is None or not receiver.running)):
             receiver = self._start_signal_receiver() or receiver
             self._signal_retry_at = now + 3.
-        checkpoint = self._task().traffic_checkpoint_state()
-        visible = bool(checkpoint.get("observing"))
-        if not visible:
-            current_text, color = "", theme.TEXT_DIM
-        else:
-            signal_color = checkpoint.get("signal_color")
-            if signal_color not in SIGNAL_NAMES:
-                signal_color = "red" if checkpoint.get("red") else (
-                    "green" if checkpoint.get("green") else None)
-            if signal_color in SIGNAL_NAMES:
-                current_text = "当前：" + SIGNAL_NAMES[signal_color]
-                color = SIGNAL_COLORS[signal_color]
-            elif not checkpoint.get("signal_ready"):
-                current_text, color = "当前：等待信号", theme.TEXT_DIM
+        rows = []
+        for vid, (name, label) in self.signal_rows.items():
+            state = self._task(vid).traffic_checkpoint_state() or {}
+            if state.get("observing"):
+                # 只按这台车当前行驶方向取到的灯态（signal_color 已按轴区分）。
+                self._signal_last[vid] = (dict(state), now)
+                shown = state
             else:
-                current_text, color = "当前：未知", theme.WARN
+                last = self._signal_last.get(vid)
+                if last is not None and now - last[1] <= self.SIGNAL_LINGER:
+                    shown = last[0]       # 刚离开检查点：短暂保留上一帧
+                else:
+                    self._signal_last.pop(vid, None)
+                    shown = {}
+            text, color = self._signal_row_text(name, shown)
+            rows.append((text, color))
+            if label.cget("text") != text or label.cget("fg") != color:
+                label.config(text=text, fg=color)
         broadcast_text, broadcast_warn = self._signal_broadcast_text(receiver)
-        signature = (visible, current_text, color, broadcast_text, broadcast_warn)
+        signature = (tuple(rows), broadcast_text, broadcast_warn)
         if signature == self._signal_signature:
             return
         self._signal_signature = signature
         self.signal_broadcast.config(
             text=broadcast_text,
             fg=theme.WARN if broadcast_warn else theme.TEXT_DIM)
-        self.signal_current.config(text=current_text, fg=color)
-        if visible:
-            self.signal_current.pack(fill="x", pady=(12, 0),
-                                     before=self.signal_broadcast)
-        else:
-            self.signal_current.pack_forget()
 
     def on_background_tick(self, st):
         """每台车按自己的状态各 tick 一次；界面只显示当前那台。"""
@@ -2700,6 +2770,9 @@ class NavigationFeature(Feature):
             # 记住这次发车对应的目标：车端后续回报的 path 只属于它，
             # 重画后 _planned_goal 被清空，旧 path 就不会再贴回来。
             self._planned_goal = self.goal
+            # 发车瞬间起算宽限期，并清掉上一段遗留的未就绪计时。
+            self._launched_at = time.monotonic()
+            self._ready_miss_since = 0.
         if op == "start":
             self.engaged = bool(result.get("running"))
             self._stop_requested = False
@@ -2869,7 +2942,7 @@ class NavigationFeature(Feature):
 
         原来每次都先 _finish_record() 再建新的：自动链路重试 start、或用户
         连点两次时，第二次会把在飞那次的录像关掉，失败分支再关一次——服务
-        起来了、录像却没了，之后「开始导航」永远被「导航录像未开始」挡住。
+        起来了、录像却没了。
         """
         if self._record is not None:
             return False

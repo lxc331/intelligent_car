@@ -83,7 +83,11 @@ def source_env():
    if b'rosbridge_websocket' not in cmd or b'python3\x00-c\x00' in cmd: continue
    env={x.split(b'=',1)[0].decode():x.split(b'=',1)[1].decode() for x in (entry/'environ').read_bytes().split(b'\0') if b'=' in x}
    for key in ('ROS_DOMAIN_ID','ROS_LOCALHOST_ONLY','RMW_IMPLEMENTATION','CYCLONEDDS_URI','FASTRTPS_DEFAULT_PROFILES_FILE'):
-    if key in env: os.environ[key]=env[key]
+    value=env.get(key)
+    if value and key in ('CYCLONEDDS_URI','FASTRTPS_DEFAULT_PROFILES_FILE'):
+     path=value[7:] if value.startswith('file://') else value
+     if not os.path.isfile(path): value=None
+    if value is not None: os.environ[key]=value
     else: os.environ.pop(key,None)
    found=True; break
   except (OSError,UnicodeError): pass

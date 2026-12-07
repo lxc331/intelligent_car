@@ -148,7 +148,7 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertEqual(self.feature.goal, (.75,.75,1.))
         self.assertTrue(all(call[0][0] != "navigate" for call in self.session.calls))
 
-    def test_navigation_requires_localization_fresh_scan_camera_and_other_motion_clear(self):
+    def test_navigation_requires_localization_fresh_scan_and_other_motion_clear(self):
         self.assertTrue(self.feature._ready())
         self.session.state["ready"] = False
         self.assertFalse(self.feature.navigate())
@@ -156,8 +156,9 @@ class NavigationFeatureTests(unittest.TestCase):
         self.app.features.append(types.SimpleNamespace(motion_active=True))
         self.assertFalse(self.feature._ready())
         self.app.features.pop()
+        # 画面断开只影响录像与显示，不再阻断导航。
         self.state.update(cam_connected=False)
-        self.assertFalse(self.feature._ready())
+        self.assertTrue(self.feature._ready())
         self.state.update(cam_connected=True)
         self.feature.monitor.snapshot.return_value["received_at"] -= 5.
         self.assertFalse(self.feature._ready())
@@ -171,35 +172,82 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertEqual(self.feature._status_text,
                          "导航已取消：ROS 未连接；雷达数据未就绪")
 
-    def test_signal_panel_only_shows_the_checkpoint_state_while_observing(self):
-        self.assertEqual(self.feature.signal_title.cget("text"), "当前红绿灯状态")
-        self.feature._task().traffic_checkpoint_state = Mock(return_value={})
-        self.feature._render_signal_broadcast()
-        self.assertEqual(self.feature.signal_current.cget("text"), "")
-        self.assertFalse(self.feature.signal_current.winfo_manager())
+    def test_soft_ready_blocker_is_debounced(self):
+        """车端定位闪一下不取消；连续超过宽限才按故障处理。"""
+        task = self.feature._task()
+        task._launched_at = 0.
+        task._ready_miss_since = 0.
+        with patch.object(self.feature, "ready_blockers",
+                          return_value=["车端定位未就绪（雷达无数据）"]), \
+                patch.object(self.feature, "_stop_vehicle") as stop:
+            self.assertFalse(self.feature._cancel_if_not_ready())
+            stop.assert_not_called()
+            task._ready_miss_since = time.monotonic() - 2.
+            self.assertTrue(self.feature._cancel_if_not_ready())
+        stop.assert_called_once_with()
 
-        self.feature._task().traffic_checkpoint_state = Mock(return_value=dict(
+    def test_soft_ready_blocker_is_ignored_right_after_launch(self):
+        """刚发车 4 秒内 AMCL 还在收敛，ready=False 只观察、不取消。"""
+        task = self.feature._task()
+        task._launched_at = time.monotonic()
+        task._ready_miss_since = time.monotonic() - 10.
+        with patch.object(self.feature, "ready_blockers",
+                          return_value=["车端定位未就绪（AMCL 未定位）"]), \
+                patch.object(self.feature, "_stop_vehicle") as stop:
+            self.assertFalse(self.feature._cancel_if_not_ready())
+        stop.assert_not_called()
+
+    def test_launch_records_the_grace_start(self):
+        task = self.feature._task()
+        task._launched_at = 0.
+        task._ready_miss_since = 99.
+        self.feature._handle_event(dict(operation="follow_path", result={}, error=None))
+        self.assertGreater(task._launched_at, 0.)
+        self.assertEqual(task._ready_miss_since, 0.)
+
+    def test_signal_panel_shows_each_vehicle_checkpoint_state(self):
+        self.assertEqual(self.feature.signal_title.cget("text"), "当前红绿灯状态")
+        task_a, task_b = self.feature._task(ID_A), self.feature._task(ID_B)
+        task_a.traffic_checkpoint_state = Mock(return_value={})
+        task_b.traffic_checkpoint_state = Mock(return_value={})
+        self.feature._render_signal_broadcast()
+        rows = self.feature.signal_rows
+        self.assertEqual(rows[ID_A][1].cget("text"), "1 号车：未检测到红绿灯")
+        self.assertEqual(rows[ID_B][1].cget("text"), "2 号车：未检测到红绿灯")
+
+        task_a.traffic_checkpoint_state = Mock(return_value=dict(
             observing=True, signal_ready=True, signal_color="red",
             red=True, green=False))
+        task_b.traffic_checkpoint_state = Mock(return_value=dict(
+            observing=True, signal_ready=False, red=False, green=False))
         self.feature._render_signal_broadcast()
-        self.assertEqual(self.feature.signal_current.cget("text"), "当前：红灯")
-        self.assertTrue(self.feature.signal_current.winfo_manager())
+        self.assertEqual(rows[ID_A][1].cget("text"), "1 号车：红灯")
+        self.assertEqual(rows[ID_B][1].cget("text"), "2 号车：等待信号")
 
-        self.feature._task().traffic_checkpoint_state = Mock(return_value=dict(
+        task_a.traffic_checkpoint_state = Mock(return_value=dict(
             observing=True, signal_ready=True, signal_color="green",
             red=False, green=True))
         self.feature._render_signal_broadcast()
-        self.assertEqual(self.feature.signal_current.cget("text"), "当前：绿灯")
+        self.assertEqual(rows[ID_A][1].cget("text"), "1 号车：绿灯")
 
-        self.feature._task().traffic_checkpoint_state = Mock(return_value={})
+    def test_signal_panel_keeps_the_last_light_after_leaving_the_checkpoint(self):
+        task = self.feature._task(ID_A)
+        task.traffic_checkpoint_state = Mock(return_value=dict(
+            observing=True, signal_ready=True, signal_color="red", red=True))
         self.feature._render_signal_broadcast()
-        self.assertEqual(self.feature.signal_current.cget("text"), "")
-        self.assertFalse(self.feature.signal_current.winfo_manager())
+        label = self.feature.signal_rows[ID_A][1]
+        self.assertEqual(label.cget("text"), "1 号车：红灯")
 
-        texts = [self.feature.signal_title.cget("text"),
-                 self.feature.signal_current.cget("text")]
-        self.assertFalse(any(word in text for text in texts
-                             for word in ("广播", "横向", "纵向")))
+        task.traffic_checkpoint_state = Mock(return_value={})
+        self.feature._render_signal_broadcast()
+        self.assertEqual(label.cget("text"), "1 号车：红灯",
+                         "刚离开检查点仍短暂显示上一帧")
+
+        state, _seen_at = self.feature._signal_last[ID_A]
+        self.feature._signal_last[ID_A] = (
+            state, time.monotonic() - self.feature.SIGNAL_LINGER - 1.)
+        self.feature._render_signal_broadcast()
+        self.assertEqual(label.cget("text"), "1 号车：未检测到红绿灯")
 
     def test_signal_panel_shows_broadcast_receiver_state(self):
         class _Receiver:
@@ -222,7 +270,8 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertIn("0.4s 前", text)
         self.assertIn("192.168.167.60", text)
         self.assertIn("12 包", text)
-        self.assertIn("横向 红 · 纵向 绿", text)
+        self.assertNotIn("横向", text)
+        self.assertNotIn("纵向", text)
 
         self.feature.__dict__["_broadcast_receiver"] = _Receiver(dict(
             state=None, peer=None, age=None, packets=0, bad=0,
@@ -368,19 +417,28 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertIn("车端定位未就绪", " ".join(self.feature.ready_blockers()))
         self.session.state["ready"] = True
         self.feature._record = None
-        self.assertIn("导航录像未开始", " ".join(self.feature.ready_blockers()))
-        self.feature._record = types.SimpleNamespace(camera=self.camera, event=Mock(), frame=Mock(), finish=Mock())
+        self.assertEqual(self.feature.ready_blockers(), [],
+                         "录像缺失不再是导航的前置条件")
         self.feature.monitor.snapshot.return_value["received_at"] -= 5.
         self.assertIn("雷达数据未就绪", " ".join(self.feature.ready_blockers()))
         self.feature.monitor.snapshot.return_value["received_at"] = time.monotonic()
         self.feature._show_ready_hint()
         self.assertEqual(self.feature.ready_label.cget("text"), "")
-        self.feature._record = None
+        self.feature.monitor.snapshot.return_value["received_at"] -= 5.
         self.feature._show_ready_hint()
         self.assertIn("开始导航暂不可用", self.feature.ready_label.cget("text"))
+        self.feature.monitor.snapshot.return_value["received_at"] = time.monotonic()
         self.feature.fitted_path = ()
         self.feature._show_ready_hint()
         self.assertIn("绘制一条路线", self.feature.ready_label.cget("text"))
+
+    def test_ready_blocker_names_the_not_ready_subsystem(self):
+        self.session.state.update(connected=True, running=True, ready=False)
+        self.session.state["ready_reasons"] = ["scan", "lifecycle:amcl"]
+        text = " ".join(self.feature.ready_blockers())
+        self.assertIn("车端定位未就绪", text)
+        self.assertIn("雷达无数据", text)
+        self.assertIn("节点 amcl 未激活", text)
 
     def test_hidden_page_maintains_permission_and_does_not_render(self):
         self.feature.on_deactivate()
@@ -393,7 +451,7 @@ class NavigationFeatureTests(unittest.TestCase):
         self.feature.cam.on_tick.assert_not_called()
         self.state.update(cam_connected=False)
         self.feature.on_background_tick(self.state.snapshot())
-        self.assertTrue(self.session.cancels)
+        self.assertFalse(self.session.cancels, "画面断开不再撤销导航租约")
 
     def test_vehicle_change_closes_session_clears_goal_pose_and_old_frames(self):
         self.feature._last_frame = (1., b"old", "jpeg")
@@ -733,15 +791,16 @@ class NavigationBackgroundLeaseTests(unittest.TestCase):
                          '后台车只是没显示画面，不该撤销它的车端运动租约')
         self.assertFalse(sessions[ID_B].closed)
 
-    def test_real_camera_failure_still_blocks_motion(self):
+    def test_real_camera_failure_keeps_navigation(self):
         app, feature, sessions = self.build(not_streaming=False)
         app.registry.get(ID_B).state.update(cam_connected=False,
                                            cam_error='摄像头连接中断')
         st = app.state.snapshot()
         for _ in range(3):
             feature.on_background_tick(st)
-        self.assertGreater(sessions[ID_B].cancels, 0,
-                           '真正的画面故障仍必须撤销租约，安全语义不能被放宽')
+        self.assertEqual(sessions[ID_B].cancels, 0,
+                         '画面故障只影响录像与显示，不再撤销车端运动租约')
+        self.assertFalse(sessions[ID_B].closed)
 
 
 class NavigationStartupTests(unittest.TestCase):

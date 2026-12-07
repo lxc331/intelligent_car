@@ -33,7 +33,8 @@ class NavigationSession:
         self._closed = threading.Event()
         self._state = dict(connected=False, running=False, ready=False, owned=False,
                            busy=False, operation="", motion_active=False,
-                           goal_state="idle", detail="未连接导航服务")
+                           goal_state="idle", detail="未连接导航服务",
+                           ready_reasons=[])
         self._epoch = 0
         self._status_failures = 0
         self._active_operation = ""
@@ -179,6 +180,13 @@ class NavigationSession:
             self._state["ready"] = False
         if not self._state["connected"]:
             self._state["ready"] = False
+        # 车端会给出 ready=False 的具体项（scan/odom/lifecycle/planner/...）。
+        # 原样留着，界面提示和日志才能说清「定位未就绪」到底是哪一项。
+        if "ready_reasons" in result:
+            reasons = result.get("ready_reasons") or []
+            self._state["ready_reasons"] = [str(item) for item in reasons][:12]
+        elif result.get("ready"):
+            self._state["ready_reasons"] = []
         self._state["detail"] = result.get("detail", result.get("status", "操作完成"))
 
     def _execute(self, request):

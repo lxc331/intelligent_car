@@ -163,10 +163,14 @@ class NavigationRuntime(RoadRuntime):
             params[name][name]['ros__parameters']['footprint'] = str([list(p) for p in corners])
         self.path_footprint=(max(x for x,y in corners)+.01,-min(x for x,y in corners)+.01,max(abs(y) for x,y in corners)+.01)
         (self.root / 'nav2.yaml').write_text(yaml.safe_dump(params, sort_keys=False))
+        (self.root / 'ros_logs').mkdir(exist_ok=True)
         self.launch_log = (self.root / 'nav2.log').open('w+b', buffering=0)
+        # PYTHONUNBUFFERED：ros2 launch 崩溃时 traceback 常被缓冲吞掉，只剩
+        # 一行 "Traceback (most recent call last):"，车端现场无法定位。
+        launch_env = dict(os.environ, PYTHONUNBUFFERED='1')
         self.launch = subprocess.Popen(['ros2', 'launch', str(self.root / 'navigation.launch.py')],
                                        stdin=subprocess.DEVNULL, stdout=self.launch_log,
-                                       stderr=subprocess.STDOUT)
+                                       stderr=subprocess.STDOUT, env=launch_env)
 
     def _scan(self, message):
         self.scan_at = time.monotonic()
