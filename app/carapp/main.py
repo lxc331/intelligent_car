@@ -4,7 +4,6 @@
 对外只暴露一个 main()，双击 run.bat 或 `python -m carapp.main` 都会走到这里。
 """
 
-import math
 import os
 import queue
 import sys

@@ -26,7 +26,7 @@ from carapp.core.navigation_record import NavigationRecord
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
-from carapp.core.route_chain import RouteChain, dotted_path, dotted_path_on_network
+from carapp.core.route_chain import RouteChain, dotted_path_on_network
 from carapp.core.traffic_checkpoint import (TrafficCheckpointObserver,
                                             TrafficCheckpointSettings,
                                             checkpoints_for_nodes)
