@@ -52,7 +52,12 @@ class TrafficBroadcastPageTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
         self.root.withdraw()
-        self.ctx = types.SimpleNamespace(cfg=copy.deepcopy(DEFAULTS), log=Mock())
+        self.listen_state = {"enabled": False}
+        self.ctx = types.SimpleNamespace(
+            cfg=copy.deepcopy(DEFAULTS), log=Mock(),
+            signal_listening_enabled=lambda: self.listen_state["enabled"],
+            set_signal_listening_enabled=lambda enabled: self.listen_state.update(
+                enabled=bool(enabled)))
         self.feature = TrafficBroadcastFeature(self.ctx)
         self.feature.build(self.root)
         self.root.update()
@@ -64,7 +69,8 @@ class TrafficBroadcastPageTests(unittest.TestCase):
     def listen(self, state=None, **options):
         fake = FakeReceiver(state, **options)
         self.feature._make_receiver = lambda: fake
-        self.feature.on_activate()
+        self.feature.listen_var.set(True)
+        self.feature.toggle()
         self.root.update()
         self.feature.on_tick({})
         return fake
@@ -75,30 +81,59 @@ class TrafficBroadcastPageTests(unittest.TestCase):
     def text(self, key):
         return self.feature.canvas.itemcget(self.feature._value_ids[key], "text")
 
-    def test_first_activation_listens_and_closing_stops_the_receiver(self):
+    def countdown(self, key):
+        return self.feature.canvas.itemcget(self.feature._countdown_ids[key], "text")
+
+    def countdown_color(self, key):
+        return self.feature.canvas.itemcget(self.feature._countdown_ids[key], "fill")
+
+    def test_listener_switch_starts_receiver_and_enables_checkpoint_gate(self):
+        fake = FakeReceiver()
+        self.feature._make_receiver = lambda: fake
+        self.feature.on_activate()
+        self.assertEqual(fake.starts, 0)
+        self.assertFalse(self.listen_state["enabled"])
+
+        self.feature.listen_var.set(True)
+        self.feature.toggle()
+        self.assertEqual(fake.starts, 1)
+        self.assertTrue(fake.running)
+        self.assertTrue(self.listen_state["enabled"])
+        self.assertIn("监听 UDP %d" % DEFAULT_PORT, self.feature.status.cget("text"))
+
+        self.feature.listen_var.set(False)
+        self.feature.toggle()
+        self.assertEqual(fake.stops, 1)
+        self.assertFalse(fake.running)
+        self.assertFalse(self.listen_state["enabled"])
+
+    def test_closing_stops_the_receiver_and_disables_checkpoints(self):
         fake = self.listen()
         self.assertEqual(fake.starts, 1)
         self.assertTrue(fake.running)
-        self.assertIn("监听 UDP %d" % DEFAULT_PORT, self.feature.status.cget("text"))
-        self.assertEqual(self.feature.button.cget("text"), "停止监听")
-        self.feature.on_activate()  # 切走再回来沿用同一实例
-        self.assertEqual(fake.starts, 1)
+        self.assertTrue(self.listen_state["enabled"])
         self.feature.on_close()
         self.assertEqual(fake.stops, 1)
         self.assertFalse(fake.running)
+        self.assertFalse(self.listen_state["enabled"])
 
     def test_red_and_green_lamps_follow_the_broadcast(self):
-        self.listen(dict(h="red", v="green", seq=7, mask_hex="0x21", phase="直行红灯"))
-        self.assertEqual(self.fill("h", 0), theme.ERR)
+        self.listen(dict(h="red", v="green", seq=7, mask_hex="0x21",
+                         phase="直行红灯", countdown=12))
+        self.assertEqual(self.fill("h", 0), OFF_COLOR)
         self.assertEqual(self.fill("h", 1), OFF_COLOR)
-        self.assertEqual(self.fill("h", 2), OFF_COLOR)
-        self.assertEqual(self.fill("v", 2), theme.OK)
-        self.assertEqual(self.text("h"), "红灯")
-        self.assertEqual(self.text("v"), "绿灯")
+        self.assertEqual(self.fill("h", 2), theme.OK)
+        self.assertEqual(self.fill("v", 0), theme.ERR)
+        self.assertEqual(self.text("h"), "绿灯")
+        self.assertEqual(self.text("v"), "红灯")
+        self.assertEqual(self.countdown("h"), "12 秒")
+        self.assertEqual(self.countdown("v"), "15 秒")
+        self.assertEqual(self.countdown_color("h"), theme.OK)
+        self.assertEqual(self.countdown_color("v"), theme.ERR)
         detail = self.feature.detail.cget("text")
         self.assertIn("序号 7", detail)
         self.assertIn("0x21", detail)
-        self.assertIn("直行红灯", detail)
+        self.assertIn("直行绿灯", detail)
 
     def test_unrecognised_colour_leaves_the_lamps_dark(self):
         self.listen(dict(h="blue", v=None))
@@ -107,9 +142,12 @@ class TrafficBroadcastPageTests(unittest.TestCase):
         self.assertEqual(self.text("v"), "未知")
 
     def test_stale_broadcast_keeps_the_last_colours_but_warns(self):
-        self.listen(dict(h="red", v="green", seq=3), age=5.2, stale=True)
-        self.assertEqual(self.fill("h", 0), theme.ERR)
+        self.listen(dict(h="red", v="green", seq=3, countdown=5),
+                    age=5.2, stale=True)
+        self.assertEqual(self.fill("h", 2), theme.OK)
         self.assertIn("超时", self.text("h"))
+        self.assertEqual(self.countdown("h"), "5 秒（已超时）")
+        self.assertEqual(self.countdown("v"), "8 秒（已超时）")
         detail = self.feature.detail.cget("text")
         self.assertIn("广播已超时", detail)
         self.assertIn("5.2 s 前", detail)
@@ -118,28 +156,56 @@ class TrafficBroadcastPageTests(unittest.TestCase):
         self.listen()
         self.assertIn("等待路侧广播", self.feature.detail.cget("text"))
         self.assertEqual(self.text("h"), "未知")
+        self.assertEqual(self.countdown("h"), "")
         self.assertEqual(self.feature.status.cget("fg"), theme.WARN)
+
+    def test_invalid_countdown_is_not_guessed(self):
+        self.listen(dict(h="red", v="green", countdown="not-a-number"))
+        self.assertEqual(self.countdown("h"), "")
+        self.assertEqual(self.countdown("v"), "")
+
+    def test_countdown_is_always_displayed_as_an_integer(self):
+        self.listen(dict(h="red", v="green", countdown=5.2))
+        self.assertEqual(self.countdown("h"), "6 秒")
+        self.assertEqual(self.countdown("v"), "9 秒")
+
+    def test_vertical_red_countdown_adds_three_seconds_when_horizontal_is_green(self):
+        self.listen(dict(h="red", v="green", countdown=5))
+        self.assertEqual(self.text("h"), "绿灯")
+        self.assertEqual(self.countdown("h"), "5 秒")
+        self.assertEqual(self.text("v"), "红灯")
+        self.assertEqual(self.countdown("v"), "8 秒")
+
+    def test_horizontal_red_countdown_adds_three_seconds_when_vertical_is_green(self):
+        self.listen(dict(h="green", v="red", countdown=5))
+        self.assertEqual(self.text("h"), "红灯")
+        self.assertEqual(self.countdown("h"), "8 秒")
+        self.assertEqual(self.text("v"), "绿灯")
+        self.assertEqual(self.countdown("v"), "5 秒")
 
     def test_bind_failure_is_reported_and_can_be_retried(self):
         fake = FakeReceiver(start_ok=False, error="绑定端口 8765 失败：address already in use")
         self.feature._make_receiver = lambda: fake
-        self.feature.on_activate()
+        self.feature.listen_var.set(True)
+        self.feature.toggle()
         self.root.update()
         self.feature.on_tick({})
         self.assertIn("监听失败", self.feature.status.cget("text"))
-        self.assertEqual(self.feature.button.cget("text"), "重试监听")
         self.assertFalse(fake.running)
+        self.assertFalse(self.listen_state["enabled"])
+        self.assertFalse(self.feature.listen_var.get())
         fake.start_ok = True
+        self.feature.listen_var.set(True)
         self.feature.toggle()
         self.assertEqual(fake.starts, 2)
         self.assertTrue(fake.running)
-        self.assertEqual(self.feature.button.cget("text"), "停止监听")
+        self.assertTrue(self.listen_state["enabled"])
 
     def test_manual_stop_is_not_restarted_by_returning_to_the_page(self):
         fake = self.listen()
+        self.feature.listen_var.set(False)
         self.feature.toggle()
         self.assertFalse(fake.running)
-        self.assertEqual(self.feature.button.cget("text"), "开始监听")
         self.feature.on_activate()
         self.assertEqual(fake.starts, 1)
 

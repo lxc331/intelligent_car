@@ -54,7 +54,7 @@ _NAV_FIELDS = frozenset((
     "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
     "drawn_line", "fitted_path", "snapped_path", "snapped_nodes", "_initial_from_route",
     "dot_chain", "route_kind", "route_labels", "route_checkpoints",
-    "_traffic_checkpoint", "_traffic_checkpoint_snapshot",
+    "_traffic_checkpoint", "_traffic_checkpoint_snapshot", "_traffic_checkpoints",
     "_checkpoint_camera_active", "start_traffic_checkpoint",
     "stop_traffic_checkpoint", "update_traffic_checkpoint",
     "motion_interlock",
@@ -183,6 +183,7 @@ class NavigationTask(VehicleTask):
         self.route_checkpoints = ()
         self._traffic_checkpoint = None
         self._traffic_checkpoint_snapshot = {}
+        self._traffic_checkpoints = ()
         self._checkpoint_camera_active = False
         # 「启用导航」的自动链路按车存放：两台车可以同时各自在启动途中。
         self._auto = dict(stage="idle", vehicle_id=vehicle_id, since=0.)
@@ -312,11 +313,19 @@ class NavigationTask(VehicleTask):
         self._traffic_checkpoint = TrafficCheckpointObserver(receiver.snapshot, settings)
         return self._traffic_checkpoint
 
+    def _signal_listening_enabled(self):
+        getter = getattr(self.ctx, "signal_listening_enabled", None)
+        return bool(getter()) if callable(getter) else True
+
     def start_traffic_checkpoint(self, checkpoints):
         """Arm the ordered route checkpoints before submitting follow_path."""
         checkpoints = tuple(checkpoints or ())
+        self._traffic_checkpoints = checkpoints
         if not checkpoints:
             self.stop_traffic_checkpoint()
+            return False
+        if not self._signal_listening_enabled():
+            self.stop_traffic_checkpoint(close=True, keep_plan=True)
             return False
         try:
             observer = self._checkpoint_observer()
@@ -332,7 +341,7 @@ class NavigationTask(VehicleTask):
         """Public snapshot used by the sandbox supervisor to avoid rerouting."""
         return dict(self._traffic_checkpoint_snapshot or {})
 
-    def stop_traffic_checkpoint(self, *, close=False):
+    def stop_traffic_checkpoint(self, *, close=False, keep_plan=False):
         observer = self._traffic_checkpoint
         if observer is not None:
             observer.clear()
@@ -348,12 +357,26 @@ class NavigationTask(VehicleTask):
         update = getattr(state, "update", None)
         if callable(update):
             update(traffic_checkpoint={})
+        if not keep_plan:
+            self._traffic_checkpoints = ()
 
     def update_traffic_checkpoint(self):
         """Advance the route checkpoint state and move the camera while needed."""
+        if not self._signal_listening_enabled():
+            if self._traffic_checkpoint is not None or self._traffic_checkpoint_snapshot:
+                self.stop_traffic_checkpoint(close=True, keep_plan=True)
+            return {}
         observer = self._traffic_checkpoint
         if observer is None:
-            return {}
+            if not self._traffic_checkpoints:
+                return {}
+            try:
+                observer = self._checkpoint_observer()
+                observer.start(self._traffic_checkpoints)
+                self._traffic_checkpoint_snapshot = observer.snapshot()
+            except Exception as exc:
+                self.ctx.log("红绿灯检查点未启用：" + str(exc))
+                return {}
         snapshot = self.model.snapshot()
         pose = snapshot.get("pose")
         if pose is not None and snapshot.get("pose_stale"):
@@ -457,9 +480,6 @@ class NavigationFeature(Feature):
     # 一个连接一套导航实例：切车只是换界面显示，另一台车的导航照常跑。
     keep_task_on_vehicle_change = True
 
-    # 离开检查点后保留最后一次灯态的时间：刚过线时不要立刻变成「未检测到」。
-    SIGNAL_LINGER = 2.5
-
     def __init__(self, ctx):
         super().__init__(ctx)
         self.active = self.closed = False
@@ -471,8 +491,6 @@ class NavigationFeature(Feature):
         self._signal_start_error = ""
         self._signal_signature = None
         self._signal_retry_at = 0.
-        # 离开检查点后保留最后一次灯态几秒，避免刚过线就变成「未检测到」。
-        self._signal_last = {}      # vehicle_id -> (state, monotonic)
 
     # ---------- 按车代理 ----------
     def _task(self, vehicle_id=None):
@@ -571,7 +589,7 @@ class NavigationFeature(Feature):
         panel.set_goal(task.goal)
         panel.set_route(task.route)
         panel.set_plan(list(task.plan_points or ()))
-        panel.set_drawn_line(task.drawn_line)
+        panel.set_drawn_line(() if task.route_kind == "dots" else task.drawn_line)
         panel.set_fitted(task.fitted_path)
         panel.set_snapped(task.snapped_path)
         dots = task.dot_chain.labelled_points()
@@ -727,10 +745,9 @@ class NavigationFeature(Feature):
             row = tk.Label(self.signal_panel, text="", bg=theme.PANEL,
                            fg=theme.TEXT_DIM, font=theme.FONT_BOLD, anchor="w",
                            justify="left", wraplength=170)
-            row.pack(fill="x", pady=(8, 0))
             self.signal_rows[vid] = (name, row)
-        # 广播实况：是否收到、最后一包多久前、对端与包数。
-        # 排查「等待信号」时要能分清「广播没来」和「收到了但检查点条件没满足」。
+        # 接收实况：是否收到、最后一包多久前、对端与包数。
+        # 排查「等待信号」时要能分清「信号没来」和「收到了但检查点条件没满足」。
         self.signal_broadcast = tk.Label(
             self.signal_panel, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
             font=theme.FONT_SMALL, anchor="w", justify="left", wraplength=170)
@@ -1964,7 +1981,9 @@ class NavigationFeature(Feature):
         self.start_pose = path[0]
         self.goal = path[-1]
         self._initial_from_route = False
-        self._paint("set_drawn_line", self.drawn_line)
+        # 打点路线已经由路网曲线路径表达；原始相邻点折线只是数据来源，
+        # 不能再显示成灰色直线，否则会穿过曲线看起来像多出一条直弦。
+        self._paint("set_drawn_line", ())
         self._paint("set_fitted", path)
         self._paint("set_snapped", ())
         self._paint("set_start", self.start_pose)
@@ -2483,6 +2502,10 @@ class NavigationFeature(Feature):
         self._bind_task(self._task())
 
     def _start_signal_receiver(self):
+        enabled = getattr(self.ctx, "signal_listening_enabled", None)
+        if callable(enabled) and not enabled():
+            self._signal_start_error = ""
+            return None
         factory = getattr(self.ctx, "signal_receiver", None)
         if not callable(factory):
             self._signal_start_error = "应用未提供广播接收器"
@@ -2538,29 +2561,29 @@ class NavigationFeature(Feature):
         return "%s：未知" % name, theme.WARN
 
     def _signal_broadcast_text(self, receiver):
-        """广播实况：未启动 / 未收到 / 最后一包时间 · 对端 · 包数。
+        """接收实况：未启动 / 未收到 / 最后一包时间 · 对端 · 包数。
 
         只描述接收侧的事实，不重复横向/纵向灯色（灯的判断在每台车那两行里）。
         """
         reason = self.__dict__.get("_signal_start_error") or ""
         if receiver is None:
-            return ("广播：监听未启动" + ("（%s）" % reason if reason else ""), True)
+            return ("信号：监听未启动" + ("（%s）" % reason if reason else ""), True)
         snap = receiver.snapshot()
         error = snap.get("error") or ""
         if error and not receiver.running:
-            return ("广播：监听中断（%s）" % error, True)
+            return ("信号：监听中断（%s）" % error, True)
         port = getattr(receiver, "port", 8765)
         packets = int(snap.get("packets") or 0)
         bad = int(snap.get("bad") or 0)
         age = snap.get("age")
         if not packets or age is None:
-            return ("广播：未收到报文（UDP %s）" % port, True)
+            return ("信号：未收到报文（UDP %s）" % port, True)
         peer = snap.get("peer") or "?"
         suffix = (" · 坏包 %d" % bad) if bad else ""
         if snap.get("stale"):
-            return ("广播：已超时 %.1fs · %d 包%s\n%s"
+            return ("信号：已超时 %.1fs · %d 包%s\n%s"
                     % (age, packets, suffix, peer), True)
-        return ("广播：%.1fs 前 · %d 包%s\n%s"
+        return ("信号：%.1fs 前 · %d 包%s\n%s"
                 % (age, packets, suffix, peer), False)
 
     def _render_signal_broadcast(self):
@@ -2568,25 +2591,24 @@ class NavigationFeature(Feature):
             return
         receiver = self.__dict__.get("_broadcast_receiver")
         now = time.monotonic()
-        if (self.active and now >= self._signal_retry_at
+        listening = getattr(self.ctx, "signal_listening_enabled", None)
+        listening = listening() if callable(listening) else True
+        if (self.active and listening and now >= self._signal_retry_at
                 and (receiver is None or not receiver.running)):
             receiver = self._start_signal_receiver() or receiver
             self._signal_retry_at = now + 3.
         rows = []
         for vid, (name, label) in self.signal_rows.items():
             state = self._task(vid).traffic_checkpoint_state() or {}
-            if state.get("observing"):
-                # 只按这台车当前行驶方向取到的灯态（signal_color 已按轴区分）。
-                self._signal_last[vid] = (dict(state), now)
-                shown = state
+            shown = state if state.get("observing") else {}
+            if shown:
+                text, color = self._signal_row_text(name, shown)
+                if not label.winfo_manager():
+                    label.pack(fill="x", pady=(8, 0), before=self.signal_broadcast)
             else:
-                last = self._signal_last.get(vid)
-                if last is not None and now - last[1] <= self.SIGNAL_LINGER:
-                    shown = last[0]       # 刚离开检查点：短暂保留上一帧
-                else:
-                    self._signal_last.pop(vid, None)
-                    shown = {}
-            text, color = self._signal_row_text(name, shown)
+                text, color = "", theme.TEXT_DIM
+                if label.winfo_manager():
+                    label.pack_forget()
             rows.append((text, color))
             if label.cget("text") != text or label.cget("fg") != color:
                 label.config(text=text, fg=color)

@@ -177,13 +177,13 @@ DEFAULTS = {
         "sandbox_verify_path": False,
         # 路线规划方式：stroke=按住左键手绘，dots=逐点打点（单链表逐段连接）。
         "route_style": "stroke",
-        # 路网节点上的红绿灯检查点：路线接近后读取沙盘广播，
-        # 红灯时降速，到检查点仍未变绿则停车；绿灯后恢复原速度。
+        # 路网节点上的红绿灯检查点：进入观察区即低速并读取沙盘广播，
+        # 到检查点仍为红/黄灯或广播无效则停车；绿灯确认通过后恢复原速度。
         "traffic_checkpoint": {
             "enabled": True,
-            "approach_distance": .20,
-            "stop_distance": .05,
-            "red_speed": .08,
+            "approach_distance": .40,
+            "stop_distance": .10,
+            "red_speed": .04,
             "settle_seconds": .3,
             "signal_timeout": 1.2,
         },

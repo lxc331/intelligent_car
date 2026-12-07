@@ -27,28 +27,48 @@ def lamp_state(value):
     return ALIASES.get(str(value or "").strip().lower(), "")
 
 
+def corrected_lamp_message(message):
+    """Swap red/green in the app view while preserving yellow and raw packets."""
+    message = dict(message or {})
+    result = dict(message)
+    for key in ("h", "v"):
+        color = lamp_state(message.get(key))
+        if color == "red":
+            result[key] = "green"
+        elif color == "green":
+            result[key] = "red"
+        elif color == "yellow":
+            result[key] = "yellow"
+    if "phase" in result and result["phase"] is not None:
+        phase = str(result["phase"])
+        phase = phase.replace("红", "__RED__").replace("绿", "__GREEN__")
+        phase = phase.replace("__RED__", "绿").replace("__GREEN__", "红")
+        result["phase"] = phase
+    return result
+
+
 def travel_axis(yaw):
     """Map a world heading to the sandbox broadcast's horizontal/vertical axis.
 
     Map coordinates use positive y above the x-axis and negative y below it.
-    First/third quadrants use horizontal traffic; second/fourth use vertical.
+    First/third quadrants use vertical traffic; second/fourth use horizontal.
     Multi-turn headings are normalized to the equivalent signed angle.
     """
     try:
         value = float(yaw)
     except (TypeError, ValueError, OverflowError):
-        return "h"
+        return "v"
     if not math.isfinite(value):
-        return "h"
+        return "v"
     angle = math.atan2(math.sin(value), math.cos(value))
     half_pi = math.pi / 2.
     if abs(angle) < 1e-9 or abs(abs(angle) - math.pi) < 1e-9:
-        return "h"
-    if abs(abs(angle) - half_pi) < 1e-9:
         return "v"
+    if abs(abs(angle) - half_pi) < 1e-9:
+        return "h"
     if angle >= 0.:
-        return "h" if angle < half_pi else "v"
-    return "v" if angle >= -half_pi else "h"
+        return "v" if angle < half_pi else "h"
+    return "h" if angle >= -half_pi else "v"
 
 
 class SignalReceiver:

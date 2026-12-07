@@ -12,12 +12,14 @@ from carapp.core.traffic_checkpoint import (
 from carapp.features.navigation import NavigationTask
 
 
-def signal(color="green", *, axis="h", age=.1, stale=False, error=""):
+def signal(color="green", *, axis="h", age=.1, stale=False, error="",
+           countdown=10):
     color = (color or "").lower()
     return dict(available=bool(color) and not stale, age=age,
                 axis=axis, color=color,
                 red=color in ("red", "yellow"), green=color == "green",
-                clear=color == "green",
+                clear=color == "green" and countdown is not None and countdown > 2,
+                countdown=countdown,
                 error=error)
 
 
@@ -30,9 +32,9 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(settings.enabled)
         self.assertEqual(settings.camera_pitch, 1680)
         self.assertEqual(settings.restore_pitch, 1490)
-        self.assertAlmostEqual(settings.approach_distance, .20)
-        self.assertAlmostEqual(settings.stop_distance, .05)
-        self.assertAlmostEqual(settings.red_speed, .08)
+        self.assertAlmostEqual(settings.approach_distance, .40)
+        self.assertAlmostEqual(settings.stop_distance, .10)
+        self.assertAlmostEqual(settings.red_speed, .04)
 
     def test_invalid_values_are_rejected(self):
         for values in (
@@ -60,12 +62,33 @@ class PolicyTests(unittest.TestCase):
         self.assertIsNone(state["speed_limit"])
 
     def test_red_inside_approach_distance_only_limits_speed(self):
-        self.policy.update((.15, 0., 0.), signal("green"), 10.)
-        state = self.policy.update((.15, 0., 0.), signal("red"), 10.31)
+        self.policy.update((.30, 0., 0.), signal("green"), 10.)
+        state = self.policy.update((.30, 0., 0.), signal("red"), 10.31)
         self.assertTrue(state["observing"])
         self.assertFalse(state["blocked"])
-        self.assertAlmostEqual(state["speed_limit"], .08)
-        self.assertIn("减速", state["reason"])
+        self.assertAlmostEqual(state["speed_limit"], .04)
+        self.assertIn("低速接近", state["reason"])
+
+    def test_approach_slows_while_waiting_for_the_first_valid_signal(self):
+        state = self.policy.update((.35, 0., 0.),
+                                   signal(color=None, age=None), 10.)
+        self.assertTrue(state["observing"])
+        self.assertFalse(state["blocked"])
+        self.assertFalse(state["signal_ready"])
+        self.assertAlmostEqual(state["speed_limit"], .04)
+        self.assertIn("正在监听", state["reason"])
+
+    def test_green_still_approaches_slowly_then_restores_speed_after_checkpoint(self):
+        self.policy.update((.35, 0., 0.), signal("green"), 10.)
+        approach = self.policy.update((.25, 0., 0.), signal("green"), 10.31)
+        self.assertFalse(approach["blocked"])
+        self.assertAlmostEqual(approach["speed_limit"], .04)
+        self.assertIn("绿灯", approach["reason"])
+
+        passed = self.policy.update((.05, 0., 0.), signal("green"), 10.62)
+        self.assertFalse(passed["blocked"])
+        self.assertFalse(passed["observing"])
+        self.assertIsNone(passed["speed_limit"])
 
     def test_red_at_checkpoint_stops_until_red_disappears(self):
         self.policy.update((.05, 0., 0.), signal("green"), 10.)
@@ -112,16 +135,48 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(state["blocked"])
         self.assertFalse(state["observing"])
 
+    def test_stop_line_decision_uses_two_second_green_countdown(self):
+        for distance, countdown, blocked in ((.07, 3, False),
+                                              (.07, 2, True),
+                                              (.07, 1, True)):
+            with self.subTest(distance=distance, countdown=countdown):
+                policy = TrafficCheckpointPolicy(TrafficCheckpointSettings(
+                    settle_seconds=.3, signal_timeout=1.2))
+                policy.start((self.checkpoint,))
+                policy.update((distance, 0., 0.),
+                              signal("green", countdown=countdown), 10.)
+                state = policy.update((distance, 0., 0.),
+                                      signal("green", countdown=countdown), 10.31)
+                self.assertEqual(bool(state["blocked"]), blocked)
+
+    def test_stop_line_threshold_is_strictly_less_than_ten_centimetres(self):
+        self.policy.update((.10, 0., 0.), signal("green"), 10.)
+        boundary = self.policy.update((.10, 0., 0.), signal("red"), 10.31)
+        self.assertFalse(boundary["at_checkpoint"])
+        self.assertFalse(boundary["blocked"])
+
+        self.policy.update((.10, 0., 0.), signal("green"), 11.)
+        inside = self.policy.update((.099, 0., 0.), signal("red"), 11.31)
+        self.assertTrue(inside["at_checkpoint"])
+        self.assertTrue(inside["blocked"])
+
+    def test_green_without_countdown_stops_at_the_checkpoint(self):
+        self.policy.update((.07, 0., 0.), signal("green", countdown=None), 10.)
+        state = self.policy.update((.07, 0., 0.),
+                                   signal("green", countdown=None), 10.31)
+        self.assertTrue(state["blocked"])
+        self.assertIn("倒计时未就绪", state["reason"])
+
     def test_multiple_checkpoints_are_consumed_in_route_order(self):
         second = TrafficCheckpoint(43, 2., 0.)
         self.policy.start((self.checkpoint, second))
         self.policy.update((.05, 0., 0.), signal("green"), 10.)
         self.policy.update((.05, 0., 0.), signal("green"), 10.31)
-        self.policy.update((1.85, 0., 0.), signal("red"), 11.)
-        state = self.policy.update((1.85, 0., 0.), signal("red"), 11.31)
+        self.policy.update((1.70, 0., 0.), signal("red"), 11.)
+        state = self.policy.update((1.70, 0., 0.), signal("red"), 11.31)
         self.assertEqual(state["checkpoint_node"], 43)
         self.assertFalse(state["blocked"])
-        self.assertAlmostEqual(state["speed_limit"], .08)
+        self.assertAlmostEqual(state["speed_limit"], .04)
 
 
 class MotionInterlockTests(unittest.TestCase):
@@ -180,26 +235,45 @@ class BroadcastObserverTests(unittest.TestCase):
 
     @staticmethod
     def broadcast(**state):
-        return dict(state=state, age=.1, stale=False, error="")
+        message = dict(countdown=10)
+        message.update(state)
+        return dict(state=message, age=.1, stale=False, error="")
 
-    def test_horizontal_route_uses_h_and_vertical_route_uses_v(self):
+    def test_swapped_quadrants_select_the_opposite_broadcast_axis(self):
         snapshot = lambda: self.broadcast(h="red", v="green")
         observer = self.observer(snapshot)
-        observer.update((.15, 0., 0.), 10.)
-        red = observer.update((.15, 0., 0.), 10.31)
+        observer.update((.25, 0., 0.), 10.)
+        red = observer.update((.25, 0., 0.), 10.31)
         self.assertTrue(red["red"])
-        self.assertEqual(red["signal_axis"], "h")
+        self.assertEqual(red["signal_axis"], "v")
 
         observer = self.observer(snapshot)
-        observer.update((.15, 0., math.pi / 2), 10.)
-        green = observer.update((.15, 0., math.pi / 2), 10.31)
+        observer.update((.25, 0., math.pi / 2), 10.)
+        green = observer.update((.25, 0., math.pi / 2), 10.31)
         self.assertTrue(green["green"])
         self.assertFalse(green["red"])
-        self.assertEqual(green["signal_axis"], "v")
+        self.assertEqual(green["signal_axis"], "h")
+
+    def test_all_quadrants_use_the_requested_axis_after_broadcast_swap(self):
+        snapshot = lambda: self.broadcast(h="red", v="green")
+        cases = (
+            (45., "v", "red"),
+            (135., "h", "green"),
+            (225., "v", "red"),
+            (315., "h", "green"),
+        )
+        for degrees, axis, color in cases:
+            with self.subTest(degrees=degrees):
+                observer = self.observer(snapshot)
+                yaw = math.radians(degrees)
+                observer.update((.25, 0., yaw), 10.)
+                state = observer.update((.25, 0., yaw), 10.31)
+                self.assertEqual(state["signal_axis"], axis)
+                self.assertTrue(state[color])
 
     def test_yellow_and_stale_broadcast_hold_at_the_stop_line(self):
-        yellow = self.observer(lambda: self.broadcast(h="yellow"))
-        yellow.policy.update((.03, 0., 0.), signal("green"), 10.)
+        yellow = self.observer(lambda: self.broadcast(v="yellow"))
+        yellow.policy.update((.03, 0., 0.), signal("green", axis="v"), 10.)
         state = yellow.update((.03, 0., 0.), 10.31)
         self.assertTrue(state["blocked"])
         self.assertIn("红灯/黄灯", state["reason"])
@@ -214,14 +288,14 @@ class BroadcastObserverTests(unittest.TestCase):
     def test_axis_is_latched_when_heading_noise_crosses_a_quadrant(self):
         snapshot = lambda: self.broadcast(h="red", v="green")
         observer = self.observer(snapshot)
-        observer.policy.update((.15, 0., 0.), signal("green"), 10.)
+        observer.policy.update((.15, 0., 0.), signal("green", axis="v"), 10.)
         red = observer.update((.03, 0., math.pi / 2), 10.31)
         self.assertTrue(red["blocked"])
-        self.assertEqual(red["signal_axis"], "h")
+        self.assertEqual(red["signal_axis"], "v")
 
         still_red = observer.update((.35, 0., -math.pi / 2), 10.7)
         self.assertTrue(still_red["blocked"])
-        self.assertEqual(still_red["signal_axis"], "h")
+        self.assertEqual(still_red["signal_axis"], "v")
 
 
 class BroadcastWiringTests(unittest.TestCase):
@@ -248,6 +322,66 @@ class BroadcastWiringTests(unittest.TestCase):
             snapshot=lambda: {})
         with self.assertRaisesRegex(ValueError, "绑定端口失败"):
             self.task(receiver)._checkpoint_observer()
+
+
+class ListenerGateTests(unittest.TestCase):
+    def task(self, enabled):
+        self.enabled = enabled
+        cfg = copy.deepcopy(DEFAULTS)
+        state = types.SimpleNamespace(update=Mock())
+        receiver = types.SimpleNamespace(
+            running=True, start=Mock(return_value=True),
+            snapshot=Mock(return_value=dict(
+                state=dict(h="red", v="green"), age=.1, stale=False, error="")))
+        task = NavigationTask.__new__(NavigationTask)
+        task.vehicle_id = "HW-TEST"
+        task._traffic_checkpoint = None
+        task._traffic_checkpoint_snapshot = {}
+        task._traffic_checkpoints = ()
+        task._checkpoint_camera_active = False
+        task.model = types.SimpleNamespace(snapshot=Mock(return_value=dict(
+            pose=(2., 0., 0.), pose_stale=False)))
+        task.feature = types.SimpleNamespace(ctx=types.SimpleNamespace(
+            config_for=lambda vehicle_id: cfg,
+            state_for=lambda vehicle_id: state,
+            signal_receiver=lambda: receiver,
+            signal_listening_enabled=lambda: self.enabled,
+            motion_interlock=lambda: dict(
+                enabled=False, blocked=False, speed_limit=None, reason=""),
+            publish_servo=Mock(return_value=True),
+            log=Mock()))
+        return task, receiver, state
+
+    def test_disabled_switch_keeps_route_plan_without_starting_observer(self):
+        task, receiver, state = self.task(False)
+        checkpoints = (TrafficCheckpoint(42, 0., 0.),)
+        self.assertFalse(task.start_traffic_checkpoint(checkpoints))
+        self.assertEqual(task._traffic_checkpoints, checkpoints)
+        self.assertIsNone(task._traffic_checkpoint)
+        receiver.start.assert_not_called()
+        state.update.assert_called_with(traffic_checkpoint={})
+
+    def test_switch_off_releases_an_active_checkpoint_immediately(self):
+        task, receiver, _state = self.task(True)
+        self.assertTrue(task.start_traffic_checkpoint((TrafficCheckpoint(42, 0., 0.),)))
+        self.assertIsNotNone(task._traffic_checkpoint)
+
+        self.enabled = False
+        self.assertEqual(task.update_traffic_checkpoint(), {})
+        self.assertIsNone(task._traffic_checkpoint)
+        self.assertEqual(task.traffic_checkpoint_state(), {})
+        self.assertFalse(task.motion_interlock()["blocked"])
+        receiver.start.assert_not_called()
+
+    def test_switch_on_during_navigation_rearms_the_saved_route(self):
+        task, _receiver, _state = self.task(False)
+        checkpoints = (TrafficCheckpoint(42, 0., 0.),)
+        self.assertFalse(task.start_traffic_checkpoint(checkpoints))
+
+        self.enabled = True
+        task.update_traffic_checkpoint()
+        self.assertIsNotNone(task._traffic_checkpoint)
+        self.assertTrue(task._traffic_checkpoint.policy.active)
 
 
 if __name__ == "__main__":

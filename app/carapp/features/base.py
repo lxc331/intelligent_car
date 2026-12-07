@@ -115,6 +115,14 @@ class AppContext:
         self.app._signal_receiver = receiver
         return receiver
 
+    def signal_listening_enabled(self):
+        """Whether the broadcast page currently enables traffic checkpoints."""
+        return bool(getattr(self.app, "_signal_listening_enabled", False))
+
+    def set_signal_listening_enabled(self, enabled):
+        self.app._signal_listening_enabled = bool(enabled)
+        return self.app._signal_listening_enabled
+
     # ---- 控制目标：指令必须落到某台车的会话实例上 ----
     @property
     def active_vehicle_id(self):

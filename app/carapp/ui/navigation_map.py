@@ -351,19 +351,25 @@ class NavigationMapPanel(MapPanel):
         network = self.network
         points = {node.id: self._point(node.x, node.y, geometry) for node in network}
         route = set(zip(self.route, self.route[1:]))
+        dot_ids = tuple(int(point[2]) for point in self.dots
+                        if len(point) > 2 and point[2] is not None)
+        route.update(zip(dot_ids, dot_ids[1:]))
         for source, target, _metres in network.edges():
             if (source, target) in route or source not in points or target not in points:
                 continue
             samples = network.edge_points(source, target, step=.03)
             flat = [value for x, y, _yaw in samples for value in self._point(x, y, geometry)]
             self.canvas.create_line(*flat,
-                                    fill="#3d6b73", width=1, tags="nav_network")
+                                    fill="#3d6b73", width=1,
+                                    arrow="last", arrowshape=(8, 10, 4),
+                                    tags="nav_network")
         for source, target in route:
             if source in points and target in points:
                 samples = network.edge_points(source, target, step=.03)
                 flat = [value for x, y, _yaw in samples for value in self._point(x, y, geometry)]
                 self.canvas.create_line(*flat,
                                         fill=theme.ACCENT, width=3,
+                                        arrow="last", arrowshape=(10, 12, 5),
                                         tags=("nav_network", "nav_route"))
         on_route = set(self.route)
         for node in network:
