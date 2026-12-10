@@ -24,23 +24,23 @@ def signal(color="green", *, axis="h", age=.1, stale=False, error="",
 
 
 class SettingsTests(unittest.TestCase):
-    def test_defaults_reuse_the_per_vehicle_traffic_light_camera_angles(self):
+    def test_defaults_configure_broadcast_behavior_without_camera_angles(self):
         traffic = dict(DEFAULTS["traffic_light"])
         traffic.update(confirm_pitch=1680, restore_pitch=1490)
         settings = TrafficCheckpointSettings.from_config(
             DEFAULTS["navigation"], traffic)
         self.assertTrue(settings.enabled)
-        self.assertEqual(settings.camera_pitch, 1680)
-        self.assertEqual(settings.restore_pitch, 1490)
         self.assertAlmostEqual(settings.approach_distance, .40)
         self.assertAlmostEqual(settings.stop_distance, .10)
         self.assertAlmostEqual(settings.red_speed, .04)
+        self.assertFalse(hasattr(settings, "camera_pitch"))
+        self.assertFalse(hasattr(settings, "restore_pitch"))
 
     def test_invalid_values_are_rejected(self):
         for values in (
                 dict(approach_distance=.1), dict(stop_distance=.4),
                 dict(red_speed=0.), dict(settle_seconds=-.1),
-                dict(signal_timeout=math.inf), dict(camera_pitch=1000)):
+                dict(signal_timeout=math.inf)):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 TrafficCheckpointSettings(**values)
 
@@ -338,7 +338,6 @@ class ListenerGateTests(unittest.TestCase):
         task._traffic_checkpoint = None
         task._traffic_checkpoint_snapshot = {}
         task._traffic_checkpoints = ()
-        task._checkpoint_camera_active = False
         task.model = types.SimpleNamespace(snapshot=Mock(return_value=dict(
             pose=(2., 0., 0.), pose_stale=False)))
         task.feature = types.SimpleNamespace(ctx=types.SimpleNamespace(
@@ -382,6 +381,20 @@ class ListenerGateTests(unittest.TestCase):
         task.update_traffic_checkpoint()
         self.assertIsNotNone(task._traffic_checkpoint)
         self.assertTrue(task._traffic_checkpoint.policy.active)
+
+    def test_checkpoint_never_commands_the_camera_gimbal(self):
+        task, _receiver, _state = self.task(True)
+        task.model = types.SimpleNamespace(snapshot=Mock(return_value=dict(
+            pose=(.25, 0., 0.), pose_stale=False)))
+        self.assertTrue(task.start_traffic_checkpoint(
+            (TrafficCheckpoint(42, 0., 0.),)))
+
+        state = task.update_traffic_checkpoint()
+        self.assertTrue(state["observing"])
+        task.feature.ctx.publish_servo.assert_not_called()
+
+        task.stop_traffic_checkpoint(close=True)
+        task.feature.ctx.publish_servo.assert_not_called()
 
 
 if __name__ == "__main__":

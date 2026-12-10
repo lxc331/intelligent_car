@@ -12,12 +12,14 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, simpledialog, ttk
 
-from carapp.config import APP_DIR, DEFAULTS, avoid_settings, save_preferences
+from carapp.config import (APP_DIR, DEFAULTS, avoid_settings, joint_avoid_settings,
+                           save_preferences)
 from carapp.core.credentials import local_password
 from carapp.core.cruise_state import CruiseStateMachine
 from carapp.core.drawn_route import (clean_stroke, fit_stroke,
                                      stroke_length, validate_stroke)
 from carapp.core.laser_scan import LaserMonitor
+from carapp.core.joint_avoidance import VisualRadarGate
 from carapp.core.map_data import MapModel
 from carapp.core.navigation_path import checked_path, interpolate
 from carapp.core.network_editor import NetworkEditor
@@ -51,12 +53,15 @@ _NAV_FIELDS = frozenset((
     "_navigate_after_plan", "_planned_goal", "network", "network_path", "start_pose",
     "start_node", "goal_node", "route", "_record", "_last_frame", "_last_goal_state",
     "_reported_paths", "_stop_requested", "_map_label_text", "_status_text",
-    "_status_error", "sandbox", "editor", "_edit_selected", "_identity",
+    "_status_error", "sandbox", "editor", "_edit_selected", "_edit_edge_mode",
+    "_edit_edge_first", "_identity",
     "drawn_line", "fitted_path", "snapped_path", "snapped_nodes", "_initial_from_route",
     "dot_chain", "route_kind", "route_labels", "route_checkpoints",
     "_traffic_checkpoint", "_traffic_checkpoint_snapshot", "_traffic_checkpoints",
-    "_checkpoint_camera_active", "start_traffic_checkpoint",
+    "start_traffic_checkpoint",
     "stop_traffic_checkpoint", "update_traffic_checkpoint",
+    "cone_worker", "joint_gate", "_joint_requested",
+    "_joint_last_reason", "update_joint_avoidance",
     "motion_interlock",
     "_auto",
     # 沿路线巡航的中断状态机（红绿灯、避障、会车共用「暂停—执行—继续」）。
@@ -102,7 +107,7 @@ def ready_reason_text(names):
     return "、".join(texts)
 HINT_DOTS = ("打点路线：依次左键点击**路网节点**，第一个点是起始点，之后每个点只与上一个点相连；"
              "节点显示「标号·路网编号」，如 1·#45 → 2·#46 → …。"
-             "路网编辑时标成红绿灯检查点的节点，在路线经过时会自动触发云台识别。"
+             "路网编辑时标成红绿灯检查点的节点，在路线经过时会自动监听沙盘红绿灯广播。"
              "点「完成打点」后按 1→2→… 的顺序把相邻标号点直接连成有向线段，"
              "车头始终朝着当前线段的方向走：不做曲线拟合、不查最短路、不贴合路网重规划。"
              "「撤销上一点」回退链尾；「清空路线」等同「修改配置」里的「保存配置」，"
@@ -169,6 +174,8 @@ class NavigationTask(VehicleTask):
         self.sandbox = SandboxNavigation(self)
         self.editor = None
         self._edit_selected = None
+        self._edit_edge_mode = False
+        self._edit_edge_first = None
         # 路线：原始点列、可下发线；贴路网吸附已移除，三层字段保留兼容。
         self.drawn_line = ()
         self.fitted_path = ()
@@ -184,7 +191,10 @@ class NavigationTask(VehicleTask):
         self._traffic_checkpoint = None
         self._traffic_checkpoint_snapshot = {}
         self._traffic_checkpoints = ()
-        self._checkpoint_camera_active = False
+        self.cone_worker = None
+        self.joint_gate = VisualRadarGate(joint_avoid_settings(self.config()))
+        self._joint_requested = False
+        self._joint_last_reason = ""
         # 「启用导航」的自动链路按车存放：两台车可以同时各自在启动途中。
         self._auto = dict(stage="idle", vehicle_id=vehicle_id, since=0.)
         # 沿路线巡航的中断状态机：红绿灯、避障、会车借它「暂停—执行—继续」。
@@ -293,6 +303,9 @@ class NavigationTask(VehicleTask):
 
     def accept_frame(self, timestamp, payload, mode):
         self._last_frame = timestamp, payload, mode
+        worker = self.cone_worker
+        if worker is not None and self.engaged:
+            worker.submit(payload, mode, timestamp)
 
     # ---- 沿路线巡航：红绿灯/避障等中断源借状态机「暂停—执行—继续」 ----
     def _checkpoint_observer(self):
@@ -348,10 +361,6 @@ class NavigationTask(VehicleTask):
             if close:
                 observer.close()
                 self._traffic_checkpoint = None
-        if self._checkpoint_camera_active:
-            restore = (self.config().get("traffic_light") or {}).get("restore_pitch", 1500)
-            self.ctx.publish_servo({"pitch": int(restore)}, vehicle_id=self.vehicle_id)
-            self._checkpoint_camera_active = False
         self._traffic_checkpoint_snapshot = {}
         state = self.task_state()
         update = getattr(state, "update", None)
@@ -361,7 +370,7 @@ class NavigationTask(VehicleTask):
             self._traffic_checkpoints = ()
 
     def update_traffic_checkpoint(self):
-        """Advance the route checkpoint state and move the camera while needed."""
+        """Advance the route checkpoint state without touching the camera gimbal."""
         if not self._signal_listening_enabled():
             if self._traffic_checkpoint is not None or self._traffic_checkpoint_snapshot:
                 self.stop_traffic_checkpoint(close=True, keep_plan=True)
@@ -383,16 +392,6 @@ class NavigationTask(VehicleTask):
             pose = None
         state = observer.update(pose, time.monotonic())
         self._traffic_checkpoint_snapshot = state
-        observing = bool(state.get("observing"))
-        if observing and not self._checkpoint_camera_active:
-            pitch = int(getattr(observer.policy.settings, "camera_pitch", 1720))
-            if self.ctx.publish_servo({"pitch": pitch}, vehicle_id=self.vehicle_id):
-                self._checkpoint_camera_active = True
-                self.ctx.log("红绿灯检查点：开始调用云台观察（pitch=%d）" % pitch)
-        elif not observing and self._checkpoint_camera_active:
-            restore = int(getattr(observer.policy.settings, "restore_pitch", 1500))
-            self.ctx.publish_servo({"pitch": restore}, vehicle_id=self.vehicle_id)
-            self._checkpoint_camera_active = False
         if state.get("reason"):
             self.task_state().update(traffic_checkpoint=state)
         return state
@@ -426,13 +425,122 @@ class NavigationTask(VehicleTask):
 
     def begin_cruise(self):
         """路线已下发：进入巡航态。"""
+        self._ensure_cone_worker()
         self.cruise.begin()
         self._cruise_log("巡航开始")
 
     def end_cruise(self):
         """巡航结束（到达/取消/停止）：撤销红绿灯检查点并结束状态机。"""
         self.stop_traffic_checkpoint()
+        self._stop_cone_worker()
         self.cruise.end()
+
+    def _ensure_cone_worker(self):
+        settings = joint_avoid_settings(self.config())
+        if not settings.enabled:
+            return None
+        if self.cone_worker is None:
+            from carapp.core.red_cone import RedConeDetector
+            from carapp.core.vision.worker import VisionWorker
+            model = settings.model
+            if model and not os.path.isabs(model):
+                model = os.path.join(APP_DIR, model)
+            self.cone_worker = VisionWorker(
+                RedConeDetector(model_path=model or None,
+                                confidence=settings.confidence,
+                                imgsz=settings.imgsz),
+                interval=.2)
+            self.joint_gate = VisualRadarGate(settings)
+        self.cone_worker.start()
+        return self.cone_worker
+
+    def _stop_cone_worker(self):
+        worker, self.cone_worker = self.cone_worker, None
+        if worker is not None:
+            worker.stop(timeout=.1)
+        self._joint_requested = False
+        self._joint_last_reason = ""
+        self.joint_gate.reset()
+
+    def update_joint_avoidance(self):
+        """App-side cone gate plus car-side joint motion orchestration."""
+        settings = joint_avoid_settings(self.config())
+        if not settings.enabled or not self.engaged:
+            return {}
+        worker = self._ensure_cone_worker()
+        if worker is None or self.session is None:
+            return {}
+        now = time.monotonic()
+        remote = self.session.snapshot()
+        phase = str(remote.get("goal_state") or "")
+        if self._joint_requested:
+            if phase == "navigating":
+                self.joint_gate.complete(now)
+                self._joint_requested = False
+                self._notice("视觉+雷达联合避障完成，继续剩余路线。")
+            elif phase in ("aborted", "error", "canceled"):
+                self._joint_requested = False
+                self.joint_gate.cancel_trigger()
+                self._notice("视觉+雷达联合避障失败：%s" %
+                             (remote.get("detail") or phase), True)
+        snapshot = worker.snapshot()
+        processed_at = (snapshot or {}).get("processed_at") or 0.
+        vision_fresh = bool(snapshot and now - processed_at <= .7)
+        objects = (snapshot or {}).get("objects") or ()
+        cone_visible = any(getattr(item, "label", "") == "red_cone"
+                           for item in objects)
+        laser = self.monitor.snapshot()
+        received_at = laser.get("received_at") or 0.
+        radar_fresh = bool(not laser.get("error") and received_at
+                           and now - received_at <= .55)
+        trigger = self.joint_gate.observe(
+            cone_visible=cone_visible,
+            front_distance=laser.get("front_distance"),
+            now=now,
+            vision_fresh=vision_fresh,
+            radar_fresh=radar_fresh)
+        interlock = self.motion_interlock()
+        interlock_blocked = bool(interlock.get("enabled") and interlock.get("blocked"))
+        if (trigger and phase in ("navigating", "paused")
+                and not self._joint_requested and not interlock_blocked):
+            accepted = self.session.submit(
+                "joint_avoid",
+                speed=settings.linear_speed,
+                angular_speed=settings.angular_speed)
+            if accepted:
+                self._joint_requested = True
+                self.sandbox.joint_avoid_started()
+                self._notice("视觉+雷达联合避障：前方红色锥桶 %.2f m，开始避让。" %
+                             (laser.get("front_distance") or 0.))
+            else:
+                self.joint_gate.cancel_trigger()
+                self._notice("视觉+雷达联合避障请求未提交，继续等待。", True)
+        elif trigger and interlock_blocked:
+            self.joint_gate.cancel_trigger()
+            self._notice("视觉+雷达联合避障等待：红绿灯或其他运动联锁正在停车。")
+        state = self.joint_gate.snapshot()
+        state.update(front_distance=laser.get("front_distance"),
+                     radar_fresh=radar_fresh,
+                     vision_fresh=vision_fresh,
+                     car_phase=phase,
+                     requested=self._joint_requested)
+        front = state.get("front_distance")
+        if (state.get("cone_active") and radar_fresh
+                and isinstance(front, (int, float))
+                and front <= settings.radar_distance
+                and phase in ("navigating", "paused")):
+            # Joint avoidance owns this stop. Do not let the older generic
+            # reroute policy replace the remaining route during the radar
+            # confirmation window.
+            sandbox = getattr(self, "sandbox", None)
+            if sandbox is not None:
+                sandbox.joint_avoid_started()
+        self.task_state().update(joint_avoid=state)
+        reason = state.get("reason", "")
+        if reason and reason != self._joint_last_reason:
+            self._joint_last_reason = reason
+            self._cruise_log("视觉+雷达联合避障：" + reason)
+        return state
 
     def gate_hold(self):
         """给车端租约看的占位视图：红绿灯等中断期间让导航停在原地。"""
@@ -723,6 +831,7 @@ class NavigationFeature(Feature):
         self._edit_button(self.edit_bar, "保存路网", self.save_edit_network, theme.OK)
         self._edit_button(self.edit_bar, "红绿灯检查点（设/取消）",
                           self.toggle_edit_traffic_light)
+        self._edit_button(self.edit_bar, "清除两点连线", self.begin_delete_edit_edge)
         self._edit_button(self.edit_bar, "删除选中节点", self.delete_edit_node)
         self._edit_button(self.edit_bar, "撤销上一条边", self.undo_edit_edge)
         self._edit_button(self.edit_bar, "取消选中", self.clear_edit_selection)
@@ -984,13 +1093,9 @@ class NavigationFeature(Feature):
     AUTO_TIMEOUT = 120.
     # 状态轮询超时不再等同于定位失效（见 _handle_event）。
     STATUS_RETRY_LIMIT = 3
-    # 就绪检查去抖：AMCL 刚接受初始位姿、雷达/里程计瞬时抖动都会让 ready 闪一下。
-    # 一次 False 就取消会把正常发车掐掉；连续这么久仍不满足才按故障处理。
-    # ROS 断开、SSH 断开、雷达断流、底盘被占等硬故障仍然立即取消。
-    READY_GRACE = 1.5
-    # 刚发车后的宽限：给 AMCL 收敛和第一帧雷达留时间，期间 ready=False 只观察。
-    READY_GRACE_AFTER_LAUNCH = 4.
-    SOFT_BLOCKER = "车端定位未就绪"
+    # 车端会先零速暂停并保留剩余路线，因此这些恢复项不能由 PC 端反向取消。
+    # ROS/SSH 断线、底盘被占等硬故障仍然立即取消。
+    RECOVERABLE_BLOCKERS = ("车端定位未就绪", "雷达数据未就绪")
 
     def _reset_for_fresh_start(self):
         """清掉上一次导航/绘制留下的一切状态，等同首次打开本页。"""
@@ -1285,6 +1390,8 @@ class NavigationFeature(Feature):
             # Unsaved hand edits are dropped; the saved project stays authoritative.
             self.editor = None
             self._edit_selected = None
+            self._edit_edge_mode = False
+            self._edit_edge_first = None
             self._paint("set_network", self.network)
             self._paint("set_selection", None)
             self._paint("set_route", ())
@@ -1298,6 +1405,8 @@ class NavigationFeature(Feature):
         if self.editor is None or self.editor.project.path != project.path:
             self.editor = NetworkEditor(project)
             self._edit_selected = None
+            self._edit_edge_mode = False
+            self._edit_edge_first = None
         return self.editor
 
     def _update_edit_bar(self):
@@ -1315,13 +1424,23 @@ class NavigationFeature(Feature):
                 selected = self._edit_selected
                 light = ("" if selected is None else
                          "，红绿灯" if self.editor.traffic_light(selected) else "，普通节点")
-                self.edit_label.config(text="人工路网：%d 节点 / %d 边 / 红绿灯 %d 个%s%s" % (
+                if self._edit_edge_mode:
+                    edge_hint = ("清除两点连线：请点第一个节点" if self._edit_edge_first is None
+                                 else "清除两点连线：已选节点 %d，请点另一个节点"
+                                      % self._edit_edge_first)
+                    text = edge_hint + "；"
+                else:
+                    text = "人工路网："
+                text += "%d 节点 / %d 边 / 红绿灯 %d 个%s%s" % (
                     len(self.editor.nodes), len(self.editor.edges),
                     len(self.editor.traffic_lights),
-                    "" if selected is None else "，选中 %d" % selected, light))
+                    "" if selected is None else "，选中 %d" % selected, light)
+                self.edit_label.config(text=text)
         else:
             self.edit_bar.pack_forget()
             self._edit_selected = None
+            self._edit_edge_mode = False
+            self._edit_edge_first = None
         button = getattr(self, "btn_net_edit", None)
         if button is not None:
             button.config(text="返回绘制" if editing else "人工路网编辑")
@@ -1333,8 +1452,10 @@ class NavigationFeature(Feature):
         if not (self.sandbox and self.sandbox.project):
             return self._notice("先导入沙盘工程，再编辑人工路网。", True)
         return self._enter_temporary_mode(
-            "network", "已进入人工路网编辑：左键点空处加节点、点两个节点连边；"
+            "network", "已进入人工路网编辑：左键点空处加节点、依次点两个节点，按点击顺序连单向边；"
+                       "需要反向边时按相反顺序再点一次；"
                        "工具栏可选择直线、左弯或右弯，曲线不新增中间节点；"
+                       "「清除两点连线」模式点两个已有节点可删除直线或曲线；"
                        "改完点地图上方的「保存路网」写回工程，再点「返回绘制」。")
 
     def _refresh_edit_overlay(self):
@@ -1349,17 +1470,22 @@ class NavigationFeature(Feature):
         if editor is None:
             return self._notice("请先导入沙盘工程，再人工编辑路网。", True)
         node_id = editor.node_near(x, y)
+        if self._edit_edge_mode:
+            if node_id is None:
+                return self._notice("清除两点连线：请点已有的路网节点，不会在这里新增节点。", True)
+            return self._network_delete_edge_click(node_id)
         if node_id is None:
             node_id, error = editor.add_node(x, y)
             if error:
                 return self._notice("新增节点失败：" + error, True)
             self._edit_selected = node_id
             self._refresh_edit_overlay()
-            return self._notice("新增节点 %d；再点另一个节点就连成一段。" % node_id)
+            return self._notice("新增节点 %d；再点另一个节点按点击顺序连一段。" % node_id)
         if self._edit_selected is None:
             self._edit_selected = node_id
             self._refresh_edit_overlay()
-            return self._notice("选中节点 %d；再点另一个节点连线，点自己取消。" % node_id)
+            return self._notice("选中节点 %d；再点另一个节点连成 %d→目标 的单向边，点自己取消。"
+                                % (node_id, node_id))
         if self._edit_selected == node_id:
             self._edit_selected = None
             self._refresh_edit_overlay()
@@ -1377,6 +1503,37 @@ class NavigationFeature(Feature):
         self._edit_selected = node_id
         self._refresh_edit_overlay()
         return self._notice(message)
+
+    def begin_delete_edit_edge(self):
+        if self._ensure_editor() is None:
+            return self._notice("请先导入沙盘工程，再人工编辑路网。", True)
+        self._edit_edge_mode = True
+        self._edit_edge_first = None
+        self._edit_selected = None
+        self._refresh_edit_overlay()
+        return self._notice("清除两点连线：请依次选择两个已有节点；直线和曲线都会删除。")
+
+    def _network_delete_edge_click(self, node_id):
+        if self._edit_edge_first is None:
+            self._edit_edge_first = node_id
+            self._edit_selected = node_id
+            self._refresh_edit_overlay()
+            return self._notice("已选节点 %d；请再选另一个节点清除它们之间的连线。" % node_id)
+        if node_id == self._edit_edge_first:
+            return self._notice("请选择另一个不同节点。", True)
+        first = self._edit_edge_first
+        error = self.editor.remove_edge(first, node_id)
+        if error:
+            self._edit_edge_first = None
+            self._edit_selected = None
+            self._refresh_edit_overlay()
+            return self._notice("清除失败：" + error + "；请重新选择两个节点。", True)
+        self._edit_edge_mode = False
+        self._edit_edge_first = None
+        self._edit_selected = None
+        self._refresh_edit_overlay()
+        return self._notice("已清除节点 %d–%d 之间的连线（含直线或曲线）；改动还没保存。"
+                            % (first, node_id))
 
     def open_road_editor(self):
         """Open the standalone annotation window on the imported sandbox project."""
@@ -1413,6 +1570,8 @@ class NavigationFeature(Feature):
         self._paint("set_selection", None)
         self.editor = None
         self._edit_selected = None
+        self._edit_edge_mode = False
+        self._edit_edge_first = None
         self._update_edit_bar()
         return self._notice(
             "路网已保存到工程：%d 节点 / %d 条边（含反向） / 红绿灯 %d 个，可直接规划。" % (
@@ -1438,6 +1597,8 @@ class NavigationFeature(Feature):
         if error:
             return self._notice(error, True)
         self._edit_selected = None
+        self._edit_edge_mode = False
+        self._edit_edge_first = None
         self._refresh_edit_overlay()
         return self._notice("已删除节点 %d 和它相连的边；改动还没保存。" % node_id)
 
@@ -1446,11 +1607,16 @@ class NavigationFeature(Feature):
             return self._notice("还没有连线可撤销。", True)
         edge = sorted(self.editor.edges)[-1]
         self.editor.remove_edge(*edge)
+        self._edit_edge_mode = False
+        self._edit_edge_first = None
+        self._edit_selected = None
         self._refresh_edit_overlay()
         return self._notice("已撤销连线 %d–%d；改动还没保存。" % edge)
 
     def clear_edit_selection(self):
         self._edit_selected = None
+        self._edit_edge_mode = False
+        self._edit_edge_first = None
         self._refresh_edit_overlay()
         return self._notice("已取消选中。")
 
@@ -2371,18 +2537,15 @@ class NavigationFeature(Feature):
             self._ready_miss_since = 0.
             return False
         now = time.monotonic()
-        # 「车端定位未就绪」是可恢复的瞬时状态：发车后宽限 + 连续超时才算故障。
-        # 其余阻断项（ROS/SSH/雷达/底盘占用）是真故障，保持立即取消。
-        soft = all(text.startswith(self.SOFT_BLOCKER) for text in blockers)
-        if soft:
-            if self._launched_at and now - self._launched_at < self.READY_GRACE_AFTER_LAUNCH:
-                return False
+        # 定位、里程计映射出的车端 readiness 和 PC 雷达流都可能只是短暂抖动。
+        # 车端运行时已经零速停车并保留路线，PC 端必须继续等待恢复，不能用
+        # stop/cancel 把车端刚保留下来的目标作废。
+        recoverable = all(text.startswith(self.RECOVERABLE_BLOCKERS) for text in blockers)
+        if recoverable:
             if not self._ready_miss_since:
                 self._ready_miss_since = now
-            if now - self._ready_miss_since < self.READY_GRACE:
-                return False
-        else:
-            self._ready_miss_since = 0.
+            return False
+        self._ready_miss_since = 0.
         detail = "；".join(blockers)
         self._stop_vehicle()
         self._notice("导航已取消：" + detail, True)
@@ -2630,6 +2793,7 @@ class NavigationFeature(Feature):
             task.tick(self.ctx.state_for(task.vehicle_id).snapshot())
             # Hidden vehicles must keep their route checkpoint alive too.
             task.update_traffic_checkpoint()
+            task.update_joint_avoidance()
         # 异步结果（地图/工程载入、会话事件）刚在上面消费完，再推进自动链路。
         self._pump_pending_after_stop()
         self._auto_start_step()
@@ -2863,9 +3027,13 @@ class NavigationFeature(Feature):
             self._last_goal_state = phase
             if phase in ("succeeded", "canceled", "aborted", "error"):
                 self._task().stop_traffic_checkpoint()
+                self._task()._stop_cone_worker()
             labels = {"navigating": "正在前往目标", "succeeded": "已到达目标", "canceled": "导航已取消",
                       "aborted": "导航失败，车辆已停", "error": "导航异常，车辆已停",
-                      "paused": "导航暂停，等待通行"}
+                      "paused": "导航暂停，等待通行",
+                      "joint_stopping": "联合避障停车中",
+                      "joint_avoid": "视觉+雷达联合避障执行中",
+                      "joint_resuming": "联合避障完成，接回剩余路线"}
             if phase in labels:
                 detail = str(result.get("detail") or "").strip()
                 text = labels[phase]
@@ -2911,8 +3079,13 @@ class NavigationFeature(Feature):
         self.map_label.config(text=self._map_label_text)
         self.peer.config(text="当前车：%s" % self.car_config().get("host", ""))
         if hasattr(self, "sandbox_label"):
+            joint = st.get("joint_avoid") or {}
             checkpoint = st.get("traffic_checkpoint") or {}
-            if checkpoint.get("reason"):
+            if joint.get("requested") or joint.get("triggered"):
+                self.sandbox_label.config(
+                    text=joint.get("reason") or "视觉+雷达联合避障",
+                    fg=theme.ERR if joint.get("requested") else theme.WARN)
+            elif checkpoint.get("reason"):
                 self.sandbox_label.config(
                     text=checkpoint["reason"],
                     fg=theme.ERR if checkpoint.get("blocked") else theme.WARN)

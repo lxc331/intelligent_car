@@ -9,8 +9,8 @@ import uuid
 START_HEADING_TOLERANCE = 1.4
 
 # Front-corridor clearance defaults, measured from base_footprint along the
-# driven path. stop 0.25 m leaves ~5 cm in front of the 0.20 m body nose.
-AVOID_DEFAULTS = dict(stop_distance=.25, slow_distance=.45, clear_distance=.32,
+# driven path. stop 0.30 m leaves ~10 cm in front of the 0.20 m body nose.
+AVOID_DEFAULTS = dict(stop_distance=.30, slow_distance=.40, clear_distance=.32,
                       half_width=.06, lookahead=.55, hold=.25, release=.5)
 
 
@@ -22,7 +22,7 @@ class ForwardGuard:
     commands motion: it reports a verdict and a speed scale only.
     """
 
-    def __init__(self, stop_distance=.25, slow_distance=.45, clear_distance=.32,
+    def __init__(self, stop_distance=.30, slow_distance=.40, clear_distance=.32,
                  half_width=.06, lookahead=.55, hold=.25, release=.5):
         values = dict(stop_distance=stop_distance, slow_distance=slow_distance,
                       clear_distance=clear_distance, half_width=half_width,
@@ -160,6 +160,16 @@ def _describe_block(grid,points,footprint,threshold=253):
 
 
 class RoadRuntime:
+    def _road_check_failed(self, request, error):
+        """Default handling for a failed path validation.
+
+        NavigationRuntime overrides this to retain a recoverable goal when the
+        control lease or sensor readiness changes while the costmap query is in
+        flight. Sandbox runtime keeps the original terminal behavior.
+        """
+        self._revoke(str(error))
+        self._reply(request, error=str(error))
+
     def _check_road(self,request,points):
         from path_rules import checked_path,swept_clear
         from nav2_msgs.srv import GetCostmap
@@ -196,7 +206,7 @@ class RoadRuntime:
                 current=self._pose()
                 if not current or math.dist(current[:2],points[0][:2])>.06:raise RuntimeError('验证期间位置变化，请重新规划')
                 self._navigate(request,points[-1],points)
-            except Exception as exc:self._revoke(str(exc));self._reply(request,error=str(exc))
+            except Exception as exc:self._road_check_failed(request,exc)
         future.add_done_callback(checked)
 
     def _inspect_blockage(self,epoch,path):

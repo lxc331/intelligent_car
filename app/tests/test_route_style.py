@@ -130,6 +130,26 @@ class RouteStyleTests(unittest.TestCase):
         editor.connect_curve.assert_called_once_with(45, 46, -1)
         editor.connect.assert_not_called()
 
+    def test_network_editor_deletes_edge_after_selecting_two_nodes(self):
+        editor = types.SimpleNamespace(
+            nodes={45: (.1, .2), 46: (.6, .2)},
+            edges={(45, 46)},
+            node_near=Mock(side_effect=lambda x, y: 45 if x < .3 else 46),
+            remove_edge=Mock(return_value=""))
+        with patch.object(self.feature, "_ensure_editor", return_value=editor), \
+                patch.object(self.feature, "_refresh_edit_overlay"):
+            self.feature.editor = editor
+            self.feature.begin_delete_edit_edge()
+            self.assertTrue(self.feature._edit_edge_mode)
+            self.feature._network_click(.1, .2)
+            self.assertEqual(self.feature._edit_edge_first, 45)
+            self.feature._network_click(.6, .2)
+        editor.remove_edge.assert_called_once_with(45, 46)
+        self.assertFalse(self.feature._edit_edge_mode)
+        self.assertIsNone(self.feature._edit_edge_first)
+        self.assertIsNone(self.feature._edit_selected)
+        self.assertIn("直线或曲线", self.feature._status_text)
+
     def test_dotted_route_is_straight_segments_with_segment_headings(self):
         self.dots((.1, .2), (.6, .2), (.6, .7))
         with patch("carapp.features.navigation.valid_target", return_value=True):

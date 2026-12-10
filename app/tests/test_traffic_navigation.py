@@ -171,7 +171,7 @@ class TrafficNavigationTests(unittest.TestCase):
         self.assertIsNone(runtime._resume_target)
         self.assertEqual(runtime.revoked_epoch, 7)
 
-    def test_lease_expiry_new_epoch_or_quitting_prevent_resume(self):
+    def test_recoverable_expiry_waits_but_new_epoch_or_quit_invalidates_goal(self):
         for condition in ('expiry', 'epoch', 'quitting'):
             with self.subTest(condition=condition):
                 runtime = self.runtime()
@@ -187,7 +187,12 @@ class TrafficNavigationTests(unittest.TestCase):
                 runtime._navigate = Mock()
                 runtime._resume_after_traffic(100.)
                 runtime._navigate.assert_not_called()
-                self.assertIsNone(runtime._resume_target)
+                if condition == 'expiry':
+                    self.assertEqual(runtime._resume_target, (1., 2., .3))
+                    self.assertTrue(runtime._traffic_paused)
+                    self.assertIn('控制租约暂不可用', runtime.detail)
+                else:
+                    self.assertIsNone(runtime._resume_target)
 
     def test_temporary_sensor_gap_keeps_paused_goal_for_retry(self):
         runtime = self.runtime()

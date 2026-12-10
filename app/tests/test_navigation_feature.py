@@ -172,19 +172,29 @@ class NavigationFeatureTests(unittest.TestCase):
         self.assertEqual(self.feature._status_text,
                          "导航已取消：ROS 未连接；雷达数据未就绪")
 
-    def test_soft_ready_blocker_is_debounced(self):
-        """车端定位闪一下不取消；连续超过宽限才按故障处理。"""
+    def test_recoverable_ready_blocker_waits_without_canceling_navigation(self):
+        """车端定位/传感器恢复后仍由车端沿剩余路线继续，PC 端不能取消目标。"""
         task = self.feature._task()
         task._launched_at = 0.
         task._ready_miss_since = 0.
         with patch.object(self.feature, "ready_blockers",
-                          return_value=["车端定位未就绪（雷达无数据）"]), \
+                          return_value=["车端定位未就绪（localized）"]), \
                 patch.object(self.feature, "_stop_vehicle") as stop:
             self.assertFalse(self.feature._cancel_if_not_ready())
             stop.assert_not_called()
-            task._ready_miss_since = time.monotonic() - 2.
-            self.assertTrue(self.feature._cancel_if_not_ready())
-        stop.assert_called_once_with()
+            task._ready_miss_since = time.monotonic() - 20.
+            self.assertFalse(self.feature._cancel_if_not_ready())
+        stop.assert_not_called()
+
+    def test_recoverable_radar_gap_does_not_cancel_navigation(self):
+        task = self.feature._task()
+        task._launched_at = 0.
+        task._ready_miss_since = time.monotonic() - 20.
+        with patch.object(self.feature, "ready_blockers",
+                          return_value=["雷达数据未就绪"]), \
+                patch.object(self.feature, "_stop_vehicle") as stop:
+            self.assertFalse(self.feature._cancel_if_not_ready())
+        stop.assert_not_called()
 
     def test_soft_ready_blocker_is_ignored_right_after_launch(self):
         """刚发车 4 秒内 AMCL 还在收敛，ready=False 只观察、不取消。"""
@@ -486,7 +496,8 @@ class NavigationFeatureTests(unittest.TestCase):
         start = next(call for call in self.session.calls if call[0][0] == "start")
         avoid = start[1]["avoid"]
         self.assertTrue(avoid["enabled"])
-        self.assertAlmostEqual(avoid["stop_distance"], .25)
+        self.assertAlmostEqual(avoid["stop_distance"], .30)
+        self.assertAlmostEqual(avoid["slow_distance"], .40)
         self.assertAlmostEqual(avoid["half_width"], .06)
         self.assertAlmostEqual(avoid["wait_seconds"], 10.)
 

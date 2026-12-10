@@ -50,9 +50,9 @@ class ForwardGuardTests(unittest.TestCase):
         self.assertFalse(guard.update(.10, .20))
         self.assertTrue(guard.update(.10, .30))
         self.assertEqual(guard.speed_scale, 0.)
-        # Inside the hysteresis band (stop .25 / clear .32) the stop stays latched.
-        self.assertTrue(guard.update(.30, .60))
-        self.assertTrue(guard.update(.31, 1.10))
+        # Inside the hysteresis band (stop .30 / clear .32) the stop stays latched.
+        self.assertTrue(guard.update(.31, .60))
+        self.assertTrue(guard.update(.315, 1.10))
         # Clearance must persist for the release time before the latch drops.
         self.assertTrue(guard.update(None, 1.20))
         self.assertTrue(guard.blocked)
@@ -60,12 +60,12 @@ class ForwardGuardTests(unittest.TestCase):
         self.assertFalse(guard.blocked)
 
     def test_speed_ramps_between_stop_and_slow_distance(self):
-        guard = ForwardGuard(stop_distance=.25, slow_distance=.45)
-        guard.update(.45, 0.)
+        guard = ForwardGuard(stop_distance=.30, slow_distance=.40)
+        guard.update(.40, 0.)
         self.assertAlmostEqual(guard.speed_scale, 1.)
         guard.update(.35, .1)
         self.assertAlmostEqual(guard.speed_scale, .5, places=6)
-        guard.update(.25, .2)
+        guard.update(.30, .2)
         self.assertAlmostEqual(guard.speed_scale, 0., places=6)
 
     def test_invalid_thresholds_are_refused(self):

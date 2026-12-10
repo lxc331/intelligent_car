@@ -1,6 +1,6 @@
 {
   "car": {
-    "host": "192.168.167.136",
+    "host": "192.168.167.118",
     "http_port": 8080,
     "ws_port": 9090,
     "subnet_prefix": "192.168.150",
@@ -8,7 +8,7 @@
       "192.168.150",
       "192.168.149"
     ],
-    "profile_id": "HW-A0857935",
+    "profile_id": "HW-10CCA58E",
     "transport": "sta",
     "sta_ssid": "zte-lab"
   },
@@ -251,11 +251,40 @@
     "route_style": "dots",
     "traffic_checkpoint": {
       "enabled": true,
-      "approach_distance": 0.2,
-      "stop_distance": 0.05,
-      "red_speed": 0.08,
+      "approach_distance": 0.4,
+      "stop_distance": 0.1,
+      "red_speed": 0.04,
       "settle_seconds": 0.3,
       "signal_timeout": 1.2
+    },
+    "avoid_enabled": true,
+    "avoid_stop_distance": 0.3,
+    "avoid_slow_distance": 0.4,
+    "avoid_clear_distance": 0.32,
+    "avoid_half_width": 0.06,
+    "avoid_lookahead": 0.55,
+    "avoid_reroute_after": 1.0,
+    "avoid_wait_seconds": 10.0,
+    "avoid_give_up_seconds": 0.0,
+    "avoid_max_turn_degrees": 75.0,
+    "joint_avoid": {
+      "enabled": true,
+      "cone_frames": 3,
+      "cone_hold": 1.5,
+      "radar_distance": 0.36,
+      "radar_confirm": 0.2,
+      "cooldown": 3.0,
+      "linear_speed": 0.06,
+      "angular_speed": 0.35,
+      "model": "models/vision/red_cone_yolov8n_320_int8_openvino_model",
+      "confidence": 0.25,
+      "imgsz": 320
+    },
+    "startup": {
+      "enabled": false,
+      "project_path": "C:/Users/EdwardTennyson/Desktop/intelligent_car/app/savedMap/sandbox_track_20261102/sandbox.json",
+      "map_path": "",
+      "username": "pi"
     },
     "route_pick": {
       "enabled": false,
@@ -268,22 +297,6 @@
       "block_center_y": 0.45,
       "pick_distance": 0.8,
       "pick_cooldown": 5.0
-    },
-    "avoid_enabled": true,
-    "avoid_stop_distance": 0.25,
-    "avoid_slow_distance": 0.45,
-    "avoid_clear_distance": 0.32,
-    "avoid_half_width": 0.06,
-    "avoid_lookahead": 0.55,
-    "avoid_reroute_after": 1.0,
-    "avoid_wait_seconds": 10.0,
-    "avoid_give_up_seconds": 0.0,
-    "avoid_max_turn_degrees": 75.0,
-    "startup": {
-      "enabled": false,
-      "project_path": "C:/Users/EdwardTennyson/Desktop/intelligent_car/app/savedMap/sandbox_track_20261102/sandbox.json",
-      "map_path": "",
-      "username": "pi"
     }
   },
   "traffic_light": {

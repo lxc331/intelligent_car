@@ -110,6 +110,8 @@ class NavigationValidationTests(unittest.TestCase):
         self.assertNotIn('pkill',REMOTE_SCRIPT)
         self.assertIn("value['birth']",REMOTE_SCRIPT)
         self.assertIn('os.getpgid(pid)!=pid',REMOTE_SCRIPT)
+        self.assertIn("joint_avoidance.py", REMOTE_SCRIPT)
+        self.assertIn("'joint_avoid'", REMOTE_SCRIPT)
 
 
     def test_plan_start_preview_sends_both_poses_and_grants_no_motion(self):
@@ -195,7 +197,9 @@ class NavigationRemoteTests(unittest.TestCase):
         import base64
         self.assertTrue(all(len(base64.b64decode(value['chunk'])) <= 32768 for value in uploads))
         start = next(value for operation,value in remote.operations if operation=='start')
-        self.assertEqual(set(start['files']),{'map.yaml','map.pgm','runtime.py','road_runtime.py','config_builder.py','navigation.launch.py'})
+        self.assertEqual(set(start['files']),{'map.yaml','map.pgm','runtime.py','road_runtime.py',
+                                              'joint_avoidance.py','config_builder.py',
+                                              'navigation.launch.py'})
         self.assertTrue(all(len(value['sha256'])==64 for value in start['files'].values()))
         with self.assertRaises(NavigationRemoteError):
             remote.start(MAP)
@@ -218,9 +222,27 @@ class NavigationRemoteTests(unittest.TestCase):
             remote.navigate(1,2,0,intent_epoch=remote.capture_intent())
         self.assertFalse(remote._motion_allowed)
 
+    def test_joint_avoid_renews_motion_lease_and_sends_validated_speeds(self):
+        remote = FakeRemote()
+        remote._lease_exists = True
+        remote._motion_allowed = True
+        result = remote.joint_avoid(speed=.06, angular_speed=.35)
+        self.assertEqual(result['goal_state'], 'navigating')
+        operations = [name for name, _values in remote.operations]
+        self.assertEqual(operations[-2:], ['heartbeat', 'joint_avoid'])
+        values = remote.operations[-1][1]['values']
+        self.assertAlmostEqual(values['speed'], .06)
+        self.assertAlmostEqual(values['angular_speed'], .35)
+        for bad in (dict(speed=.01), dict(speed=.2),
+                    dict(angular_speed=.05), dict(angular_speed=2.)):
+            with self.subTest(values=bad), self.assertRaises(ValueError):
+                FakeRemote().joint_avoid(**bad)
+
     def test_transient_heartbeat_failures_do_not_cancel_a_running_goal(self):
         remote = FakeRemote()
         remote._lease_exists = True
+        remote._motion_allowed = True
+        epoch = remote.capture_intent()
         original = remote._remote
         state = dict(failures=0)
 
@@ -239,10 +261,16 @@ class NavigationRemoteTests(unittest.TestCase):
         self.assertTrue(remote._heartbeat_round())
         self.assertEqual(remote._heartbeat_misses, 0)
         remote._disallow.assert_not_called()
-        state['failures'] = 3
-        for _ in range(3):
+        state['failures'] = 4
+        for _ in range(4):
             self.assertFalse(remote._heartbeat_round())
-        remote._disallow.assert_called_once()
+        remote._disallow.assert_not_called()
+        self.assertTrue(remote._motion_allowed)
+        self.assertEqual(remote.capture_intent(), epoch,
+                         'weak-network retries must keep the unrevoked epoch')
+        self.assertTrue(remote._heartbeat_round())
+        self.assertEqual(remote._heartbeat_misses, 0)
+        remote._disallow.assert_not_called()
 
     def test_single_channel_open_failure_keeps_the_ssh_adapter(self):
         """弱网下一次通道拒绝只是抖动，不能退役整条连接。"""
@@ -512,10 +540,42 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertEqual(runtime.detail, '控制心跳中断约 2.4 秒')
         self.assertEqual(runtime.revoke_reason, '控制心跳中断约 2.4 秒')
 
+    def test_joint_avoid_can_recover_a_canceled_goal_from_retained_path(self):
+        runtime = self.runtime()
+        runtime._joint = None
+        runtime._resume_path = None
+        runtime._resume_target = None
+        runtime.path = [(0., 0., 0.), (1., 0., 0.)]
+        runtime._explicitly_stopped = False
+        runtime.goal_state = 'canceled'
+        runtime.goal_epoch = 4
+        runtime.goal_handle = None
+        runtime.cancel_future = None
+        runtime._zero = Mock()
+        runtime._reply = Mock()
+        runtime._start_joint_avoid(dict(
+            epoch=5, values=dict(speed=.06, angular_speed=.35)))
+        self.assertEqual(runtime.goal_state, 'joint_stopping')
+        self.assertIsNotNone(runtime._joint)
+        self.assertTrue(runtime._joint_cancel_done)
+
+    def test_joint_avoid_cannot_resurrect_an_explicitly_stopped_route(self):
+        runtime = self.runtime()
+        runtime._joint = None
+        runtime._resume_path = None
+        runtime._resume_target = None
+        runtime.path = [(0., 0., 0.), (1., 0., 0.)]
+        runtime._explicitly_stopped = True
+        runtime.goal_state = 'canceled'
+        runtime.goal_handle = None
+        with self.assertRaisesRegex(RuntimeError, '没有可恢复'):
+            runtime._start_joint_avoid(dict(
+                epoch=5, values=dict(speed=.06, angular_speed=.35)))
+
     def test_corridor_obstacle_pauses_the_goal_and_releases_when_clear(self):
         from carapp.core.sandbox_runtime import ForwardGuard
         runtime = self.runtime()
-        runtime._guard = ForwardGuard(stop_distance=.25, slow_distance=.45, clear_distance=.32,
+        runtime._guard = ForwardGuard(stop_distance=.30, slow_distance=.40, clear_distance=.32,
                                       hold=0., release=0.)
         runtime.path = [(0., 0., 0.), (.2, 0., 0.), (.4, 0., 0.)]
         runtime._pose = lambda: (0., 0., 0.)
@@ -719,16 +779,22 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertIsNone(runtime._pending_initial)
         self.assertIn('仍未激活', runtime.detail)
 
-    def test_delayed_heartbeat_cannot_extend_expired_motion_lease(self):
+    def test_expired_heartbeat_pauses_then_same_epoch_resumes_remaining_path(self):
         runtime = self.runtime()
         runtime.goal_state = 'navigating'
-        runtime.goal_handle = object()
+        runtime.goal_handle = Mock()
+        runtime.goal_handle.cancel_goal_async.return_value = object()
+        runtime.cancel_future = None
         runtime.goal_epoch = 3
         runtime.revoked_epoch = 2
         runtime.lease = dict(at=999.9,expires=999.,allow=True,epoch=3)
         runtime.command = (.06,0.,0.)
         runtime.command_at = 999.9
         runtime.last_sent = False
+        runtime._traffic_paused = False
+        runtime._pause_source = ''
+        runtime._resume_target = (.3, 0., 0.)
+        runtime._resume_path = [(0., 0., 0.), (.1, 0., 0.), (.2, 0., 0.), (.3, 0., 0.)]
         runtime._ready = lambda:True
         runtime._ready_reasons = lambda:[]
         runtime._revoke = Mock()
@@ -739,8 +805,166 @@ class RuntimeBoundaryTests(unittest.TestCase):
                                        'geometry_msgs.msg':message_module}), \
                 patch('carapp.core.navigation_runtime.time.monotonic',return_value=1000.):
             runtime._drive()
+        runtime._revoke.assert_not_called()
+        self.assertEqual(runtime.goal_state, 'paused')
+        self.assertTrue(runtime._traffic_paused)
+        self.assertEqual(runtime._pause_source, 'recovery')
+        self.assertEqual(runtime._resume_target, (.3, 0., 0.))
+        runtime.base.publish.assert_called_once()
+        self.assertIn('恢复后沿剩余路线继续', runtime.detail)
+
+        # The cancellation acknowledgement belongs to our deliberate pause.
+        # A fresh heartbeat for the same unrevoked epoch can now rebuild the
+        # Nav2 goal from the retained remaining path.
+        runtime.goal_handle = None
+        runtime.cancel_future = None
+        runtime._navigation_accept_pending = False
+        runtime.lease = dict(at=1000.,expires=1002.,allow=True,epoch=3)
+        runtime._check_road = Mock()
+        runtime._navigate = Mock()
+        runtime._pose = lambda:(0.,0.,0.)
+        runtime._resume_motion(1001.)
+        runtime._check_road.assert_called_once()
+        request, points = runtime._check_road.call_args.args
+        self.assertTrue(request['internal_resume'])
+        self.assertEqual(points[0], (0., 0., 0.))
+        self.assertEqual(points[-1], (.3, 0., 0.))
+        self.assertFalse(runtime._traffic_paused)
+
+    def test_localized_failure_pauses_instead_of_revoking_the_goal(self):
+        runtime = self.runtime()
+        runtime.goal_state = 'navigating'
+        runtime.goal_handle = Mock()
+        runtime.goal_handle.cancel_goal_async.return_value = object()
+        runtime.cancel_future = None
+        runtime.goal_epoch = 4
+        runtime.revoked_epoch = 3
+        runtime.lease = dict(at=1000.,expires=1002.,allow=True,epoch=4)
+        runtime.command = (.06,0.,0.)
+        runtime.command_at = 1000.
+        runtime.last_sent = False
+        runtime._traffic_paused = False
+        runtime._pause_source = ''
+        runtime._resume_target = (.3, 0., 0.)
+        runtime._resume_path = [(0., 0., 0.), (.3, 0., 0.)]
+        runtime._ready = lambda:False
+        runtime._ready_reasons = lambda:['localized']
+        runtime._revoke = Mock()
+        runtime.base = types.SimpleNamespace(publish=Mock())
+        message_module = types.ModuleType('geometry_msgs.msg')
+        message_module.Twist = type('Twist',(),{})
+        with patch.dict('sys.modules',{'geometry_msgs':types.ModuleType('geometry_msgs'),
+                                       'geometry_msgs.msg':message_module}), \
+                patch('carapp.core.navigation_runtime.time.monotonic',return_value=1000.):
+            runtime._drive()
+        runtime._revoke.assert_not_called()
+        self.assertEqual(runtime.goal_state, 'paused')
+        self.assertEqual(runtime._pause_source, 'recovery')
+        self.assertIn('localized', runtime.detail)
+        self.assertEqual(runtime._resume_path,
+                         [(0., 0., 0.), (.3, 0., 0.)])
+
+    def test_sustained_path_deviation_pauses_and_reattaches_to_route(self):
+        runtime = self.runtime()
+        runtime.path = [(0., 0., 0.), (1., 0., 0.)]
+        runtime._deviation_since = 0.
+        runtime._pause_motion = Mock()
+        runtime._pose = lambda: (0., .05, 0.)
+        self.assertFalse(runtime._hold_if_off_path(100.))
+        self.assertEqual(runtime._deviation_since, 0.)
+
+        runtime._pose = lambda: (0., .11, 0.)
+        self.assertFalse(runtime._hold_if_off_path(100.))
+        self.assertEqual(runtime._deviation_since, 100.)
+        self.assertFalse(runtime._hold_if_off_path(100.2))
+        self.assertTrue(runtime._hold_if_off_path(100.5))
+        runtime._pause_motion.assert_called_once()
+        detail, source = runtime._pause_motion.call_args.args
+        self.assertEqual(source, 'deviation')
+        self.assertIn('偏离既定路线', detail)
+
+    def test_hard_path_deviation_stops_immediately(self):
+        runtime = self.runtime()
+        runtime.path = [(0., 0., 0.), (1., 0., 0.)]
+        runtime._deviation_since = 0.
+        runtime._pose = lambda: (0., .17, 0.)
+        runtime._pause_motion = Mock()
+        self.assertTrue(runtime._hold_if_off_path(100.))
+        runtime._pause_motion.assert_called_once()
+
+    def test_red_light_wait_does_not_abort_when_the_heartbeat_expires(self):
+        runtime = self.runtime()
+        runtime.goal_state = 'paused'
+        runtime.goal_handle = None
+        runtime.cancel_future = None
+        runtime.goal_epoch = 4
+        runtime.revoked_epoch = 3
+        runtime.lease = dict(at=1000., expires=1001., allow=True, epoch=4,
+                             paused=True, traffic_enabled=True,
+                             pause_reason='正前方红灯')
+        runtime._traffic_paused = True
+        runtime._pause_source = 'traffic'
+        runtime._resume_target = (.3, 0., 0.)
+        runtime._resume_path = [(0., 0., 0.), (.3, 0., 0.)]
+        runtime._ready = lambda:True
+        runtime._ready_reasons = lambda:[]
+        runtime._revoke = Mock()
+        runtime._zero = Mock()
+        message_module = types.ModuleType('geometry_msgs.msg')
+        message_module.Twist = type('Twist',(),{})
+        with patch.dict('sys.modules',{'geometry_msgs':types.ModuleType('geometry_msgs'),
+                                       'geometry_msgs.msg':message_module}), \
+                patch('carapp.core.navigation_runtime.time.monotonic',return_value=1002.):
+            runtime._drive()
+        runtime._revoke.assert_not_called()
+        runtime._zero.assert_called_once()
+        self.assertEqual(runtime.goal_state, 'paused')
+        self.assertEqual(runtime._resume_target, (.3, 0., 0.))
+        self.assertIn('控制租约暂不可用', runtime.detail)
+
+    def test_expired_lease_during_resume_costmap_check_stays_recoverable(self):
+        runtime = self.runtime()
+        runtime.goal_state = 'paused'
+        runtime.goal_handle = None
+        runtime.cancel_future = None
+        runtime.goal_epoch = 4
+        runtime.revoked_epoch = 3
+        runtime.lease = dict(at=1000., expires=1001., allow=True, epoch=4)
+        runtime._traffic_paused = False
+        runtime._pause_source = ''
+        runtime._resume_target = (.3, 0., 0.)
+        runtime._resume_path = [(0., 0., 0.), (.3, 0., 0.)]
+        runtime._revoke = Mock()
+        runtime._zero = Mock()
+        runtime._reply = Mock()
+        runtime._road_check_failed(
+            dict(internal_resume=True),
+            RuntimeError('路径验证期间控制许可失效'))
+        runtime._revoke.assert_not_called()
+        runtime._zero.assert_called_once()
+        self.assertEqual(runtime.goal_state, 'paused')
+        self.assertTrue(runtime._traffic_paused)
+        self.assertEqual(runtime._pause_source, 'recovery')
+        self.assertEqual(runtime._resume_target, (.3, 0., 0.))
+
+    def test_explicit_disallow_still_terminates_a_recovery_pause(self):
+        runtime = self.runtime()
+        runtime.goal_state = 'paused'
+        runtime.goal_epoch = 4
+        runtime.revoked_epoch = 3
+        runtime.lease = dict(at=1000.,expires=1002.,allow=False,epoch=4)
+        runtime._traffic_paused = True
+        runtime._pause_source = 'recovery'
+        runtime._resume_target = (.3, 0., 0.)
+        runtime._resume_path = [(0., 0., 0.), (.3, 0., 0.)]
+        runtime._ready = lambda:True
+        runtime._ready_reasons = lambda:[]
+        runtime._revoke = Mock()
+        runtime._zero = lambda:None
+        runtime._check_road = Mock()
+        runtime._resume_motion(1001.)
         runtime._revoke.assert_called_once()
-        runtime.base.publish.assert_not_called()
+        runtime._check_road.assert_not_called()
 
     def test_hung_lifecycle_call_is_retried_so_readiness_recovers(self):
         runtime = self.runtime()

@@ -91,8 +91,9 @@ class NavigationRemote(MappingRemote):
 
     request_cancel() is intentionally nonblocking and bypasses the foreground
     SSH lock. A failed revoke channel is backed by the 2-second motion lease.
-    Once a lease expires the car latches the old goal off; reconnection cannot
-    resume it. Callers must explicitly submit a new navigation goal.
+    A lease timeout pauses the car without revoking its goal. A later heartbeat
+    for the same unrevoked epoch may renew motion; stop still increments the
+    epoch and permanently invalidates that goal.
     """
     def __init__(self, *args, **kwargs):
         self._motion_interlock = kwargs.pop('motion_interlock', None)
@@ -222,9 +223,10 @@ class NavigationRemote(MappingRemote):
     def _heartbeat_round(self):
         """Renew the motion lease once; tolerate short Wi-Fi hiccups.
 
-        One dropped renewal must not cancel a running navigation: the lease is
-        two seconds long, so up to three misses can still be recovered before
-        the car latches motion off by itself.
+        Dropped renewals must not revoke a running navigation. The vehicle
+        zeroes motion when the two-second lease expires, but retains the route;
+        the next successful heartbeat with this still-authorized epoch revives
+        it. Only an explicit stop increments the epoch and disallows motion.
         """
         try:
             # 单次心跳必须明显短于 2 s 租约：超时值再大也只是让「失败」
@@ -249,11 +251,6 @@ class NavigationRemote(MappingRemote):
                 self._heartbeat_misses = 0
                 self._heartbeat_done.set()
                 return False
-            if self._heartbeat_misses>=3:
-                # Do not silently grant a previous goal after a successful
-                # later heartbeat. The next explicit goal needs a new epoch.
-                self._heartbeat_misses = 0
-                self._disallow()
             return False
 
     def _start_heartbeat(self):
@@ -277,6 +274,7 @@ class NavigationRemote(MappingRemote):
         folder = Path(__file__).parent
         files['runtime.py'] = (folder/'navigation_runtime.py').read_bytes()
         files['road_runtime.py'] = (folder/'sandbox_runtime.py').read_bytes()
+        files['joint_avoidance.py'] = (folder/'joint_avoidance.py').read_bytes()
         files['config_builder.py'] = (folder/'navigation_config.py').read_bytes()
         files['navigation.launch.py'] = LAUNCH_SOURCE.encode('utf8')
         if 'project_id' in map_bundle:
@@ -413,6 +411,35 @@ class NavigationRemote(MappingRemote):
                     if epoch != self._intent_epoch:
                         raise NavigationRemoteError('导航请求提交期间已取消')
                 return result
+            except Exception:
+                with self._intent_lock:
+                    if self._intent_epoch == epoch:
+                        self._intent_epoch += 1
+                        self._motion_allowed = False
+                self.request_cancel()
+                raise
+
+    def joint_avoid(self, *, speed=.06, angular_speed=.35):
+        """Ask the car runtime to take over the retained route and avoid once."""
+        speed = float(speed)
+        angular_speed = float(angular_speed)
+        if not math.isfinite(speed) or not .02 <= speed <= .15:
+            raise ValueError("联合避障线速度需在 0.02–0.15 m/s")
+        if not math.isfinite(angular_speed) or not .10 <= angular_speed <= 1.0:
+            raise ValueError("联合避障角速度需在 0.10–1.0 rad/s")
+        with self._lock:
+            if not self._lease_exists or self._clock_offset is None:
+                raise NavigationRemoteError("请先启动导航服务并确认定位")
+            with self._intent_lock:
+                self._intent_epoch += 1
+                epoch = self._intent_epoch
+                self._motion_allowed = True
+            try:
+                self._remote("heartbeat", timeout=5, **self._intent())
+                return self._remote(
+                    "joint_avoid",
+                    values=dict(speed=speed, angular_speed=angular_speed),
+                    epoch=epoch, request_timeout=12, timeout=18)
             except Exception:
                 with self._intent_lock:
                     if self._intent_epoch == epoch:

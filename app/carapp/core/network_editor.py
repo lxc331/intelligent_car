@@ -86,12 +86,14 @@ class NetworkEditor:
         self.footprint = tuple(footprint or project.metadata.get("footprint") or FOOTPRINT)
         self.nodes = {node.id: (float(node.x), float(node.y)) for node in project.network}
         self.traffic_lights = {node.id for node in project.network if node.traffic_light}
+        self.directed_edges = {(source, target)
+                               for source, target, _metres in project.network.edges()}
         self.edges = {_edge_key(source, target)
-                      for source, target, _metres in project.network.edges()}
+                      for source, target in self.directed_edges}
         self.curves = {}
         for source in project.network:
             for target, cx, cy in source.curves:
-                self.curves[_edge_key(source.id, target)] = (cx, cy)
+                self.curves[(source.id, target)] = (cx, cy)
         self.next_id = max(self.nodes) + 1 if self.nodes else 0
         self.widths = {_edge_key(int(key.split(":")[0]), int(key.split(":")[1])): float(width)
                        for key, width in (project.metadata.get("edge_widths") or {}).items()}
@@ -130,6 +132,7 @@ class NetworkEditor:
         self.nodes.clear()
         self.traffic_lights.clear()
         self.edges.clear()
+        self.directed_edges.clear()
         self.curves.clear()
         self.widths.clear()
         self.next_id = 0
@@ -152,6 +155,7 @@ class NetworkEditor:
         self.nodes.pop(node_id)
         self.traffic_lights.discard(node_id)
         self.edges = {edge for edge in self.edges if node_id not in edge}
+        self.directed_edges = {edge for edge in self.directed_edges if node_id not in edge}
         self.curves = {edge: control for edge, control in self.curves.items()
                        if node_id not in edge}
         return ""
@@ -180,7 +184,11 @@ class NetworkEditor:
         if key not in self.edges:
             return "这两个节点之间没有连线"
         self.edges.discard(key)
-        self.curves.pop(key, None)
+        self.directed_edges.discard((left, right))
+        self.directed_edges.discard((right, left))
+        self.curves.pop((left, right), None)
+        self.curves.pop((right, left), None)
+        self.widths.pop(key, None)
         return ""
 
     def connect(self, left, right):
@@ -190,8 +198,8 @@ class NetworkEditor:
         if missing:
             return False, "节点 %d 不存在" % missing[0]
         key = _edge_key(left, right)
-        if key in self.edges:
-            return False, "这两个节点已经连过"
+        if (left, right) in self.directed_edges:
+            return False, "这两个节点已经按 %d→%d 方向连过" % (left, right)
         ax, ay = self.nodes[left]
         bx, by = self.nodes[right]
         length = math.hypot(bx - ax, by - ay)
@@ -209,8 +217,9 @@ class NetworkEditor:
                 return False, "这段落在未知区域或地图外"
             width = 2 * clear if width is None else min(width, 2 * clear)
         self.edges.add(key)
+        self.directed_edges.add((left, right))
         self.widths[key] = width
-        return True, "已连边 %d–%d，最窄 %.2f m。" % (left, right, width)
+        return True, "已连单向边 %d→%d，最窄 %.2f m。" % (left, right, width)
 
     def connect_curve(self, left, right, bend=1):
         """Connect two nodes with a smooth planar curve split into short edges."""
@@ -219,8 +228,8 @@ class NetworkEditor:
         if left == right or left not in self.nodes or right not in self.nodes:
             return False, "曲线端点不存在或重复"
         key = _edge_key(left, right)
-        if key in self.edges:
-            return False, "这两个节点已经连过"
+        if (left, right) in self.directed_edges:
+            return False, "这两个节点已经按 %d→%d 方向连过" % (left, right)
         ax, ay = self.nodes[left]
         bx, by = self.nodes[right]
         dx, dy = bx - ax, by - ay
@@ -244,33 +253,32 @@ class NetworkEditor:
                 return False, "曲线落在未知区域或地图外"
             width = 2 * clear if width is None else min(width, 2 * clear)
         self.edges.add(key)
-        self.curves[key] = (cx, cy)
+        self.directed_edges.add((left, right))
+        self.curves[(left, right)] = (cx, cy)
         self.widths[key] = width
         direction = "左弯" if bend > 0 else "右弯"
-        return True, "已添加%s曲线 %d–%d，最窄 %.2f m。" % (
+        return True, "已添加%s单向曲线 %d→%d，最窄 %.2f m。" % (
             direction, left, right, width)
 
     # -- output -----------------------------------------------------------------
     def network(self):
         links = {node_id: set() for node_id in self.nodes}
-        for left, right in self.edges:
+        for left, right in self.directed_edges:
             links[left].add(right)
-            links[right].add(left)
         return RoadNetwork([RoadNode(node_id, x, y, to=tuple(sorted(links[node_id])),
                                      name="路口%d" % node_id,
                                      traffic_light=node_id in self.traffic_lights,
                                      curves=tuple(
-                                         (target,) + self.curves[_edge_key(node_id, target)]
+                                         (target,) + self.curves[(node_id, target)]
                                          for target in sorted(links[node_id])
-                                         if _edge_key(node_id, target) in self.curves))
+                                         if (node_id, target) in self.curves))
                             for node_id, (x, y) in sorted(self.nodes.items())])
 
     def edge_widths(self):
         widths = {}
-        for left, right in self.edges:
-            value = round(max(0., self.widths.get((left, right), 0.)), 3)
+        for left, right in self.directed_edges:
+            value = round(max(0., self.widths.get(_edge_key(left, right), 0.)), 3)
             widths["%d:%d" % (left, right)] = value
-            widths["%d:%d" % (right, left)] = value
         return widths
 
     def save(self):

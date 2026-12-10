@@ -84,7 +84,8 @@
     "141:222": 0.5,
     "222:279": 0.4,
     "279:278": 0.5,
-    "171:170": 0.4,
+    "171:297": 0.4,
+    "297:170": 0.4,
     "170:290": 0.5,
     "290:119": 0.5,
     "119:249": 0.5,
@@ -133,7 +134,7 @@
     "roads.yaml": "f66a2a6ce9fa715bd823634430d74f91c5a8b6304a2c4b083590730282d8fbdf",
     "keepout.pgm": "cb395d6fe661a143801de3372982e4cd37f6bf5c846217fffb9768646308964b",
     "keepout.yaml": "d438083cb53666c904e2df206f266d4837d11f2b26aa3c1c1d07d8cd798ba684",
-    "road_network.yaml": "92812fc339fe33730f51cd2ac2ab0b0c7f2fc9baade766bb1d0d7cafab507f1b"
+    "road_network.yaml": "ced1374656bd674af738ac41211610563d6dc986c879518b5ab7bd026c4fc1a9"
   },
   "footprint": [
     0.2,

@@ -20,8 +20,10 @@ from carapp.ui import theme
 from carapp.ui.navigation_map import NavigationMapPanel
 
 TICK_MS = 120
-HINT = ("左键点空处＝新增节点；点一个节点＝选中（黄圈），再点另一个＝连边，点自己＝取消。"
+HINT = ("左键点空处＝新增节点；点一个节点＝选中（黄圈），再点另一个＝按点击顺序连单向边，点自己＝取消。"
+        "需要反向边时，按相反顺序再点一次两个节点。"
         "连边方式可选直线、左弯或右弯；曲线只作为边的平滑形状，不新增节点。"
+        "「清除两点连线」模式中点两个已有节点，会删除它们之间的直线或曲线。"
         "右键拖动平移，滚轮缩放。节点到障碍最短距离为 0 m、彼此 ≥8 cm、"
         "单段 ≤2.0 m；连线不得穿过未知区域或地图外。")
 
@@ -38,6 +40,8 @@ class RoadEditorWindow(tk.Toplevel):
         self.project = None
         self.editor = None
         self.selected = None
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
         self.model = MapModel()
         bar = tk.Frame(self, bg=theme.PANEL)
         bar.pack(fill="x")
@@ -55,6 +59,7 @@ class RoadEditorWindow(tk.Toplevel):
         self._button(bar, "清空网络", self.clear_network, theme.WARN)
         self._button(bar, "保存路网", self.save, theme.OK)
         self._button(bar, "红绿灯检查点（设/取消）", self.toggle_traffic_light)
+        self._button(bar, "清除两点连线", self.begin_delete_edge)
         self._button(bar, "删除选中节点", self.delete_node)
         self._button(bar, "撤销上一条边", self.undo_edge)
         self._button(bar, "取消选中", self.clear_selection)
@@ -101,6 +106,8 @@ class RoadEditorWindow(tk.Toplevel):
             self._status("打开工程失败：" + str(exc), True)
             return False
         self.project, self.editor, self.selected = project, editor, None
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
         self.map_panel.set_model(self.model)
         self.map_panel.set_mode("network")
         self.map_panel.set_network(project.network)
@@ -124,18 +131,22 @@ class RoadEditorWindow(tk.Toplevel):
         if self.editor is None:
             return self._status("请先点「打开工程…」选择 sandbox.json。", True)
         node = self.editor.node_near(x, y)
+        if self.edge_delete_mode:
+            if node is None:
+                return self._status("清除两点连线：请点已有的路网节点，不会在这里新增节点。", True)
+            return self._delete_edge_click(node)
         if node is None:
             node, error = self.editor.add_node(x, y)
             if error:
                 return self._status("新增节点失败：" + error, True)
             self.selected = node
             self._refresh()
-            return self._status("新增节点 %d（%.2f, %.2f）；再点另一个节点就连成一段。"
+            return self._status("新增节点 %d（%.2f, %.2f）；再点另一个节点按点击顺序连一段。"
                                 % (node, x, y))
         if self.selected is None:
             self.selected = node
             self._refresh()
-            return self._status("选中节点 %d；再点另一个节点连线。" % node)
+            return self._status("选中节点 %d；再点另一个节点连成 %d→目标 的单向边。" % (node, node))
         if self.selected == node:
             self.selected = None
             self._refresh()
@@ -154,6 +165,37 @@ class RoadEditorWindow(tk.Toplevel):
         self._refresh()
         return self._status(message)
 
+    def begin_delete_edge(self):
+        if self.editor is None:
+            return self._status("请先点「打开工程…」选择 sandbox.json。", True)
+        self.edge_delete_mode = True
+        self.edge_delete_first = None
+        self.selected = None
+        self._refresh()
+        return self._status("清除两点连线：请依次选择两个已有节点；直线和曲线都会删除。")
+
+    def _delete_edge_click(self, node):
+        if self.edge_delete_first is None:
+            self.edge_delete_first = node
+            self.selected = node
+            self._refresh()
+            return self._status("已选节点 %d；请再选另一个节点清除它们之间的连线。" % node)
+        if node == self.edge_delete_first:
+            return self._status("请选择另一个不同节点。", True)
+        first = self.edge_delete_first
+        error = self.editor.remove_edge(first, node)
+        if error:
+            self.edge_delete_first = None
+            self.selected = None
+            self._refresh()
+            return self._status("清除失败：" + error + "；请重新选择两个节点。", True)
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
+        self.selected = None
+        self._refresh()
+        return self._status("已清除节点 %d–%d 之间的连线（含直线或曲线）；改动还没保存。"
+                            % (first, node))
+
     def save(self):
         if self.editor is None:
             return self._status("还没有打开工程。", True)
@@ -164,6 +206,8 @@ class RoadEditorWindow(tk.Toplevel):
         self.project = project
         self.editor = NetworkEditor(project, footprint=sandbox_footprint(load_config()))
         self.selected = None
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
         self.map_panel.set_network(project.network)
         self.map_panel.set_selection(None)
         if self.on_saved:
@@ -181,6 +225,8 @@ class RoadEditorWindow(tk.Toplevel):
             return
         message = self.editor.clear()
         self.selected = None
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
         self._refresh()
         self.map_panel.set_selection(None)
         return self._status(message)
@@ -191,6 +237,8 @@ class RoadEditorWindow(tk.Toplevel):
         node = self.selected
         self.editor.remove_node(node)
         self.selected = None
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
         self._refresh()
         return self._status("已删除节点 %d 和它相连的边；改动还没保存。" % node)
 
@@ -210,6 +258,9 @@ class RoadEditorWindow(tk.Toplevel):
             return self._status("还没有连线可撤销。", True)
         edge = sorted(self.editor.edges)[-1]
         self.editor.remove_edge(*edge)
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
+        self.selected = None
         self._refresh()
         return self._status("已撤销连线 %d–%d；改动还没保存。" % edge)
 
@@ -217,6 +268,8 @@ class RoadEditorWindow(tk.Toplevel):
         if self.editor is None:
             return False
         self.selected = None
+        self.edge_delete_mode = False
+        self.edge_delete_first = None
         self._refresh()
         return self._status("已取消选中。")
 
