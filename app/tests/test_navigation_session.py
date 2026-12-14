@@ -54,6 +54,12 @@ class Remote:
         self.motion_active = True
         return dict(goal_state="active", motion_active=True)
 
+    def joint_avoid(self, **settings):
+        self.calls.append("joint_avoid")
+        self.goal_state = "joint_avoid"
+        self.motion_active = True
+        return dict(goal_state="joint_avoid", motion_active=True, accepted=True)
+
     def request_cancel(self):
         self.revoked += 1
 
@@ -110,6 +116,17 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertFalse(session.submit("navigate", 1., 2., 0.))
         self.assertFalse(session.snapshot()["motion_active"])
         self.assertNotIn("navigate", backend.calls)
+
+    def test_joint_avoid_requires_an_active_motion_goal(self):
+        session, backend = self.session()
+        self.assertFalse(session.submit("joint_avoid", speed=.06, angular_speed=.35))
+        self.assertNotIn("joint_avoid", backend.calls)
+        self.assertTrue(session.submit("navigate", 1., 2., 0.))
+        wait_until(lambda: not session.snapshot()["busy"])
+        self.assertTrue(session.submit("joint_avoid", speed=.06, angular_speed=.35))
+        wait_until(lambda: not session.snapshot()["busy"])
+        self.assertEqual(session.snapshot()["goal_state"], "joint_avoid")
+        self.assertIn("joint_avoid", backend.calls)
 
     def test_background_status_polls_without_any_page_tick(self):
         session, backend = self.session(interval=.05)

@@ -49,6 +49,9 @@ class UltralyticsBackend:
         path = self.model_path
         if path.is_file():
             return yolo(str(path))
+        if (path.is_dir() and (path / "metadata.yaml").is_file()
+                and (path / "best.xml").is_file()):
+            return yolo(str(path))
         if path.name in OFFICIAL_WEIGHTS:
             # Ultralytics downloads official weights next to the working
             # directory; move them into models/vision so the layout stays fixed.

@@ -26,7 +26,7 @@ def navigation_parameters(vendor, controller, map_path, speed):
                                tolerance=.05, use_astar=True, allow_unknown=False)
     planner['planner_plugins'] = ['GridBased']
     control = node('controller_server')
-    control.update(controller_frequency=10., min_x_velocity_threshold=.001,
+    control.update(controller_frequency=15., min_x_velocity_threshold=.001,
                    min_y_velocity_threshold=.001, min_theta_velocity_threshold=.001)
     control.setdefault('progress_checker', {}).update(required_movement_radius=.04,
                                                        movement_time_allowance=20.)

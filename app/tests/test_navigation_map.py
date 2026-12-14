@@ -200,6 +200,22 @@ class NavigationMapUITests(unittest.TestCase):
         self.assertFalse(self.panel.canvas.find_withtag("nav_path"))
         self.assertFalse(self.panel.canvas.find_withtag("nav_goal"))
 
+    def test_auto_candidates_render_together_and_mark_the_selection(self):
+        hybrid = ((2.05, 3.05), (2.15, 3.05), (2.25, 3.05))
+        bfs = ((2.05, 3.05), (2.15, 3.02), (2.25, 3.05))
+        astar = ((2.05, 3.05), (2.15, 3.08), (2.25, 3.05))
+        self.panel.set_auto_candidates(
+            {"hybrid": hybrid, "bfs": bfs, "astar": astar},
+            "astar")
+        self.panel.on_tick()
+        self.assertEqual(len(self.panel.canvas.find_withtag("nav_auto")), 3)
+        selected = self.panel.canvas.find_withtag("nav_auto_selected")
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(float(self.panel.canvas.itemcget(selected[0], "width")), 4.)
+        self.panel.set_auto_candidates({}, None)
+        self.panel.on_tick()
+        self.assertFalse(self.panel.canvas.find_withtag("nav_auto"))
+
     def test_road_network_overlay_route_and_start_marker_render_on_tick(self):
         network = parse_road_network("waypoints:\n"
             "  - id: 0\n    pose: [2.1, 3.15, 0.0]\n    to: [1]\n"

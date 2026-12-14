@@ -11,7 +11,7 @@ import time
 _TERMINAL_GOALS = frozenset(("succeeded", "canceled", "cancelled", "aborted",
                              "failed", "rejected", "stopped", "idle", "error", "blocked"))
 _OPERATIONS = frozenset(("connect", "start", "status", "initial_pose", "plan", "navigate",
-                         "cancel", "stop", "follow_path"))
+                         "cancel", "stop", "follow_path", "joint_avoid"))
 
 
 class NavigationSession:
@@ -74,6 +74,9 @@ class NavigationSession:
             if operation == "initial_pose" and not self._state["running"]:
                 return False
             if operation in ("plan", "navigate", "follow_path") and not self._state["ready"]:
+                return False
+            if operation == "joint_avoid" and not (
+                    self._state["ready"] and self._state["motion_active"]):
                 return False
             if operation in ("plan", "initial_pose", "navigate", "follow_path") and self._state["motion_active"]:
                 return False
@@ -236,7 +239,7 @@ class NavigationSession:
                                  error=str(exc), stale=stale, target=self._target(operation, args)))
             # status 是只读轮询：它超时只说明这次没问到，车端目标仍在执行，
             # 绝不能因此撤销运动许可或作废 epoch（原来一次抖动就取消导航）。
-            if operation in ("start", "navigate", "follow_path"):
+            if operation in ("start", "navigate", "follow_path", "joint_avoid"):
                 # Revoke an uncertain action even when its response was lost.
                 try:
                     self.remote.request_cancel()

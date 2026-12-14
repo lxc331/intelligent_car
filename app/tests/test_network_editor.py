@@ -101,13 +101,17 @@ class NetworkEditorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.editor.save()
 
-    def test_double_connection_is_refused(self):
+    def test_connections_are_directed_and_reverse_can_be_added_separately(self):
         left, _ = self.editor.add_node(1.3, .5)
         right, _ = self.editor.add_node(1.3, 1.5)
         self.assertTrue(self.editor.connect(left, right)[0])
-        ok, message = self.editor.connect(right, left)
+        self.assertEqual(self.editor.directed_edges, {(left, right)})
+        self.assertTrue(self.editor.connect(right, left)[0])
+        self.assertEqual(self.editor.directed_edges,
+                         {(left, right), (right, left)})
+        ok, message = self.editor.connect(left, right)
         self.assertFalse(ok)
-        self.assertIn("已经连过", message)
+        self.assertIn("方向连过", message)
 
     def test_traffic_light_flag_toggles_and_is_kept_in_the_network(self):
         node_id, error = self.editor.add_node(1.3, .5)
@@ -136,6 +140,19 @@ class NetworkEditorTests(unittest.TestCase):
         self.assertTrue(any(point[0] < 1.3 for point in points))
         self.assertTrue(all(length <= 2.0 for _source, _target, length in network.edges()))
 
+    def test_removing_edge_by_two_nodes_also_drops_curve_and_width(self):
+        left, _ = self.editor.add_node(1.3, .5)
+        right, _ = self.editor.add_node(1.3, 1.5)
+        self.assertTrue(self.editor.connect_curve(left, right, 1)[0])
+        key = (min(left, right), max(left, right))
+        self.assertIn((left, right), self.editor.curves)
+        self.assertIn(key, self.editor.widths)
+        self.assertEqual(self.editor.remove_edge(right, left), "")
+        self.assertNotIn(key, self.editor.edges)
+        self.assertNotIn((left, right), self.editor.curves)
+        self.assertNotIn(key, self.editor.widths)
+        self.assertIsNone(self.editor.network().curve(left, right))
+
     def test_left_and_right_curves_bend_to_opposite_sides(self):
         def midpoint(bend):
             editor = NetworkEditor(project_with(corridor_grid()))
@@ -149,6 +166,42 @@ class NetworkEditorTests(unittest.TestCase):
         right_curve = midpoint(-1)
         self.assertLess(left_curve[0], 1.3)
         self.assertGreater(right_curve[0], 1.3)
+
+    def test_reverse_directions_keep_separate_curve_controls(self):
+        left, _ = self.editor.add_node(1.3, .5)
+        right, _ = self.editor.add_node(1.3, 1.5)
+        self.assertTrue(self.editor.connect_curve(left, right, 1)[0])
+        self.assertTrue(self.editor.connect_curve(right, left, 1)[0])
+        network = self.editor.network()
+        forward = network.curve(left, right)
+        reverse = network.curve(right, left)
+        self.assertIsNotNone(forward)
+        self.assertIsNotNone(reverse)
+        self.assertNotEqual(forward, reverse)
+
+    def test_loaded_one_way_edges_are_not_rewritten_as_two_way(self):
+        from carapp.core.road_network import RoadNetwork, RoadNode
+
+        project = project_with(self.grid)
+        project.network = RoadNetwork([
+            RoadNode(1, 1.3, .5, to=(2,)),
+            RoadNode(2, 1.3, 1.5),
+        ])
+        project.metadata = {"edge_widths": {"1:2": .4}}
+        editor = NetworkEditor(project)
+        self.assertEqual(editor.directed_edges, {(1, 2)})
+        self.assertEqual(
+            [(source, target) for source, target, _metres in editor.network().edges()],
+            [(1, 2)],
+        )
+        self.assertEqual(editor.edge_widths(), {"1:2": .4})
+
+    def test_new_manual_connection_uses_click_order_as_one_way(self):
+        left, _ = self.editor.add_node(1.3, .5)
+        right, _ = self.editor.add_node(1.3, 1.5)
+        self.assertTrue(self.editor.connect(left, right)[0])
+        self.assertEqual(self.editor.directed_edges, {(left, right)})
+        self.assertNotIn((right, left), self.editor.directed_edges)
 
 
 @unittest.skipUnless(FIXTURE.is_dir(), "缺少沙盘工程样例")
@@ -206,6 +259,29 @@ class RoadEditorWindowTests(unittest.TestCase):
             self.assertTrue(initial.is_dir(), initial)
         finally:
             window.destroy()
+
+    def test_window_deletes_edge_after_selecting_two_nodes(self):
+        from carapp.road_editor import RoadEditorWindow
+
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / FIXTURE.name
+            shutil.copytree(FIXTURE, copy)
+            window = RoadEditorWindow(self.root)
+            try:
+                self.assertTrue(window.load(copy / "sandbox.json"))
+                first, second = sorted(window.editor.edges)[0]
+                window.begin_delete_edge()
+                x, y = window.editor.nodes[first]
+                window._click("network", x, y, 0.)
+                self.assertEqual(window.edge_delete_first, first)
+                x, y = window.editor.nodes[second]
+                window._click("network", x, y, 0.)
+                self.assertNotIn((min(first, second), max(first, second)),
+                                 window.editor.edges)
+                self.assertFalse(window.edge_delete_mode)
+                self.assertIsNone(window.selected)
+            finally:
+                window.destroy()
 
 
 @unittest.skipUnless(FIXTURE.is_dir(), "缺少沙盘工程样例")

@@ -3,9 +3,9 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
+from carapp.core.autonomous_planner import PLANNER_KEYS, PlannedRoute, PlanResult
 from carapp.core.road_network import RoadNetwork, RoadNode
 from carapp.core.traffic_checkpoint import TrafficCheckpoint
-from carapp.features.navigation import HINT_DOTS, HINT_STROKE
 # 只借装配，不把父类 TestCase 引进本模块，否则 unittest 会把它的方法也收进来。
 from tests import test_navigation_feature as base
 
@@ -34,6 +34,12 @@ class RouteStyleTests(unittest.TestCase):
     def node(self, node_id, x, y, distance=.05):
         return types.SimpleNamespace(id=node_id, x=x, y=y), distance
 
+    def auto_bundle(self):
+        grid = dict(width=20, height=20, resolution=.1, origin=(0., 0., 0.),
+                    data=(0,) * (20 * 20))
+        self.feature.bundle = types.SimpleNamespace(grid=grid)
+        return grid
+
     def test_clicks_must_land_on_a_road_node(self):
         self.feature.route_style.set("打点路线")
         self.feature._on_style_changed()
@@ -50,7 +56,97 @@ class RouteStyleTests(unittest.TestCase):
         self.assertEqual(self.feature.mode.get(), "draw")
         self.assertEqual(self.feature.map_panel.mode, "draw")
         self.assertEqual(self.feature.dots_bar.winfo_manager(), "")
-        self.assertEqual(self.feature.hint.cget("text"), HINT_STROKE)
+
+    def test_auto_style_switches_to_two_click_map_mode(self):
+        self.feature.route_style.set("自主规划路线")
+        self.feature._on_style_changed()
+        self.assertEqual(self.feature.mode.get(), "auto")
+        self.assertEqual(self.feature.map_panel.mode, "auto")
+        self.assertEqual(self.feature.auto_bar.winfo_manager(), "pack")
+        self.assertEqual(self.feature.dots_bar.winfo_manager(), "")
+        self.assertEqual(self.app.cfg["navigation"]["route_style"], "auto")
+        labels = [widget.cget("text") for widget in self.feature.auto_bar.winfo_children()
+                  if widget.winfo_class() == "Radiobutton"]
+        self.assertEqual(labels, ["Hybrid A*", "BFS", "A*"])
+
+    def test_auto_route_needs_only_start_and_goal_then_offers_three(self):
+        self.auto_bundle()
+        self.feature.network = RoadNetwork([
+            RoadNode(0, .2, .2, to=(1,)),
+            RoadNode(1, 1.1, 1.1),
+        ])
+        self.feature.route_style.set("自主规划路线")
+        self.feature._on_style_changed()
+        hybrid = tuple((.2 + index * .1, .2 + index * .1,
+                        .7853981634 if index < 9 else .7853981634)
+                       for index in range(10))
+        bfs = tuple((x, y + .02, yaw) for x, y, yaw in hybrid)
+        astar = tuple((x + .04, y + .04, yaw) for x, y, yaw in hybrid)
+        fake = {
+            "hybrid": PlanResult(PlannedRoute("hybrid", hybrid, 1.28, 20, (0, 1))),
+            "bfs": PlanResult(PlannedRoute("bfs", bfs, 1.32, 2, (0, 1))),
+            "astar": PlanResult(PlannedRoute("astar", astar, 1.34, 3, (0, 1))),
+        }
+
+        class ImmediateThread:
+            def __init__(self, target, **_kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with patch("carapp.features.navigation.valid_target", return_value=True), \
+                patch("carapp.features.navigation.plan_network_candidates",
+                      return_value=fake), \
+                patch("carapp.features.navigation.threading.Thread", ImmediateThread), \
+                patch.object(self.feature, "_try_auto_initial_pose", return_value=False):
+            self.assertTrue(self.feature.on_auto_point((.22, .18)))
+            self.assertEqual(self.feature.auto_start, (.2, .2))
+            self.assertEqual(self.feature.auto_start_node, 0)
+            self.assertIsNone(self.feature.auto_goal)
+            self.assertTrue(self.feature.on_auto_point((1.12, 1.08)))
+            self.assertEqual(self.feature.auto_goal_node, 1)
+            self.feature._run(self.feature._task(),
+                              self.feature._drain_auto_plan_results)
+
+        self.assertEqual(set(self.feature.auto_candidates), set(PLANNER_KEYS))
+        self.assertEqual(self.feature.auto_selected, "hybrid")
+        self.assertEqual(self.feature.route_kind, "auto")
+        self.assertEqual(self.feature.route_labels, (0, 1))
+        self.assertEqual(self.feature.fitted_path, hybrid)
+        self.assertTrue(self.feature._route_ready())
+        self.feature.auto_choice.set("astar")
+        self.assertTrue(self.feature._on_auto_choice())
+        self.assertEqual(self.feature.auto_selected, "astar")
+        self.assertEqual(self.feature.fitted_path, astar)
+
+    def test_switching_away_discards_an_unfinished_auto_start(self):
+        self.auto_bundle()
+        self.feature.network = RoadNetwork([
+            RoadNode(0, .2, .2),
+            RoadNode(1, 1.1, 1.1),
+        ])
+        self.feature.route_style.set("自主规划路线")
+        self.feature._on_style_changed()
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.on_auto_point((.22, .18)))
+        self.feature.route_style.set("手绘路线")
+        self.feature._on_style_changed()
+        self.assertIsNone(self.feature.auto_start)
+        self.assertEqual(self.feature.auto_bar.winfo_manager(), "")
+
+    def test_auto_click_far_from_a_network_node_is_rejected(self):
+        self.auto_bundle()
+        self.feature.network = RoadNetwork([
+            RoadNode(0, .2, .2),
+            RoadNode(1, 1.1, 1.1),
+        ])
+        self.feature.route_style.set("自主规划路线")
+        self.feature._on_style_changed()
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertFalse(self.feature.on_auto_point((.8, .8)))
+        self.assertIsNone(self.feature.auto_start)
+        self.assertIn("路网节点", self.feature._status_text)
 
     def test_menu_switches_map_mode_controls_and_persists_the_choice(self):
         self.feature.route_style.set("打点路线")
@@ -58,7 +154,6 @@ class RouteStyleTests(unittest.TestCase):
         self.assertEqual(self.feature.mode.get(), "dots")
         self.assertEqual(self.feature.map_panel.mode, "dots")
         self.assertEqual(self.feature.dots_bar.winfo_manager(), "pack")
-        self.assertEqual(self.feature.hint.cget("text"), HINT_DOTS)
         self.assertEqual(self.app.cfg["navigation"]["route_style"], "dots")
 
     def test_leaving_network_edit_returns_to_the_chosen_style(self):
@@ -129,6 +224,26 @@ class RouteStyleTests(unittest.TestCase):
             self.feature._network_click(.5, .5)
         editor.connect_curve.assert_called_once_with(45, 46, -1)
         editor.connect.assert_not_called()
+
+    def test_network_editor_deletes_edge_after_selecting_two_nodes(self):
+        editor = types.SimpleNamespace(
+            nodes={45: (.1, .2), 46: (.6, .2)},
+            edges={(45, 46)},
+            node_near=Mock(side_effect=lambda x, y: 45 if x < .3 else 46),
+            remove_edge=Mock(return_value=""))
+        with patch.object(self.feature, "_ensure_editor", return_value=editor), \
+                patch.object(self.feature, "_refresh_edit_overlay"):
+            self.feature.editor = editor
+            self.feature.begin_delete_edit_edge()
+            self.assertTrue(self.feature._edit_edge_mode)
+            self.feature._network_click(.1, .2)
+            self.assertEqual(self.feature._edit_edge_first, 45)
+            self.feature._network_click(.6, .2)
+        editor.remove_edge.assert_called_once_with(45, 46)
+        self.assertFalse(self.feature._edit_edge_mode)
+        self.assertIsNone(self.feature._edit_edge_first)
+        self.assertIsNone(self.feature._edit_selected)
+        self.assertIn("直线或曲线", self.feature._status_text)
 
     def test_dotted_route_is_straight_segments_with_segment_headings(self):
         self.dots((.1, .2), (.6, .2), (.6, .7))
@@ -253,7 +368,6 @@ class RouteStyleTests(unittest.TestCase):
         self.feature.route_style.set("手绘路线")
         self.feature._on_style_changed()
         self.assertEqual(self.feature.dots_bar.winfo_manager(), "")
-        self.assertEqual(self.feature.hint.cget("text"), HINT_STROKE)
         self.assertEqual(self.feature.dot_chain.points(), ())
         self.assertEqual(self.feature.map_panel.dots, ())
 

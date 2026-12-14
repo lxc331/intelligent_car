@@ -39,13 +39,11 @@ def checkpoints_for_nodes(network, node_ids):
 @dataclass(frozen=True)
 class TrafficCheckpointSettings:
     enabled: bool = True
-    approach_distance: float = .40
+    approach_distance: float = .20
     stop_distance: float = .10
-    red_speed: float = .04
+    red_speed: float = .05
     settle_seconds: float = .3
     signal_timeout: float = 1.2
-    camera_pitch: int = 1720
-    restore_pitch: int = 1500
 
     def __post_init__(self):
         for name, value in (
@@ -67,15 +65,10 @@ class TrafficCheckpointSettings:
             raise ValueError("红绿灯检查点云台稳定时间需在 0–2 秒")
         if not .2 <= self.signal_timeout <= 3.:
             raise ValueError("红绿灯检查点广播超时需在 0.2–3 秒")
-        for name, value in (("camera_pitch", self.camera_pitch),
-                            ("restore_pitch", self.restore_pitch)):
-            if isinstance(value, bool) or not isinstance(value, int) or not 1150 <= value <= 2250:
-                raise ValueError("红绿灯检查点云台角度无效：" + name)
 
     @classmethod
     def from_config(cls, navigation=None, traffic=None):
         values = dict((navigation or {}).get("traffic_checkpoint") or {})
-        light = dict(traffic or {})
         def number(key, fallback):
             try:
                 value = float(values.get(key, fallback))
@@ -84,13 +77,11 @@ class TrafficCheckpointSettings:
             return value if math.isfinite(value) else fallback
         return cls(
             enabled=bool(values.get("enabled", True)),
-            approach_distance=number("approach_distance", .40),
+            approach_distance=number("approach_distance", .20),
             stop_distance=number("stop_distance", .10),
-            red_speed=number("red_speed", .04),
-            settle_seconds=number("settle_seconds", light.get("confirm_settle", .3)),
-            signal_timeout=number("signal_timeout", values.get("frame_timeout", 1.2)),
-            camera_pitch=int(light.get("confirm_pitch", 1720)),
-            restore_pitch=int(light.get("restore_pitch", 1500)))
+            red_speed=number("red_speed", .05),
+            settle_seconds=number("settle_seconds", .3),
+            signal_timeout=number("signal_timeout", values.get("frame_timeout", 1.2)))
 
 
 class TrafficCheckpointPolicy:

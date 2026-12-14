@@ -181,18 +181,16 @@ DEFAULTS = {
         # 到检查点仍为红/黄灯或广播无效则停车；绿灯确认通过后恢复原速度。
         "traffic_checkpoint": {
             "enabled": True,
-            "approach_distance": .40,
+            "approach_distance": .20,
             "stop_distance": .10,
-            "red_speed": .04,
+            "red_speed": .05,
             "settle_seconds": .3,
             "signal_timeout": 1.2,
         },
-        # 导航避障：车端按"沿路径的前向走廊"判净空并停车等待，电脑端优先
-        # 从当前位置重规划绕行、无替代道路时才等。距离都以 base_footprint
-        # 为起点沿路径计；half_width 只覆盖行车中线窄带（走道两侧墙不算障碍）。
-        "avoid_enabled": True,
-        "avoid_stop_distance": .25,
-        "avoid_slow_distance": .45,
+        # 旧版通用前向走廊保护已移除。以下字段仅为旧配置兼容保留。
+        "avoid_enabled": False,
+        "avoid_stop_distance": .30,
+        "avoid_slow_distance": .40,
         "avoid_clear_distance": .32,
         "avoid_half_width": .06,
         "avoid_lookahead": .55,
@@ -203,6 +201,21 @@ DEFAULTS = {
         "avoid_give_up_seconds": 0.,
         # 新路线首段与当前车头最大夹角，超过就是"要求掉头"，直接判无路
         "avoid_max_turn_degrees": 75.,
+        # 红色锥桶触发的视觉+雷达联合避障；雷达只取正前方 30°。
+        "joint_avoid": {
+            "enabled": True,
+            "cone_frames": 3,
+            "cone_hold": 1.5,
+            "radar_distance": .35,
+            "slow_distance": .48,
+            "radar_confirm": .20,
+            "cooldown": 3.,
+            "linear_speed": .06,
+            "angular_speed": .35,
+            "model": "models/vision/red_cone_yolov8n_320_int8_openvino_model",
+            "confidence": .25,
+            "imgsz": 320,
+        },
         # 启动配置：固定加载这套工程；连接/启动定位由「启用导航」手动触发，
         # 进入本页不再自动执行（自动 arm 已移除）。
         # 工程自带地图与路网（SandboxNavigation.install 会一并装入），
@@ -349,12 +362,7 @@ def sandbox_footprint(cfg, padding=.01):
 
 
 def avoid_settings(cfg):
-    """导航避障参数：车端净空阈值 + 电脑端处置时限。
-
-    越界的数值直接退回默认值，不让一处手改配置把整次导航拦在启动前；
-    真正生效前的合法性由车端 ForwardGuard 与电脑端 AvoidanceSettings 再校验。
-    """
-    from carapp.core.sandbox_runtime import AVOID_DEFAULTS, ForwardGuard
+    """Compatibility settings for the removed generic forward guard."""
     navigation = (cfg or {}).get("navigation") or {}
     def number(key, fallback):
         try:
@@ -362,9 +370,9 @@ def avoid_settings(cfg):
         except (TypeError, ValueError):
             return fallback
         return value if math.isfinite(value) else fallback
-    settings = dict(enabled=bool(navigation.get("avoid_enabled", True)),
-                    stop_distance=number("avoid_stop_distance", .25),
-                    slow_distance=number("avoid_slow_distance", .45),
+    return dict(enabled=False,
+                    stop_distance=number("avoid_stop_distance", .30),
+                    slow_distance=number("avoid_slow_distance", .40),
                     clear_distance=number("avoid_clear_distance", .32),
                     half_width=number("avoid_half_width", .06),
                     lookahead=number("avoid_lookahead", .55),
@@ -372,10 +380,32 @@ def avoid_settings(cfg):
                     wait_seconds=number("avoid_wait_seconds", 10.),
                     give_up_seconds=number("avoid_give_up_seconds", 0.),
                     max_turn=math.radians(number("avoid_max_turn_degrees", 75.)))
+
+
+def joint_avoid_settings(cfg):
+    """Validated settings for red-cone-gated radar avoidance."""
+    from carapp.core.joint_avoidance import JointAvoidSettings
+    navigation = (cfg or {}).get("navigation") or {}
+    raw = dict(navigation.get("joint_avoid") or {})
+    defaults = JointAvoidSettings()
+    def value(key):
+        return raw.get(key, getattr(defaults, key))
     try:
-        ForwardGuard(**{name: settings.get(name, default) for name, default in AVOID_DEFAULTS.items()})
-    except ValueError:
-        settings.update(AVOID_DEFAULTS)
+        settings = JointAvoidSettings(
+            enabled=bool(value("enabled")),
+            cone_frames=int(value("cone_frames")),
+            cone_hold=float(value("cone_hold")),
+            radar_distance=float(value("radar_distance")),
+            slow_distance=float(value("slow_distance")),
+            radar_confirm=float(value("radar_confirm")),
+            cooldown=float(value("cooldown")),
+            linear_speed=float(value("linear_speed")),
+            angular_speed=float(value("angular_speed")),
+            model=str(value("model") or ""),
+            confidence=float(value("confidence")),
+            imgsz=int(value("imgsz")))
+    except (TypeError, ValueError, OverflowError):
+        settings = defaults
     return settings
 
 

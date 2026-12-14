@@ -4,13 +4,14 @@ import threading
 
 
 FORWARD_HALF_ANGLE = 30.
+JOINT_FORWARD_HALF_ANGLE = 15.
 SIDE_REAR_ANGLE = 120.
 SIDE_STOP_DISTANCE = .15
 
 
 def sector_distances(ranges, angle_min, angle_increment):
     """Return nearest front/left/right ranges and ignore everything behind."""
-    front = left = right = None
+    front = joint_front = left = right = None
     start = float(angle_min)
     increment = float(angle_increment)
     for index, value in enumerate(ranges):
@@ -21,6 +22,8 @@ def sector_distances(ranges, angle_min, angle_increment):
         angle = math.atan2(math.sin(start + index * increment),
                            math.cos(start + index * increment))
         degrees = math.degrees(angle)
+        if abs(degrees) <= JOINT_FORWARD_HALF_ANGLE:
+            joint_front = value if joint_front is None else min(joint_front, value)
         if abs(degrees) <= FORWARD_HALF_ANGLE:
             front = value if front is None else min(front, value)
         elif FORWARD_HALF_ANGLE < degrees <= SIDE_REAR_ANGLE:
@@ -28,7 +31,7 @@ def sector_distances(ranges, angle_min, angle_increment):
         elif -SIDE_REAR_ANGLE <= degrees < -FORWARD_HALF_ANGLE:
             right = value if right is None else min(right, value)
     return dict(front_distance=front, left_side_distance=left,
-                right_side_distance=right)
+                right_side_distance=right, joint_front_distance=joint_front)
 
 
 class LaserMonitor:
@@ -43,7 +46,8 @@ class LaserMonitor:
             self.stamp = None
             self.sequence = 0
             self.view = dict(received_at=0.,sequence=0,ranges=(),left=None,right=None,nearest=None,
-                             front_distance=None,left_side_distance=None,right_side_distance=None,
+                             front_distance=None,joint_front_distance=None,
+                             left_side_distance=None,right_side_distance=None,
                              error="等待 /scan_raw 雷达数据")
 
     def update(self, msg, received_at):
@@ -75,7 +79,8 @@ class LaserMonitor:
                         **sectors)
         except (KeyError,ValueError,TypeError,OverflowError) as exc:
             view = dict(received_at=received_at,ranges=(),left=None,right=None,nearest=None,
-                        front_distance=None,left_side_distance=None,right_side_distance=None,
+                        front_distance=None,joint_front_distance=None,
+                        left_side_distance=None,right_side_distance=None,
                         error="无效雷达数据："+str(exc))
         with self.lock:
             if stamp is not None and stamp==self.stamp:

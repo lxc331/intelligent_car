@@ -1,12 +1,7 @@
-"""Reroute-first obstacle handling for the sandbox road network.
+"""Legacy obstacle policy retained only for configuration compatibility.
 
-The car stops itself and keeps the goal alive (see ForwardGuard on the car), so
-this module only decides *what the driver should do next*: reroute from where
-the car stands, or wait for the road to clear. Waiting must never cancel the
-retained goal — that would leave the car unable to continue once the obstacle
-is gone, which is exactly what the operator expects to happen automatically.
-It is deliberately free of ROS, Tk and timers so the whole decision table can be
-tested offline.
+The generic forward corridor guard has been removed. Sandbox obstacle handling
+is owned by the vision+radar joint-avoidance sequence.
 """
 from dataclasses import dataclass
 import math

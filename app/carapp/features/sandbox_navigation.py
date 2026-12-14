@@ -94,6 +94,14 @@ class SandboxNavigation:
         self._goal_seen=False
         self._resend_count=0;self._resend_told=False;self._load_pending=False
 
+    def joint_avoid_started(self):
+        """Joint avoidance owns the chassis; do not interpret it as blockage."""
+        self.policy.reset()
+        self._goal_seen = True
+        self._running = True
+        self._resend_count = 0
+        self._resend_told = False
+
     def invalidate_plan(self):
         """丢弃上一轮路线规划：正在算的结果迟到后不得再贴回地图。
 
@@ -153,6 +161,9 @@ class SandboxNavigation:
             # 本次巡航结束：撤掉沿途色块检测与任何占位。
             end=getattr(f,'end_cruise',None)
             if callable(end):end()
+            return
+        if phase in ('joint_stopping','joint_avoid','joint_resuming'):
+            self.joint_avoid_started()
             return
         checkpoint_getter=getattr(f,'traffic_checkpoint_state',None)
         checkpoint=checkpoint_getter() if callable(checkpoint_getter) else {}

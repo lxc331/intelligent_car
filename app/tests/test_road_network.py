@@ -173,6 +173,28 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(network.node(0).to)
 
 
+class ActiveSandboxDirectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.path = (Path(__file__).resolve().parents[1] / "savedMap"
+                    / "sandbox_track_20261102" / "road_network.yaml")
+        if not cls.path.is_file():
+            raise unittest.SkipTest("缺少当前沙盘路网")
+        cls.network = load_road_network(cls.path)
+
+    def test_direction_table_is_stored_as_one_way_edges(self):
+        edges = {(source, target) for source, target, _metres in self.network.edges()}
+        self.assertEqual(len(edges), 76)
+        for edge in ((1, 123), (94, 1), (171, 297), (297, 170),
+                     (290, 175), (295, 213), (296, 175)):
+            self.assertIn(edge, edges)
+        for reverse in ((123, 1), (1, 94), (297, 171), (170, 297),
+                        (175, 290), (213, 295), (175, 296)):
+            self.assertNotIn(reverse, edges)
+        self.assertEqual(self.network.node(1).to, (123,))
+        self.assertEqual(self.network.node(297).to, (170,))
+
+
 class PlanTests(unittest.TestCase):
     def network(self):
         # 0-1-3 是 10 m + 10 m，0-2-3 是 1 m + 1 m：最少跳数会选错，Dijkstra 应选 0-2-3
@@ -319,7 +341,8 @@ class RoundTripTests(unittest.TestCase):
         self.assertIsNone(find_road_network(self.directory / "map.yaml"))
         network_file = self.directory / "road_network.yaml"
         network_file.write_text("waypoints:\n- id: 0\n  pose: [0, 0]\n", encoding="utf-8")
-        self.assertEqual(find_road_network(self.directory / "map.yaml"), network_file)
+        self.assertEqual(find_road_network(self.directory / "map.yaml").resolve(),
+                         network_file.resolve())
 
 
 class MapConsistencyTests(unittest.TestCase):

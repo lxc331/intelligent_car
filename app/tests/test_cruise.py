@@ -73,6 +73,16 @@ class LaserTests(unittest.TestCase):
         self.assertAlmostEqual(result['left_side_distance'],.21)
         self.assertAlmostEqual(result['right_side_distance'],.32)
 
+    def test_joint_avoidance_uses_only_the_center_30_degree_sector(self):
+        message=scan_message()
+        increment=message['angle_increment']
+        message['ranges'][round(math.radians(20.)/increment)]=.20
+        message['ranges'][round(math.radians(5.)/increment)]=.50
+        monitor=LaserMonitor();monitor.update(message,20.)
+        result=monitor.snapshot()
+        self.assertAlmostEqual(result['front_distance'],.20)
+        self.assertAlmostEqual(result['joint_front_distance'],.50)
+
 
 class PolicyTests(unittest.TestCase):
     def test_single_distance_and_vendor_parameter_ranges(self):

@@ -15,6 +15,15 @@ import time
 import uuid
 
 
+PATH_DEVIATION_LIMIT = .10
+PATH_DEVIATION_HARD_LIMIT = .16
+PATH_DEVIATION_HOLD_SECONDS = .45
+OWNER_IDLE_GOAL_STATES = frozenset((
+    'idle', 'succeeded', 'canceled', 'aborted', 'failed',
+    'rejected', 'stopped', 'error', 'blocked',
+))
+
+
 def atomic(path, value):
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     with temporary.open('x') as stream:
@@ -49,9 +58,9 @@ def start_pose(values):
 
 
 try:
-    from road_runtime import RoadRuntime, ForwardGuard, AVOID_DEFAULTS
+    from road_runtime import RoadRuntime
 except ModuleNotFoundError:
-    from carapp.core.sandbox_runtime import RoadRuntime, ForwardGuard, AVOID_DEFAULTS
+    from carapp.core.sandbox_runtime import RoadRuntime
 
 
 class NavigationRuntime(RoadRuntime):
@@ -112,13 +121,18 @@ class NavigationRuntime(RoadRuntime):
         self._traffic_paused = False
         self._pause_source = ''
         self._resume_target = None
-        self._scan_data = None
-        self._scan_points_at = 0.
-        requested = dict(AVOID_DEFAULTS)
-        requested.update({name: value for name, value in (avoid or {}).items() if name in requested})
-        self.avoid_enabled = bool((avoid or {}).get('enabled', True))
-        self._guard = ForwardGuard(**requested) if self.avoid_enabled else None
+        self._explicitly_stopped = False
+        self._deviation_since = 0.
+        # Compatible with older desktop clients, but the generic corridor
+        # guard is removed; joint vision+radar avoidance owns obstacle maneuvers.
         self._avoid_view = dict(blocked=False, distance=None, since=0.)
+        self._joint = None
+        self._joint_request = None
+        self._joint_cancel_done = True
+        self._joint_start_at = 0.
+        self._joint_pose_wait_at = 0.
+        self._joint_view = dict(done=False, failed="", phase="idle", index=-1,
+                                count=7, step="", command=None, progress=0.)
         self._navigation_accept_pending = False
         self.detail = '导航服务启动中；请标记小车初始位置与朝向'
         self.pending = {}
@@ -175,8 +189,6 @@ class NavigationRuntime(RoadRuntime):
     def _scan(self, message):
         self.scan_at = time.monotonic()
         self.laser_frame = message.header.frame_id.lstrip('/')
-        self._scan_data = (message.ranges, float(message.angle_min), float(message.angle_increment),
-                           float(message.range_min), float(message.range_max))
 
     def _odom(self, message):
         self.odom_at = time.monotonic()
@@ -304,71 +316,162 @@ class NavigationRuntime(RoadRuntime):
         suffix = "（%s）" % "、".join(reasons) if reasons else ""
         return "控制租约、定位或传感器失效%s，导航已停止；需重新点击开始" % suffix
 
-    def _corridor_distance(self):
-        """Return ``(measured, distance)`` for the corridor in front of the car.
+    def _pause_for_recovery(self, now):
+        """Keep a leased goal while a transient health or heartbeat fault clears.
 
-        ``measured`` is False when the scan, pose, TF or path is not available:
-        an unmeasurable corridor must never be reported as clear, otherwise the
-        stop latch would release on a dropped TF lookup.
+        Safety still wins: the relay is zeroed and Nav2 is cancelled.  Unlike an
+        explicit stop, the goal target, remaining path and epoch stay retained so
+        a fresh heartbeat for the same unrevoked epoch can resume them.
         """
-        try:
-            from path_rules import corridor_obstacle, project_polyline
-        except ImportError:
-            from carapp.core.navigation_path import corridor_obstacle, project_polyline
-        guard = getattr(self, '_guard', None)
-        data, path = getattr(self, '_scan_data', None), self.path
-        if not guard or not data or len(path) < 2 or not self.laser_frame:
-            return False, None
-        pose = self._pose()
-        if not pose:
-            return False, None
-        try:
-            transform = self.tf.lookup_transform('map', self.laser_frame, self.rclpy.time.Time())
-        except Exception:
-            return False, None
-        translation, rotation = transform.transform.translation, transform.transform.rotation
-        yaw = yaw_of(rotation)
-        c, s = math.cos(yaw), math.sin(yaw)
-        ranges, angle_min, increment, range_min, range_max = data
-        points = []
-        try:
-            for index, value in enumerate(ranges):
-                if isinstance(value, bool) or not isinstance(value, float):
-                    continue
-                if not math.isfinite(value) or not range_min <= value <= range_max:
-                    continue
-                angle = angle_min + index * increment
-                px, py = value * math.cos(angle), value * math.sin(angle)
-                points.append((translation.x + c * px - s * py, translation.y + s * px + c * py))
-        except (TypeError, ValueError):
-            return False, None
-        start_s, _ = project_polyline(path, pose[0], pose[1])
-        distance, _ = corridor_obstacle(points, path, start_s,
-                                        half_width=guard.half_width, lookahead=guard.lookahead)
-        return True, distance
+        reasons = self._drive_blockers(now)
+        terminal = {
+            'goal_epoch', 'lease_disallow', 'lease_epoch', 'launch',
+        }
+        if any(reason in terminal for reason in reasons) or not self.goal_handle:
+            return False
+        suffix = "（%s）" % "、".join(reasons) if reasons else ""
+        self._pause_motion(
+            "控制租约、定位或传感器暂时失效%s，已停车；恢复后沿剩余路线继续" % suffix,
+            'recovery')
+        return True
 
-    def _drive_avoidance(self, now):
-        """Latch the corridor verdict and pause/resume the retained goal."""
-        guard = getattr(self, '_guard', None)
-        if not guard:
+    def _road_check_failed(self, request, error):
+        text = str(error)
+        same_epoch = int(self.lease.get('epoch', -1)) == self.goal_epoch
+        recoverable_resume_errors = (
+            '路径验证期间控制许可失效',
+            '验证期间位置变化，请重新规划',
+        )
+        if (request.get('internal_resume')
+                and text in recoverable_resume_errors
+                and self.goal_epoch > self.revoked_epoch
+                and self.lease.get('allow') and same_epoch):
+            self._pause_motion(
+                '联合避障接回路线时定位或控制许可暂时变化，已停车；恢复后从最新位置继续',
+                'recovery')
             return
-        if self.goal_state not in ('navigating', 'paused'):
-            guard.reset()
-            self._avoid_view = dict(blocked=False, distance=None, since=0.)
+        super()._road_check_failed(request, error)
+
+    def _start_joint_avoid(self, request):
+        if self._joint is not None:
+            raise RuntimeError('联合避障已经在执行')
+        retained_path = list(self._resume_path or self.path or ())
+        retained_target = self._resume_target or (retained_path[-1] if retained_path else None)
+        if self._explicitly_stopped or not retained_path or retained_target is None:
+            raise RuntimeError('当前没有可恢复的剩余路线')
+        if self.goal_state not in ('accepted', 'navigating', 'paused',
+                                   'checking_blockage', 'canceling', 'canceled'):
+            raise RuntimeError('当前导航状态不能启动联合避障：' + str(self.goal_state))
+        self._resume_path = retained_path
+        self._resume_target = retained_target
+        values = request.get('values') or {}
+        try:
+            from joint_avoidance import JointAvoidSequence, JointAvoidSettings
+        except ImportError:
+            from carapp.core.joint_avoidance import JointAvoidSequence, JointAvoidSettings
+        settings = JointAvoidSettings(
+            linear_speed=float(values.get('speed', .06)),
+            angular_speed=float(values.get('angular_speed', .35)))
+        now = time.monotonic()
+        self._joint = JointAvoidSequence(settings)
+        self._joint_request = request
+        self._joint_cancel_done = self.goal_handle is None
+        self._joint_start_at = now + .35
+        self._joint_pose_wait_at = 0.
+        self._joint_view = self._joint.snapshot()
+        self.goal_epoch = int(request.get('epoch', self.goal_epoch))
+        self.goal_state = 'joint_stopping'
+        self._traffic_paused = False
+        self._pause_source = 'joint_avoid'
+        self.command = None
+        self._zero()
+        self.detail = '视觉+雷达联合避障：停车并取消当前 Nav2 目标'
+        if self.goal_handle and self.cancel_future is None:
+            try:
+                self.cancel_future = self.goal_handle.cancel_goal_async()
+            except Exception:
+                self._joint_cancel_done = True
+        self._reply(request, dict(running=True, accepted=True,
+                                  goal_state='joint_stopping', motion_active=True))
+
+    def _step_joint_avoid(self, now):
+        joint = getattr(self, '_joint', None)
+        if joint is None:
             return
-        if now - self.scan_at >= .7 or not self.path:
-            guard.reset()
-            self._avoid_view = dict(blocked=False, distance=None, since=0.)
+        if self.goal_state == 'joint_stopping':
+            self._zero()
+            if not self._joint_cancel_done or now < self._joint_start_at:
+                return
+            pose = self._pose()
+            if pose is None:
+                self._joint_view = dict(joint.snapshot(), failed='避障开始时定位不可用')
+                self._revoke('联合避障失败：定位不可用')
+                return
+            self._joint_view = joint.begin(pose, now)
+            self.goal_state = 'joint_avoid'
+        if self.goal_state != 'joint_avoid':
             return
-        measured, distance = self._corridor_distance()
-        if not measured:
+        if int(self.lease.get('epoch', -1)) > self.goal_epoch:
+            self._revoke('联合避障被新的控制操作取消')
             return
-        guard.update(distance, now)
-        self._avoid_view = guard.view()
-        if guard.blocked and self.goal_state == 'navigating':
-            self._pause_motion('前方 %.2f 米有障碍，已停车等待让行' % (guard.distance or 0.), 'obstacle')
-        elif not guard.blocked and self.goal_state == 'paused' and getattr(self, '_pause_source', '') == 'obstacle':
-            self._resume_motion(now)
+        if not self.lease.get('allow') or now > self.lease.get('expires', 0.):
+            self._zero()
+            self.detail = '联合避障暂停：等待控制租约恢复'
+            return
+        if self._traffic_holds():
+            joint.extend_deadline(now)
+            self._zero()
+            self.detail = '联合避障暂停：等待红绿灯或其他交通联锁放行'
+            return
+        pose = self._pose()
+        if pose is None:
+            self._zero()
+            if not self._joint_pose_wait_at:
+                self._joint_pose_wait_at = now
+            joint.extend_deadline(now)
+            self.detail = '联合避障暂停：等待定位数据恢复'
+            if now - self._joint_pose_wait_at > 5.:
+                self._revoke('联合避障失败：定位数据中断超过 5 秒')
+            return
+        self._joint_pose_wait_at = 0.
+        self._joint_view = joint.update(pose, now)
+        view = self._joint_view
+        if view.get('failed'):
+            self._zero()
+            self._revoke('联合避障失败：' + str(view['failed']))
+            return
+        command = view.get('command') or (0., 0., 0.)
+        from geometry_msgs.msg import Twist
+        message = Twist()
+        message.linear.x, message.linear.y, message.angular.z = command
+        self.base.publish(message)
+        self.last_sent = any(command)
+        self.detail = '视觉+雷达联合避障 %d/%d：%s' % (
+            int(view.get('index', 0)) + 1, int(view.get('count', 7)),
+            view.get('step') or '准备')
+        if view.get('done'):
+            self._zero()
+            self._joint = None
+            self.goal_state = 'joint_resuming'
+            self._resume_after_joint_avoid(now)
+
+    def _resume_after_joint_avoid(self, now):
+        pose = self._pose()
+        path = list(self._resume_path or self.path)
+        target = self._resume_target
+        if pose is None or not path or target is None:
+            self._revoke('联合避障完成，但当前定位或剩余路线不可用')
+            return
+        index = min(range(len(path)), key=lambda i: math.dist(pose[:2], path[i][:2]))
+        remaining = path[index:]
+        while len(remaining) > 1 and not self._ahead(pose, remaining[0]):
+            remaining.pop(0)
+        self.goal_state = 'joint_resuming'
+        self.detail = '联合避障完成，正在从当前位置接回剩余路线'
+        self._check_road(dict(
+            epoch=self.goal_epoch, internal_resume=True,
+            request_id=uuid.uuid4().hex, pass_cost=254,
+            verify_path=False), [pose] + remaining)
 
     def _write_state(self):
         pose = self._pose()
@@ -378,15 +481,18 @@ class NavigationRuntime(RoadRuntime):
                ready=ready, localized=self._localized(), pose=pose, goal_state=self.goal_state,
                ready_reasons=self._ready_reasons(),
                motion_stopped=not (self.goal_handle or self.last_sent or
-                                   self.goal_state in ('accepted','navigating','canceling','paused')),
-               motion_active=self.goal_state in ('accepted','navigating','canceling','paused'),
+                                   self.goal_state in ('accepted','navigating','canceling','paused',
+                                                       'joint_stopping','joint_avoid','joint_resuming')),
+               motion_active=self.goal_state in ('accepted','navigating','canceling','paused',
+                                                 'joint_stopping','joint_avoid','joint_resuming'),
                path=self.path, distance_remaining=self.distance_remaining,
-               avoid=dict(enabled=bool(getattr(self, '_guard', None)),
+               avoid=dict(enabled=False,
                           **getattr(self, '_avoid_view', dict(blocked=False, distance=None, since=0.))),
+               joint_avoid=dict(self._joint_view),
                route_id=getattr(self,'route_id',None),blocked_at=getattr(self,'blocked_at',None),
                detail=self.detail, temporary_paths=[str(self.root / name) for name in
                  ('owner.json','lease.json','intent.lock','runtime.py','config_builder.py',
-                  'navigation.launch.py','map.yaml','map.pgm','nav2.yaml','state.json',
+                  'navigation.launch.py','joint_avoidance.py','map.yaml','map.pgm','nav2.yaml','state.json',
                   'supervisor.log','nav2.log')]))
 
     def _zero(self):
@@ -395,7 +501,9 @@ class NavigationRuntime(RoadRuntime):
         self.last_sent = False
 
     def _revoke(self, reason='导航已取消'):
-        active = self.goal_state in ('accepted','navigating','planning','paused','checking_blockage','canceling')
+        active = self.goal_state in ('accepted','navigating','planning','paused',
+                                     'checking_blockage','canceling',
+                                     'joint_stopping','joint_avoid','joint_resuming')
         if active and reason:
             # Keep the real cause: Nav2 reports the cancel itself as a plain
             # cancelled goal, which would otherwise hide a lease/health failure.
@@ -404,6 +512,12 @@ class NavigationRuntime(RoadRuntime):
         self._resume_target = None
         self._traffic_paused = False
         self._pause_source = ''
+        self._joint = None
+        self._joint_request = None
+        self._joint_cancel_done = True
+        self._joint_pose_wait_at = 0.
+        self._joint_view = dict(done=False, failed="", phase="idle", index=-1,
+                                count=7, step="", command=None, progress=0.)
         self.revoked_epoch = max(self.revoked_epoch, self.goal_epoch)
         if self.goal_handle:
             try:
@@ -411,7 +525,9 @@ class NavigationRuntime(RoadRuntime):
                     self.cancel_future = self.goal_handle.cancel_goal_async()
             except Exception:
                 pass
-        if self.goal_state in ('accepted','navigating','planning','paused','checking_blockage'):
+        if self.goal_state in ('accepted','navigating','planning','paused',
+                               'checking_blockage','joint_stopping',
+                               'joint_avoid','joint_resuming'):
             self.goal_state = 'canceling' if self.goal_handle else 'canceled'
         self.command = None
         if self.last_sent or self.goal_handle:
@@ -429,11 +545,16 @@ class NavigationRuntime(RoadRuntime):
     def _pause_motion(self, reason, source):
         """Stop the relay and suspend Nav2 so its progress timer cannot expire.
 
-        Retain only this goal's target and authorization epoch. Explicit stop,
-        stale lease, failed localization or shutdown clears the retained target.
-        ``source`` keeps the two independent holds apart: a red light and an
-        obstacle may both clear at a different moment.
+        Retain this goal's target and authorization epoch. Explicit stop, a new
+        control epoch or shutdown clears the retained target. A heartbeat
+        timeout, failed localization or missing sensor is recoverable.
+        ``source`` identifies the current hold.
         """
+        if self.goal_state == 'paused' and getattr(self, '_pause_source', '') == source:
+            self.command = None
+            self._zero()
+            self.detail = reason
+            return
         self._traffic_paused = True
         self._pause_source = source
         self.goal_state = 'paused'
@@ -452,8 +573,18 @@ class NavigationRuntime(RoadRuntime):
     def _resume_motion(self, now):
         if not getattr(self, '_traffic_paused', False):
             return
-        if getattr(self, 'quitting', False) or not self._lease_grants_goal(now):
+        if getattr(self, 'quitting', False) or self.goal_epoch <= self.revoked_epoch:
             self._revoke('等待期间' + self._drive_failure_detail(now))
+            return
+        lease_epoch = int(self.lease.get('epoch', -1))
+        if lease_epoch > self.goal_epoch or not self.lease.get('allow'):
+            self._revoke('等待期间' + self._drive_failure_detail(now))
+            return
+        if not self._lease_grants_goal(now):
+            # The car is already stopped. Keep the route while a weak link
+            # renews the same, still-authorized epoch; no expired grant is used.
+            self._zero()
+            self.detail = '导航保持暂停：控制租约暂不可用，恢复后沿剩余路线自动继续'
             return
         if not self._ready():
             # The car is already safely paused. A transient scan/pose/odom gap
@@ -463,9 +594,6 @@ class NavigationRuntime(RoadRuntime):
             self.detail = '导航保持暂停：定位或传感器暂不可用，恢复后自动继续'
             return
         if self._traffic_holds():
-            return
-        guard = getattr(self, '_guard', None)
-        if getattr(self, '_pause_source', '') == 'obstacle' and guard and guard.blocked:
             return
         if self.goal_handle or getattr(self, '_navigation_accept_pending', False):
             return
@@ -499,15 +627,60 @@ class NavigationRuntime(RoadRuntime):
         angle = math.atan2(math.sin(math.atan2(dy, dx)-pose[2]), math.cos(math.atan2(dy, dx)-pose[2]))
         return abs(angle) <= math.pi/2
 
+    def _path_deviation(self):
+        """Return the current lateral distance from the submitted route."""
+        pose = self._pose()
+        path = getattr(self, 'path', ())
+        if not pose or len(path) < 2:
+            return None
+        try:
+            from path_rules import project_polyline
+        except ImportError:
+            from carapp.core.navigation_path import project_polyline
+        try:
+            _arc_length, gap = project_polyline(path, pose[0], pose[1])
+        except Exception:
+            return None
+        return float(gap) if math.isfinite(float(gap)) else None
+
+    def _hold_if_off_path(self, now):
+        """Pause and reattach to the retained route after sustained deviation."""
+        gap = self._path_deviation()
+        if gap is None or gap <= PATH_DEVIATION_LIMIT:
+            self._deviation_since = 0.
+            return False
+        if not self._deviation_since:
+            self._deviation_since = now
+        if (gap < PATH_DEVIATION_HARD_LIMIT
+                and now - self._deviation_since < PATH_DEVIATION_HOLD_SECONDS):
+            return False
+        self._deviation_since = 0.
+        self._pause_motion(
+            "车辆偏离既定路线 %.2f m，已停车并准备从当前位置重新接入剩余路线" % gap,
+            'deviation')
+        return True
+
     def _resume_after_traffic(self, now):
         self._resume_motion(now)
 
     def _drive(self):
         from geometry_msgs.msg import Twist
         now = time.monotonic()
+        if self.goal_state in ('joint_stopping', 'joint_avoid', 'joint_resuming'):
+            return
+        if self.goal_state == 'navigating' and self._hold_if_off_path(now):
+            return
         if self.goal_state in ('accepted','navigating','paused') and self._traffic_holds():
             if not self._lease_grants_goal(now):
-                self._revoke(self._drive_failure_detail(now))
+                if (self.goal_epoch <= self.revoked_epoch
+                        or int(self.lease.get('epoch', -1)) > self.goal_epoch
+                        or not self.lease.get('allow')):
+                    self._revoke(self._drive_failure_detail(now))
+                elif self.goal_state == 'navigating':
+                    self._pause_for_recovery(now)
+                else:
+                    self._zero()
+                    self.detail = '红绿灯等待中：控制租约暂不可用，恢复后自动继续'
             elif self._ready():
                 self._pause_for_traffic()
             else:
@@ -522,7 +695,8 @@ class NavigationRuntime(RoadRuntime):
                    int(self.lease.get('epoch',-1)) == self.goal_epoch and
                    now <= self.lease.get('expires',0.) and self._ready())
         if self.goal_state == 'navigating' and not allowed:
-            self._revoke(self._drive_failure_detail(now))
+            if not self._pause_for_recovery(now):
+                self._revoke(self._drive_failure_detail(now))
         if allowed and self.command is not None and now - self.command_at < .35:
             command = self.command
             limit = self.lease.get('traffic_speed_limit') if self.lease.get('traffic_enabled') else None
@@ -537,13 +711,6 @@ class NavigationRuntime(RoadRuntime):
                 speed = math.hypot(command[0], command[1])
                 ratio = min(1., limit / speed) if speed else 1.
                 command = tuple(value * ratio for value in command)
-            guard = getattr(self, '_guard', None)
-            if guard:
-                # Approach ramp: never arrive at the stop distance at full speed,
-                # and never rotate in place while the corridor is blocked.
-                scale = guard.speed_scale
-                if scale < 1.:
-                    command = tuple(value * scale for value in command)
             message = Twist()
             message.linear.x, message.linear.y, message.angular.z = command
             self.base.publish(message)
@@ -563,22 +730,21 @@ class NavigationRuntime(RoadRuntime):
             self._revoke('导航控制租约无效')
         if self.goal_state in ('accepted','navigating','paused') and (
                 int(self.lease.get('epoch',-1)) > self.goal_epoch or
-                not self.lease.get('allow') or now > self.lease.get('expires',0.)):
+                not self.lease.get('allow')):
             if int(self.lease.get('epoch',-1)) > self.goal_epoch:
                 reason='控制租约已被新的操作取代，导航已停止；请重新点击开始导航'
-            elif not self.lease.get('allow'):
-                reason='控制许可已撤销（如点了停止或切换到别的功能），导航已停止'
             else:
-                gap=now-self.lease.get('at',now)
-                reason=('控制心跳中断约 %.1f 秒，车端按安全策略停车并作废本次导航；请重新点击开始导航'
-                        % max(0.,gap))
+                reason='控制许可已撤销（如点了停止或切换到别的功能），导航已停止'
             self._revoke(reason)
-        if now - self.lease.get('at',0.) > 90.:
+        elif (self.goal_state in ('accepted','navigating')
+              and now > self.lease.get('expires',0.)):
+            self._pause_for_recovery(now)
+        if self._owner_idle_expired(now):
             self.quitting = True
         if self.launch and self.launch.poll() is not None:
             self._revoke('Nav2 进程已退出')
             self.quitting = True
-        self._drive_avoidance(now)
+        self._step_joint_avoid(now)
         self._resume_after_traffic(now)
         self._flush_pending_initial(now)
         for path in sorted(self.root.glob('*.request.json'))[:8]:
@@ -600,6 +766,11 @@ class NavigationRuntime(RoadRuntime):
         if self.launch_log and self.launch_log.tell() > 2097152:
             self.launch_log.seek(0)
             self.launch_log.truncate()
+
+    def _owner_idle_expired(self, now):
+        """Retire only an owner that has no recoverable navigation goal."""
+        return (now - self.lease.get('at', 0.) > 90.
+                and self.goal_state in OWNER_IDLE_GOAL_STATES)
 
     def _reply(self, request, result=None, error=None):
         if request.get('internal_resume'):
@@ -650,6 +821,7 @@ class NavigationRuntime(RoadRuntime):
         values = request.get('values', {})
         epoch = int(request['epoch'])
         if operation == 'cancel':
+            self._explicitly_stopped = True
             self._revoke()
             # Relay is disabled immediately; the future result confirms Nav2's
             # cancellation separately. Until then goal_state remains canceling.
@@ -684,6 +856,9 @@ class NavigationRuntime(RoadRuntime):
             payload=json.loads(raw)
             if payload['project_id']!=json.loads((self.root/'project.json').read_text())['id']:raise ValueError('路径与工程不匹配')
             self._check_road(dict(request,pass_cost=payload.get('pass_cost',253)),payload['points']);return
+        if operation == 'joint_avoid':
+            self._start_joint_avoid(request)
+            return
         target = tuple(float(values[name]) for name in ('x','y','yaw'))
         if not all(math.isfinite(value) for value in target):
             raise ValueError('目标坐标必须是有限数值')
@@ -757,6 +932,7 @@ class NavigationRuntime(RoadRuntime):
     def _navigate(self, request, target, path=None):
         from nav2_msgs.action import NavigateToPose
         if path:
+            self._explicitly_stopped = False
             from nav2_msgs.action import FollowPath
             from nav_msgs.msg import Path as RosPath
             goal=FollowPath.Goal();goal.path=RosPath();goal.path.header=self._stamped(*path[0]).header
@@ -771,6 +947,7 @@ class NavigationRuntime(RoadRuntime):
         epoch = int(request['epoch'])
         self.goal_epoch = epoch
         self._resume_target = target
+        self._deviation_since = 0.
         if getattr(self, '_pause_source', '') == 'obstacle':
             # A fresh route supersedes an obstacle stop; the guard re-evaluates
             # the new corridor on its next tick and pauses again if it is blocked.
@@ -794,21 +971,33 @@ class NavigationRuntime(RoadRuntime):
                 else:
                     self.revoke_reason = ''
                     self.goal_state = 'navigating'
-                    self.detail = '正在沿已验证道路路径行驶；遇阻停车' if path else '正在导航；动态障碍出现时 Nav2 将重新规划'
+                    self.detail = '正在沿已验证道路路径行驶' if path else '正在导航'
                     if self._traffic_holds() or self._traffic_paused:
                         self._pause_for_traffic()
                     self._reply(request, dict(running=True, accepted=True, goal_state=self.goal_state))
                 def finished(result):
-                    if self.goal_epoch != epoch or self.goal_handle is not handle:
+                    if self.goal_handle is not handle:
+                        return
+                    if (getattr(self, '_joint', None) is not None
+                            and self.goal_state in ('joint_stopping', 'joint_avoid')):
+                        self.goal_handle = None
+                        self.cancel_future = None
+                        self.command = None
+                        self._joint_cancel_done = True
+                        self._zero()
+                        return
+                    if self.goal_epoch != epoch:
                         return
                     try:
                         code = result.result().status
                     except Exception:
                         code = None
-                    if (code == 5 and getattr(self, '_traffic_paused', False) and self._resume_target is not None
-                            and self._lease_grants_goal(time.monotonic())):
-                        # This was our deliberate red-light cancellation, not
-                        # completion of the user's navigation intent.
+                    if (code in (5, 6) and getattr(self, '_traffic_paused', False)
+                            and self._resume_target is not None):
+                        # This was our deliberate pause (traffic, obstacle or
+                        # health), not completion of the user's goal. In
+                        # particular, an expired heartbeat must not turn the
+                        # cancellation acknowledgement into a permanent abort.
                         self.goal_handle = None
                         self.cancel_future = None
                         self.command = None
@@ -819,20 +1008,19 @@ class NavigationRuntime(RoadRuntime):
                         if code is None:
                             raise RuntimeError('导航结果读取失败')
                         self.goal_state = {4:'succeeded',5:'canceled',6:'aborted'}.get(code,'error')
+                        aborted_detail = ('导航失败：' + self.revoke_reason
+                                          if self.revoke_reason else
+                                          '导航失败，请检查通路或定位')
                         self.detail = {'succeeded':'已到达目标点',
                                        'canceled':self.revoke_reason or '导航已取消',
-                                       'aborted':'导航失败，请检查通路或定位'}.get(self.goal_state,'导航异常结束')
+                                       'aborted':aborted_detail}.get(self.goal_state,'导航异常结束')
                     except Exception:
                         self.goal_state, self.detail = 'error', '导航结果读取失败'
-                    # A path goal that Nav2 aborts on its own is usually "the
-                    # road is blocked", not a finished intent: keep the target,
-                    # the remaining path and the motion grant so the corridor
-                    # guard can resume once the way is clear again.
-                    blocked_abort = bool(code == 6 and path and getattr(self, 'avoid_enabled', False))
-                    if not blocked_abort:
-                        self.revoked_epoch = max(self.revoked_epoch,epoch)
-                        self._resume_target = None
-                        self._resume_path = None
+                    if code == 4:
+                        self._explicitly_stopped = True
+                    self.revoked_epoch = max(self.revoked_epoch,epoch)
+                    self._resume_target = None
+                    self._resume_path = None
                     self._traffic_paused = False
                     self._pause_source = ''
                     self.goal_handle = None
@@ -840,8 +1028,6 @@ class NavigationRuntime(RoadRuntime):
                     self.command = None
                     if self.last_sent:
                         self._zero()
-                    if blocked_abort:
-                        self._inspect_blockage(epoch,path)
                 handle.get_result_async().add_done_callback(finished)
             except Exception as exc:
                 self._navigation_accept_pending = False

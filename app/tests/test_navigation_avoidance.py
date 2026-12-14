@@ -4,7 +4,6 @@ import unittest
 
 from carapp.core.navigation_avoidance import AvoidancePolicy, AvoidanceSettings
 from carapp.core.navigation_path import corridor_obstacle, project_polyline
-from carapp.core.sandbox_runtime import ForwardGuard
 
 
 def straight(length=1.0, step=.05):
@@ -41,40 +40,6 @@ class CorridorGeometryTests(unittest.TestCase):
         corner = [(0., 0., 0.), (.2, 0., 0.), (.2, .2, 1.57), (.2, .4, 1.57)]
         self.assertAlmostEqual(corridor_obstacle([(.21, .30)], corner)[0], .50, places=6)
         self.assertAlmostEqual(corridor_obstacle([(.35, .30)], corner, half_width=.06)[0] or 0., 0.)
-
-
-class ForwardGuardTests(unittest.TestCase):
-    def test_block_latches_only_after_the_hold_time_and_releases_with_hysteresis(self):
-        guard = ForwardGuard(hold=.25, release=.5)
-        self.assertFalse(guard.update(.10, 0.))
-        self.assertFalse(guard.update(.10, .20))
-        self.assertTrue(guard.update(.10, .30))
-        self.assertEqual(guard.speed_scale, 0.)
-        # Inside the hysteresis band (stop .25 / clear .32) the stop stays latched.
-        self.assertTrue(guard.update(.30, .60))
-        self.assertTrue(guard.update(.31, 1.10))
-        # Clearance must persist for the release time before the latch drops.
-        self.assertTrue(guard.update(None, 1.20))
-        self.assertTrue(guard.blocked)
-        self.assertFalse(guard.update(None, 1.80))
-        self.assertFalse(guard.blocked)
-
-    def test_speed_ramps_between_stop_and_slow_distance(self):
-        guard = ForwardGuard(stop_distance=.25, slow_distance=.45)
-        guard.update(.45, 0.)
-        self.assertAlmostEqual(guard.speed_scale, 1.)
-        guard.update(.35, .1)
-        self.assertAlmostEqual(guard.speed_scale, .5, places=6)
-        guard.update(.25, .2)
-        self.assertAlmostEqual(guard.speed_scale, 0., places=6)
-
-    def test_invalid_thresholds_are_refused(self):
-        for values in (dict(stop_distance=.05), dict(slow_distance=.26),
-                       dict(clear_distance=.50), dict(half_width=.5),
-                       dict(lookahead=.1), dict(hold=-1.), dict(release=5.),
-                       dict(stop_distance=math.nan)):
-            with self.subTest(values=values), self.assertRaises(ValueError):
-                ForwardGuard(**values)
 
 
 class AvoidancePolicyTests(unittest.TestCase):

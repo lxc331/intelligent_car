@@ -3,6 +3,7 @@ import math
 import tkinter as tk
 
 from carapp.core.navigation_map import valid_target
+from carapp.core.autonomous_planner import PLANNER_KEYS
 from carapp.core.route_chain import dotted_path_on_network
 from carapp.ui import theme
 from carapp.ui.mappanel import MapPanel
@@ -15,10 +16,11 @@ class NavigationMapPanel(MapPanel):
     Setters store display data only; drawing is deferred to visible on_tick.
     """
     def __init__(self, parent, model, on_pose=None, on_draw=None, can_draw=None,
-                 on_point=None):
+                 on_point=None, on_auto_point=None):
         self.on_pose = on_pose
         self.on_draw = on_draw
         self.on_point = on_point
+        self.on_auto_point = on_auto_point
         # 返回 False 时左键不再开始画线（例如「启用导航」还没跑完）。
         self.can_draw = can_draw
         # 左键绑定走 _draw_*（不看 mode）；这里的 mode 只服务仍被底层调用的
@@ -43,6 +45,9 @@ class NavigationMapPanel(MapPanel):
         self._drawing = ()
         # 打点法：单链表的点列（由 NavigationFeature 维护），这里只负责显示。
         self.dots = ()
+        # 自主规划：三条候选线同时保留，selected 只控制线宽和颜色。
+        self.auto_candidates = {}
+        self.auto_selected = None
         super().__init__(parent, model)
         pose_bar = tk.Frame(self, bg=theme.PANEL)
         pose_bar.pack(fill="x", before=self.canvas)
@@ -66,7 +71,7 @@ class NavigationMapPanel(MapPanel):
                 widget.configure(text="浅色：空闲　深色：占用　灰色：未知　左键按住绘制路线　右键拖动平移　滚轮缩放")
 
     def set_mode(self, mode):
-        if mode not in ("draw", "dots", "goal", "start", "initial", "pan", "network"):
+        if mode not in ("draw", "dots", "auto", "goal", "start", "initial", "pan", "network"):
             raise ValueError("地图操作模式无效")
         self.mode = mode
         self._selection = None
@@ -91,6 +96,8 @@ class NavigationMapPanel(MapPanel):
         self.drawn = self.fitted = self.snapped = ()
         self._drawing = ()
         self.dots = ()
+        self.auto_candidates = {}
+        self.auto_selected = None
         self.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
         self.reset_view()
 
@@ -194,7 +201,27 @@ class NavigationMapPanel(MapPanel):
         self.dots = tuple(result)
         self._render_key = None
 
+    def set_auto_candidates(self, candidates, selected=None):
+        """Store autonomous candidates; rendering remains deferred."""
+        normalized = {}
+        for key in PLANNER_KEYS:
+            path = self._xy((candidates or {}).get(key, ()))
+            normalized[key] = path
+        self.auto_candidates = normalized
+        self.auto_selected = selected if selected in normalized and normalized[selected] else None
+        self._render_key = None
+
     def _draw_start(self, event):
+        if self.mode == "auto":
+            if self.can_draw is not None and not self.can_draw():
+                return "break"
+            point = self.canvas_to_world(event.x, event.y) if self._grid else None
+            if point is None:
+                return "break"
+            self._selection_error = ""
+            if self.on_auto_point is not None:
+                self.on_auto_point(point)
+            return "break"
         if self.mode == "dots":
             # 打点法：一次点击选中一个路网节点，不拖动、不抬笔成线。
             if self.can_draw is not None and not self.can_draw():
@@ -224,7 +251,7 @@ class NavigationMapPanel(MapPanel):
         return "break"
 
     def _draw_move(self, event):
-        if self.mode == "dots":
+        if self.mode in ("dots", "auto"):
             return "break"
         if self.mode != "draw":
             return self._select_move(event)
@@ -237,7 +264,7 @@ class NavigationMapPanel(MapPanel):
         return "break"
 
     def _draw_finish(self, event):
-        if self.mode == "dots":
+        if self.mode in ("dots", "auto"):
             return "break"
         if self.mode != "draw":
             return self._select_finish(event)
@@ -315,13 +342,15 @@ class NavigationMapPanel(MapPanel):
         self.drawn = self.fitted = self.snapped = ()
         self._drawing = ()
         self.plan = ()
+        self.auto_candidates = {}
+        self.auto_selected = None
         self.route = ()
         self.goal = self.start = self.initial = None
         self._start_id = None
         self._selection = None
         self._selection_error = ""
         self._render_key = None
-        for tag in ("nav_drawn", "nav_fitted", "nav_snapped", "nav_path",
+        for tag in ("nav_drawn", "nav_fitted", "nav_snapped", "nav_auto", "nav_path",
                     "nav_goal", "nav_start", "nav_initial", "nav_draw",
                     "nav_select", "nav_route", "nav_network", "nav_dots"):
             self.canvas.delete(tag)
@@ -400,7 +429,7 @@ class NavigationMapPanel(MapPanel):
         super()._draw(visible)
         self.canvas.delete("nav_path", "nav_goal", "nav_initial", "nav_select",
                            "nav_network", "nav_route", "nav_start", "nav_drawn",
-                           "nav_fitted", "nav_snapped", "nav_draw", "nav_dots",
+                           "nav_fitted", "nav_snapped", "nav_auto", "nav_draw", "nav_dots",
                            "nav_traffic")
         if not self._grid:
             return
@@ -430,6 +459,19 @@ class NavigationMapPanel(MapPanel):
                                         fill=color, tags="nav_dots")
         # 原始绘制（细灰）→ 曲线拟合（橙）→ 贴路网规划（青色加粗）三层都在；
         # nav_draw 是抬笔前的实时轨迹。
+        auto_colors = {
+            "hybrid": "#45c6d6",
+            "bfs": "#a98bff",
+            "astar": "#5ad1a5",
+        }
+        for key in PLANNER_KEYS:
+            path = self.auto_candidates.get(key, ())
+            if len(path) < 2:
+                continue
+            selected = key == self.auto_selected
+            self._stroke(path, auto_colors[key], 4 if selected else 2,
+                         ("nav_auto", "nav_auto_selected") if selected else "nav_auto",
+                         geometry)
         self._stroke(self.drawn, "#8aa0a6", 2, "nav_drawn", geometry)
         self._stroke(self.fitted, "#f0a52b", 2, "nav_fitted", geometry)
         self._stroke(self.snapped, theme.ACCENT, 3, "nav_snapped", geometry)

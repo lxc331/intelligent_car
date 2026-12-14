@@ -137,7 +137,9 @@ class VisionDetector:
                 raise ImportError(
                     "视觉推理缺少依赖 %s；请先执行 pip install -r app/requirements.txt" % name)
         path = self._backend.model_path
-        if not path.is_file() and path.name not in OFFICIAL_WEIGHTS:
+        exported_dir = (path.is_dir() and (path / "metadata.yaml").is_file()
+                        and (path / "best.xml").is_file())
+        if not path.is_file() and not exported_dir and path.name not in OFFICIAL_WEIGHTS:
             raise FileNotFoundError("视觉权重缺失：%s" % path)
 
     def describe(self):

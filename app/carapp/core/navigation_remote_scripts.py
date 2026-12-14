@@ -231,7 +231,8 @@ elif op=='prepare':
  output(dict(root=str(root),server_monotonic=time.monotonic(),temporary_paths=[str(root)]))
 elif op=='upload':
  if p['name'] not in ('map.yaml','map.pgm','runtime.py','config_builder.py','navigation.launch.py',
-                      'road_runtime.py','keepout.yaml','keepout.pgm','project.json','road_config.py','path_rules.py') and not re.fullmatch(r'route_[a-f0-9]{32}\.json',p['name']):
+                      'road_runtime.py','joint_avoidance.py','keepout.yaml','keepout.pgm',
+                      'project.json','road_config.py','path_rules.py') and not re.fullmatch(r'route_[a-f0-9]{32}\.json',p['name']):
   raise ValueError('Unexpected session filename')
  path=root/p['name']; data=base64.b64decode(p['chunk'],validate=True)
  if len(data)>32768 or path.is_symlink(): raise ValueError('Invalid upload chunk')
@@ -255,7 +256,7 @@ elif op=='status':
   except (OSError,ValueError): value=dict(running=True,owned=True,ready=False,detail='导航服务启动中')
   value['connected']=True; output(value)
  else: output(dict(connected=True,running=False,owned=False,ready=False,goal_state='idle'))
-elif op in ('initial_pose','plan','navigate','follow_path','cancel'): output(request())
+elif op in ('initial_pose','plan','navigate','follow_path','joint_avoid','cancel'): output(request())
 elif op=='stop':
  lease(False) if root.exists() else None
  record=owned()

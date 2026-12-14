@@ -229,6 +229,29 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(stops, [])
         self.assertFalse(any('绕行' in text for text in notices))
 
+    def test_joint_avoid_states_are_not_treated_as_obstacle_reroutes(self):
+        from carapp.features.sandbox_navigation import SandboxNavigation
+
+        feature, notices, stops = self._blocked_feature()
+        box = SandboxNavigation(feature)
+        box.project = types.SimpleNamespace(network=None, metadata={'id': 'x'},
+                                            path=Path('offline'))
+        box.route = types.SimpleNamespace(edges=((0, 1),), nodes=(0, 1),
+                                          points=((0., 0., 0.), (.1, 0., 0.)),
+                                          length=.1)
+        box._running = True
+        box._goal_seen = True
+        with patch('carapp.features.sandbox_navigation.time.monotonic',
+                   return_value=10.):
+            for phase in ('joint_stopping', 'joint_avoid', 'joint_resuming'):
+                with self.subTest(phase=phase):
+                    box.on_status(dict(goal_state=phase,
+                                       avoid=dict(blocked=True, distance=.2)))
+                    self.assertEqual(box.policy.state, 'idle')
+                    self.assertTrue(box._running)
+        self.assertEqual(stops, [])
+        self.assertFalse(any('绕行' in text for text in notices))
+
     def test_clear_corridor_restarts_the_route_after_a_blocked_abort(self):
         """The car can drop its goal on an abort; once clear it needs a new one."""
         import time as _time
@@ -531,13 +554,16 @@ class SandboxTests(unittest.TestCase):
                for a,b in zip(path,path[1:]) if math.dist(a[:2],b[:2])>.004]
         self.assertLess(max(turns),.6)
 
-    def test_controller_keeps_a_long_enough_lookahead_and_fast_corner_turns(self):
-        """Short lookahead + a wide rotate-in-place dead band is what made the car
-        weave on straights and idle at every corner."""
+    def test_controller_uses_a_tight_stable_lookahead_for_sandbox_routes(self):
+        """A 0.18 m lookahead cut corners; a very short one made the car weave."""
         params=navigation_parameters({}, {}, '/tmp/test/map.yaml', .04)
         road_parameters(params,'/tmp/test',.04)
         follow=params['controller_server']['ros__parameters']['FollowPath']
-        self.assertGreaterEqual(follow['lookahead_dist'],.15)
+        self.assertGreaterEqual(follow['lookahead_dist'],.12)
+        self.assertLessEqual(follow['lookahead_dist'],.16)
+        self.assertGreaterEqual(follow['regulated_linear_scaling_min_radius'],.20)
+        self.assertGreaterEqual(
+            params['controller_server']['ros__parameters']['controller_frequency'],15.)
         self.assertLessEqual(follow['rotate_to_heading_min_angle'],.2)
         self.assertGreaterEqual(follow['rotate_to_heading_angular_vel'],.4)
         # RPP's costmap collision check cannot pass in a 25–27 cm corridor: the
