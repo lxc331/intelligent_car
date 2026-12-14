@@ -15,9 +15,11 @@
 
 - INT8 主版本：`red_cone_yolov8n_320_int8_openvino_model/`
 - FP16 回退：`red_cone_yolov8n_320_fp16_openvino_model/`
+- PyTorch 最佳训练权重：`red_cone_yolov8n_320_pytorch_model/best.pt`
 - 完整离线评估：`red_cone_yolov8n_320_evaluation.json`
-- 可复现训练数据、脚本和 PyTorch 权重保留在
-  `.work/sandbox_model_training_20261130/`
+- 可复现训练数据集、脚本和训练中间产物保留在本机
+  `.work/sandbox_model_training_20261130/`；其中最佳权重已镜像到仓库，
+  部署时仍优先使用 INT8 OpenVINO 版本。
 
 OpenVINO 输入为 `float32 [1, 3, 320, 320]`，输出为
 `float32 [1, 5, 2100]`。输出是 4 个框坐标加 1 个类别分数，不含内嵌 NMS。
