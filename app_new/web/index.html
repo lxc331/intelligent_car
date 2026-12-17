@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#020a18">
+    <title>ClawPi 智能小车运行中心</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./styles.css?v=20261215-camera-retry">
+    <link rel="stylesheet" href="./pages/basic-control.css?v=20261215-camera-retry">
+</head>
+<body>
+    <div class="ambient-grid" aria-hidden="true"></div>
+    <div class="dashboard-shell">
+        <header class="command-header">
+            <a class="brand-block" href="#overview" aria-label="回到运行总览">
+                <span class="brand-mark">CP</span>
+                <span class="brand-copy">
+                    <strong>CLAWPI</strong>
+                    <small>MOBILE ROBOT COMMAND</small>
+                </span>
+            </a>
+
+            <div class="title-block">
+                <span class="title-kicker">INTELLIGENT CAR OPERATIONS CENTER</span>
+                <h1>ClawPi 智能小车运行中心</h1>
+                <p>多车控制台 · 功能矩阵 · 本机资源态势</p>
+            </div>
+
+            <div class="header-actions">
+                <button class="square-action" id="refreshButton" type="button" title="刷新本机数据" aria-label="刷新本机数据">
+                    <span class="icon" data-icon="refresh" aria-hidden="true"></span>
+                </button>
+                <button class="square-action" id="fullscreenButton" type="button" title="全屏显示" aria-label="全屏显示">
+                    <span class="icon" data-icon="maximize" aria-hidden="true"></span>
+                </button>
+                <div class="header-clock" aria-label="当前时间">
+                    <strong id="currentTime">00:00:00</strong>
+                    <span id="currentDate">0000.00.00 星期一</span>
+                </div>
+            </div>
+        </header>
+
+        <main class="dashboard-grid" id="overview">
+            <aside class="dashboard-column left-column" aria-label="车辆与运行状态">
+                <section class="command-panel profile-panel">
+                    <div class="panel-heading">
+                        <h2>车辆档案</h2>
+                        <span id="profileMeta">正在载入</span>
+                    </div>
+                    <div class="panel-body">
+                        <div class="profile-hero">
+                            <div class="vehicle-sigil">
+                                <span class="icon" data-icon="car" aria-hidden="true"></span>
+                                <span class="signal-ring"></span>
+                            </div>
+                            <div>
+                                <strong id="profileName">等待车辆数据</strong>
+                                <span id="profileId">LOCAL PROFILE</span>
+                            </div>
+                            <span class="online-badge" id="profileBadge">检测中</span>
+                        </div>
+                        <div class="profile-metrics">
+                            <div>
+                                <span>接入方式</span>
+                                <strong id="profileTransport">—</strong>
+                            </div>
+                            <div>
+                                <span>剩余电量</span>
+                                <strong id="profileBattery">--</strong>
+                            </div>
+                            <div>
+                                <span>功能模块</span>
+                                <strong id="profileFeatures">8 个</strong>
+                            </div>
+                        </div>
+                        <div class="record-list">
+                            <div class="record-row">
+                                <span>当前地址</span>
+                                <strong id="profileEndpoint">等待配置</strong>
+                            </div>
+                            <div class="record-row">
+                                <span>ROS 链路</span>
+                                <strong id="profileRos">检测中</strong>
+                            </div>
+                            <div class="record-row">
+                                <span>图传链路</span>
+                                <strong id="profileCamera">检测中</strong>
+                            </div>
+                            <div class="record-row">
+                                <span>数据来源</span>
+                                <strong>本机配置 · 只读</strong>
+                            </div>
+                        </div>
+                        <div class="profile-fleet-heading">
+                            <span>配置车辆</span>
+                            <small>点击切换当前档案</small>
+                        </div>
+                        <div class="profile-fleet" id="profileFleet"></div>
+                    </div>
+                </section>
+
+                <section class="command-panel status-panel">
+                    <div class="panel-heading">
+                        <h2>运行状态</h2>
+                        <span>实时链路</span>
+                    </div>
+                    <div class="panel-body">
+                        <div class="status-rail">
+                            <div class="rail-item">
+                                <span class="rail-icon cyan"><span class="icon" data-icon="activity" aria-hidden="true"></span></span>
+                                <div>
+                                    <span>控制台</span>
+                                    <strong>功能入口已就绪</strong>
+                                </div>
+                                <em>READY</em>
+                            </div>
+                            <div class="rail-item">
+                                <span class="rail-icon green"><span class="icon" data-icon="wifi" aria-hidden="true"></span></span>
+                                <div>
+                                    <span>车辆链路</span>
+                                    <strong id="runVehicleStatus">等待连接</strong>
+                                </div>
+                                <em id="runVehicleCode">IDLE</em>
+                            </div>
+                            <div class="rail-item">
+                                <span class="rail-icon gold"><span class="icon" data-icon="shield" aria-hidden="true"></span></span>
+                                <div>
+                                    <span>运动许可</span>
+                                    <strong id="runSafetyStatus">本页不控制实车</strong>
+                                </div>
+                                <em>SAFE</em>
+                            </div>
+                        </div>
+                        <div class="track-strip">
+                            <div class="track-line"></div>
+                            <span class="track-node node-a"></span>
+                            <span class="track-node node-b"></span>
+                            <span class="track-node node-c"></span>
+                            <span class="track-car"><span class="icon" data-icon="car-front" aria-hidden="true"></span></span>
+                            <span id="trackCaption">等待定位数据</span>
+                        </div>
+                    </div>
+                </section>
+
+            </aside>
+
+            <section class="dashboard-column center-column" aria-label="功能矩阵与任务状态">
+                <div class="center-top">
+                    <section class="command-panel feature-chart-panel">
+                        <div class="panel-heading">
+                            <h2>控制台功能矩阵</h2>
+                            <span id="featurePanelMeta">正在建立索引</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="route-summary">
+                                <div>
+                                    <strong id="pageTotal">0</strong>
+                                    <span>个主页面入口</span>
+                                </div>
+                                <p>点击页面卡片进入 · 当前使用接口占位页</p>
+                            </div>
+                            <div class="route-cards" id="routeCards" aria-label="控制台主页面入口"></div>
+                            <section class="matrix-camera-module" aria-label="双车实时画面">
+                                <div class="matrix-camera-heading">
+                                    <div>
+                                        <span class="section-kicker">DUAL VEHICLE CAMERA</span>
+                                        <h3>实时画面</h3>
+                                    </div>
+                                    <span>1 号车 · 2 号车连续视频流</span>
+                                </div>
+                                <div class="matrix-camera-grid" id="cameraPair"></div>
+                            </section>
+                        </div>
+                    </section>
+
+                    <section class="command-panel network-panel">
+                        <div class="panel-heading">
+                            <h2>车辆链路</h2>
+                            <span>端口探测</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="network-ring" id="networkRing">
+                                <div>
+                                    <strong id="onlineRate">0%</strong>
+                                    <span>车辆可达</span>
+                                </div>
+                            </div>
+                            <div class="ring-legend">
+                                <span><i class="legend-dot green"></i>可达 <b id="onlineCount">0</b></span>
+                                <span><i class="legend-dot muted"></i>待连接 <b id="offlineCount">0</b></span>
+                            </div>
+                            <div class="network-foot" id="networkFoot">正在执行首次端口探测</div>
+                        </div>
+                    </section>
+                </div>
+
+            </section>
+        </main>
+
+        <section class="route-page" id="routePage" hidden aria-live="polite">
+            <div class="route-toolbar">
+                <button class="route-back" id="routeBackButton" type="button">
+                    <span class="icon" data-icon="chevron-left" aria-hidden="true"></span>
+                    <span>返回运行总览</span>
+                </button>
+                <span id="routeBreadcrumb">运行总览 / 页面</span>
+            </div>
+            <div class="route-workspace">
+                <header class="route-hero">
+                    <span class="route-hero-icon" id="routePageIcon"></span>
+                    <div>
+                        <span class="section-kicker" id="routePageEnglish">PAGE ROUTE</span>
+                        <h2 id="routePageTitle">页面占位</h2>
+                        <p id="routePageDescription">页面接口正在准备。</p>
+                    </div>
+                    <span class="route-status" id="routePageStatus">接口已保留</span>
+                </header>
+                <div class="route-body">
+                    <div class="route-page-host" id="routePageHost" hidden></div>
+                    <section class="route-placeholder" id="routePlaceholder">
+                        <div class="route-placeholder-visual" aria-hidden="true">
+                            <div class="placeholder-grid"></div>
+                            <span class="placeholder-node node-one"></span>
+                            <span class="placeholder-node node-two"></span>
+                            <span class="placeholder-node node-three"></span>
+                            <span class="placeholder-core" id="routePlaceholderIcon"></span>
+                        </div>
+                        <span class="section-kicker">PAGE IMPLEMENTATION PENDING</span>
+                        <h3>页面接口已经就绪</h3>
+                        <p>当前先保留导航入口、路由地址和页面挂载点，真实页面可独立实现，不影响运行总览。</p>
+                        <div class="route-contract">
+                            <div>
+                                <span>页面路由</span>
+                                <strong id="routeHash">—</strong>
+                            </div>
+                            <div>
+                                <span>挂载接口</span>
+                                <strong>AppNewPages.register()</strong>
+                            </div>
+                            <div>
+                                <span>实现状态</span>
+                                <strong>占位页面</strong>
+                            </div>
+                        </div>
+                    </section>
+                    <div class="route-side-host" id="routeSideHost" hidden></div>
+                    <aside class="route-capability-panel" id="routeDefaultSidePanel">
+                        <div class="panel-heading">
+                            <h2>页面预留能力</h2>
+                            <span>后续可逐项接入</span>
+                        </div>
+                        <div class="route-capability-list" id="routeCapabilities"></div>
+                        <div class="panel-heading route-entry-heading">
+                            <h2>原控制台映射</h2>
+                            <span>既有功能入口</span>
+                        </div>
+                        <div class="route-entry-list" id="routeLegacyEntries"></div>
+                    </aside>
+                </div>
+            </div>
+        </section>
+
+        <footer class="screen-status">
+            <span class="footer-state"><i></i><b id="footerState">正在读取本机配置</b></span>
+            <span id="footerSummary">主页面 0 · 车辆 0 · 地图 0</span>
+            <span id="footerUpdated">尚未刷新</span>
+        </footer>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="./app.js?v=20261215-camera-retry"></script>
+    <script src="./pages/basic-control.js?v=20261215-camera-retry"></script>
+</body>
+</html>

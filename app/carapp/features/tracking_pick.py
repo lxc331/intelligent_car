@@ -26,6 +26,9 @@ class TrackingPickControls:
         self.owner, self.ctx = owner, owner.ctx
         self.cfg = self.ctx.cfg["tracking_pick"]
         self.runner = None
+        # 颜色分析默认关闭。只有勾选本页开关后才订阅 /image_raw 并启动
+        # ColorTracker；摄像头连接本身仍由公共 CameraStream 保持。
+        self._analysis_enabled = False
         # 每台车一个追踪运行器：1 号车在追踪时切到 2 号车，「一键追踪夹取」
         # 会创建 2 号车自己的 runner，而不是复用/覆盖 1 号车那个。
         self._runners = {}
@@ -38,7 +41,6 @@ class TrackingPickControls:
         # 按车帧通道：每台车一条，和画面墙同一机制。公共通道只广播被控车，
         # 追踪任务跨车继续时不能再用它（那会把新车的画面当成旧车的目标）。
         self._frame_listeners = {}
-        self._ensure_frames()
         box = owner._section(parent, "视觉追踪夹取（目标需在视野内，首次先标定）")
         row = tk.Frame(box, bg=theme.PANEL)
         row.pack(fill="x")
@@ -46,6 +48,14 @@ class TrackingPickControls:
         menu = tk.OptionMenu(row, self.color_var, *COLORS, command=self.change_color)
         menu.config(bg=theme.PANEL_2, fg=theme.TEXT, highlightthickness=0)
         menu.pack(side="left")
+        self.analysis_var = tk.BooleanVar(value=False)
+        self.analysis_check = tk.Checkbutton(
+            row, text="启用颜色分析", variable=self.analysis_var,
+            command=self.toggle_analysis, bg=theme.PANEL, fg=theme.TEXT,
+            selectcolor=theme.PANEL_2, activebackground=theme.PANEL,
+            activeforeground=theme.ACCENT, highlightthickness=0,
+            font=theme.FONT)
+        self.analysis_check.pack(side="left", padx=(6, 10))
         owner._btn(row, "① 视觉准备", self.prepare)
         owner._btn(row, "② 两爪间标定", self.calibrate)
         owner._btn(row, "一键追踪夹取", self.start, fg=theme.ACCENT)
@@ -90,6 +100,8 @@ class TrackingPickControls:
 
     def _ensure_frames(self):
         """给每台车订一条按车帧通道；新会话加入后由 tick 补订。"""
+        if not getattr(self, "_analysis_enabled", False):
+            return
         listeners = getattr(self, "_frame_listeners", None)
         if listeners is None:
             listeners = self._frame_listeners = {}
@@ -105,6 +117,64 @@ class TrackingPickControls:
             adder(session.id, cb)
             listeners[session.id] = cb
 
+    def _detach_frames(self):
+        app = getattr(self.ctx, "app", None)
+        remover = getattr(app, "remove_session_frame_listener", None)
+        if callable(remover):
+            for vid, cb in list(getattr(self, "_frame_listeners", {}).items()):
+                try:
+                    remover(vid, cb)
+                except Exception:
+                    pass
+        self._frame_listeners = {}
+
+    def toggle_analysis(self):
+        """页面开关：只启停电脑端颜色分析，不连接或关闭摄像头。"""
+        return self.set_analysis_enabled(bool(self.analysis_var.get()))
+
+    def set_analysis_enabled(self, enabled):
+        enabled = bool(enabled)
+        if enabled == bool(getattr(self, "_analysis_enabled", False)):
+            if hasattr(self, "analysis_var"):
+                self.analysis_var.set(enabled)
+            return True
+        if enabled:
+            if not getattr(self, "available", False):
+                if hasattr(self, "analysis_var"):
+                    self.analysis_var.set(False)
+                self.ctx.log("颜色分析需要 Pillow，请先安装 Pillow 后重启 App")
+                return False
+            self._analysis_enabled = True
+            if hasattr(self, "analysis_var"):
+                self.analysis_var.set(True)
+            self._ensure_frames()
+            self._tracker_for()
+            self.status("颜色分析已开启")
+            return True
+
+        # 关闭分析等同停止当前视觉夹取，避免追踪任务在没有画面的情况下继续。
+        for runner in list(getattr(self, "_runners", {}).values()):
+            if runner is not None:
+                try:
+                    runner.cancel()
+                except Exception:
+                    pass
+        self._analysis_enabled = False
+        if hasattr(self, "analysis_var"):
+            self.analysis_var.set(False)
+        self._detach_frames()
+        for tracker in list(getattr(self, "_trackers", {}).values()):
+            tracker.stop()
+        self._trackers = {}
+        state = self._state()
+        state.update(tracking_target=None)
+        self.status("颜色分析已关闭")
+        return True
+
+    def require_analysis(self):
+        if not getattr(self, "_analysis_enabled", False):
+            raise ValueError("请先勾选“启用颜色分析”，再使用视觉追踪夹取")
+
     def _camera_for(self, vehicle_id):
         getter = getattr(self.ctx, "camera_for", None)
         if callable(getter):
@@ -113,7 +183,12 @@ class TrackingPickControls:
 
     def on_frame(self, vehicle_id, timestamp, payload, mode):
         """只把该车自己的帧送进它自己的 tracker。"""
-        if not self.available:
+        if not self.available or not getattr(self, "_analysis_enabled", False):
+            return
+        active = getattr(self.ctx, "active_vehicle_id", "") or ""
+        runner = getattr(self, "_runners", {}).get(vehicle_id)
+        runner_active = bool(runner is not None and not runner.cancelled.is_set())
+        if active and vehicle_id != active and not runner_active:
             return
         # 判定规则和导航途中自动夹取共用：非 /image_raw 的帧一律不进识别，
         # 否则压缩/带标注图上的颜色与位置会把伺服带偏。
@@ -133,7 +208,7 @@ class TrackingPickControls:
         tracker = self._trackers.get(vid)
         if tracker is None:
             tracker = ColorTracker(self.cfg["color"])
-            if self.available:
+            if self.available and getattr(self, "_analysis_enabled", False):
                 tracker.start()
             self._trackers[vid] = tracker
         return tracker
@@ -191,6 +266,7 @@ class TrackingPickControls:
             return
         try:
             self.require_camera()
+            self.require_analysis()
             self.owner.stop_wheels()
             targets = dict(self.pose(), gripper=self._cfg()["servo"]["actions"]["open"])
             if not self.ctx.publish_servo(targets, 1.0):
@@ -207,6 +283,7 @@ class TrackingPickControls:
             return
         try:
             self.require_camera()
+            self.require_analysis()
             obs = self.tracker.snapshot()
             now = time.monotonic()
             targets = self._state().get("servo_targets") or {}
@@ -233,14 +310,16 @@ class TrackingPickControls:
 
     def status(self, text, vehicle_id=None):
         state = self._state(vehicle_id)
-        tracker = self._tracker_for(vehicle_id)
+        holder = getattr(self, "owner", None)
+        vid = vehicle_id or getattr(holder, "task_vehicle_id", None) or ""
+        tracker = getattr(self, "_trackers", {}).get(vid)
         state.update(tracking_phase=text)
         self.ctx.log("追踪夹取："+text)
         self.events.append({"time": time.time(), "phase": text,
-                            "target": tracker.snapshot().get("target"),
+                            "target": tracker.snapshot().get("target") if tracker else None,
                             "pose": state.get("pose"), "base_command": state.get("base_cmd")})
         path = getattr(self, "record_dir", None)
-        if path and tracker.last_payload:
+        if path and tracker is not None and tracker.last_payload:
             with open(os.path.join(path, "阶段_%02d.jpg" % len(self.events)), "wb") as f:
                 f.write(tracker.last_payload)
 
@@ -261,6 +340,7 @@ class TrackingPickControls:
             return
         try:
             self.require_camera()
+            self.require_analysis()
             run_cfg = approach_config(self.cfg, self.distance_var.get())
             cal = validate_calibration(self.calibration(), self.car_identity(), self.cfg["color"], self.pose())
             validate_servo_targets(self._cfg(), dict(self.pose(), gripper=self._cfg()["servo"]["actions"]["open"]))
@@ -361,16 +441,26 @@ class TrackingPickControls:
 
     def background_tick(self, state):
         """Refresh shared overlays even while the controls' page is hidden."""
-        self._ensure_frames()
-        obs = self.tracker.snapshot()
-        target = obs.get("target") if time.monotonic()-obs["seen_at"] <= self.cfg["frame_timeout"] else None
+        enabled = bool(getattr(self, "_analysis_enabled", False))
+        if enabled:
+            self._ensure_frames()
+            obs = self.tracker.snapshot()
+            target = (obs.get("target")
+                      if time.monotonic() - obs["seen_at"] <= self.cfg["frame_timeout"]
+                      else None)
+        else:
+            target = None
         cal = self.calibration()
         state.update(tracking_target=target, tracking_calibration=cal)
+        if not enabled:
+            state.update(tracking_phase="颜色分析已关闭")
         holder = getattr(self, "owner", None)
         vid = getattr(holder, "task_vehicle_id", None) if holder is not None else None
         setter = getattr(self.ctx, "state_for", None)
         target_state = setter(vid) if callable(setter) else self.ctx.state
         target_state.update(tracking_target=target, tracking_calibration=cal)
+        if not enabled:
+            target_state.update(tracking_phase="颜色分析已关闭")
 
     def tick(self, state, *, refresh=True):
         # The standalone entry retains its old state-refresh behavior. Gripper
@@ -391,16 +481,11 @@ class TrackingPickControls:
         for runner in list(self._runners.values()):
             if runner:
                 runner.cancel()
+        self._analysis_enabled = False
+        if hasattr(self, "analysis_var"):
+            self.analysis_var.set(False)
         for tracker in list(self._trackers.values()):
             tracker.stop()
         self._trackers.clear()
         self._runners.clear()
-        app = getattr(self.ctx, "app", None)
-        remover = getattr(app, "remove_session_frame_listener", None)
-        if callable(remover):
-            for vid, cb in list(getattr(self, "_frame_listeners", {}).items()):
-                try:
-                    remover(vid, cb)
-                except Exception:
-                    pass
-        self._frame_listeners = {}
+        self._detach_frames()

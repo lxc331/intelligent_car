@@ -380,6 +380,9 @@ class AppLifecycleTests(unittest.TestCase):
                 # 画面预览（建图/导航）、视觉追踪与导航录像都改为按车帧通道
                 # add_session_frame_listener；公共帧通道只剩仍跟随焦点的页面。
                 self.assertGreaterEqual(len(app.frame_listeners), 1)
+                tracking = app.features[0].tracking
+                self.assertFalse(tracking._analysis_enabled)
+                tracking.set_analysis_enabled(True)
                 self.assertTrue(app._session_frame_listeners,
                                 "画面墙、追踪与导航录像都应绑定按车帧通道")
                 preview = app.features[1].cam

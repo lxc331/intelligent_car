@@ -632,6 +632,9 @@ class GripperFeature(Feature):
     def on_deactivate(self):
         if self.motion_active:
             self.stop_current()
+        if self.tracking:
+            # 离开夹取页即关闭颜色分析，避免共享画面继续被后台解析。
+            self.tracking.set_analysis_enabled(False)
 
     def _motion_available(self):
         if self.motion_in_use_here():

@@ -101,6 +101,7 @@ class NavigationValidationTests(unittest.TestCase):
         self.assertIn('请把车头转向路线方向', source)
 
     def test_all_remote_payloads_compile_and_no_full_hardware_launch(self):
+        compile(HEARTBEAT_SCRIPT,'navigation heartbeat RPC','exec')
         compile(REMOTE_SCRIPT,'navigation RPC','exec')
         compile(LAUNCH_SOURCE,'navigation launch','exec')
         source = Path(__file__).parents[1]/'carapp/core/navigation_runtime.py'
@@ -416,8 +417,19 @@ class HeartbeatCommandTests(unittest.TestCase):
 
     def test_compact_script_keeps_the_lease_fields(self):
         for token in ('intent.lock', 'lease.json', 'min(now+2.', 'paused',
-                      'traffic_enabled', 'traffic_speed_limit', 'epoch'):
+                      'traffic_enabled', 'traffic_speed_limit', 'navigation_speed', 'epoch'):
             self.assertIn(token, HEARTBEAT_SCRIPT, "小脚本必须保留租约的这项语义")
+
+    def test_live_speed_uses_the_heartbeat_without_starting_a_new_epoch(self):
+        remote = NavigationRemote('unused.invalid', 'user')
+        epoch = remote.capture_intent()
+        self.assertTrue(remote.set_speed(.12))
+        intent = remote._intent()
+        self.assertAlmostEqual(intent['navigation_speed'], .12)
+        self.assertEqual(remote.capture_intent(), epoch)
+        for bad in (.019, .151, math.nan):
+            with self.assertRaises(ValueError):
+                remote.set_speed(bad)
 
     def test_other_operations_still_use_the_full_rpc(self):
         self.assertGreater(len(remote_command('status', token='a' * 32)), 8000)
@@ -624,6 +636,29 @@ class RuntimeBoundaryTests(unittest.TestCase):
         message.linear.x = -.4
         runtime._velocity(message)
         self.assertEqual(runtime.command,(0.,0.,.35))
+
+    def test_live_speed_updates_runtime_and_pushes_controller_parameters(self):
+        runtime = self.runtime()
+        runtime.speed = .06
+        runtime._parameter_speed = .06
+        runtime._speed_update = None
+        runtime._speed_retry_at = 0.
+        runtime.lease = dict(navigation_speed=.12)
+        calls = []
+        class Client:
+            def service_is_ready(self):
+                return True
+            def call_async(self, request):
+                calls.append(request)
+                future = Mock()
+                future.done.return_value = False
+                return future
+        runtime._speed_clients = {'controller': Client(), 'smoother': Client()}
+        runtime._speed_requests = lambda target: ('controller-%s' % target,
+                                                  'smoother-%s' % target)
+        runtime._sync_navigation_speed(100.)
+        self.assertEqual(runtime.speed, .12)
+        self.assertEqual(calls, ['controller-0.12', 'smoother-0.12'])
 
     def test_invalid_velocity_revokes_instead_of_publishing(self):
         runtime = self.runtime()

@@ -177,6 +177,7 @@ class BackgroundMaintenanceTests(unittest.TestCase):
     def test_hidden_gripper_refreshes_moving_and_expired_targets_without_painting(self):
         tracking = TrackingPickControls.__new__(TrackingPickControls)
         tracking.cfg = dict(frame_timeout=.5)
+        tracking._analysis_enabled = True
         calibration = dict(x=.5, y=.6)
         tracking.calibration = lambda:calibration
         tracking.ctx = types.SimpleNamespace(state=CarState())

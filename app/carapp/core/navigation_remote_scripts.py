@@ -27,9 +27,13 @@ with (root/"intent.lock").open("a") as lock:
   if speed_limit is not None:
    speed_limit=float(speed_limit)
    if not math.isfinite(speed_limit) or not 0.<speed_limit<=.15: raise ValueError("Invalid traffic speed limit")
+  ns=p.get("navigation_speed")
+  if ns is not None:
+   ns=float(ns)
+   if not math.isfinite(ns) or not .02<=ns<=.15:raise ValueError("Invalid navigation speed")
   atomic(root/"lease.json",dict(epoch=epoch,allow=allow,at=now,expires=min(now+2.,expires),
          paused=bool(p.get("paused")) and traffic,pause_reason=str(p.get("pause_reason",""))[:200],
-         traffic_enabled=traffic,traffic_speed_limit=speed_limit))
+         traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns))
 print(json.dumps(dict(connected=True,renewed=True,server_monotonic=time.monotonic())))
 '''
 
@@ -70,9 +74,13 @@ def lease(allow=False):
    if speed_limit is not None:
     speed_limit=float(speed_limit)
     if not math.isfinite(speed_limit) or not 0.<speed_limit<=.15: raise ValueError('Invalid traffic speed limit')
+   ns=p.get('navigation_speed')
+   if ns is not None:
+    ns=float(ns)
+    if not math.isfinite(ns) or not .02<=ns<=.15:raise ValueError('Invalid navigation speed')
    atomic(root/'lease.json',dict(epoch=epoch,allow=bool(allow),at=now,expires=min(now+2.,expires),
           paused=bool(p.get('paused')) and traffic,pause_reason=str(p.get('pause_reason',''))[:200],
-          traffic_enabled=traffic,traffic_speed_limit=speed_limit))
+          traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns))
 
 def source_env():
  found=False

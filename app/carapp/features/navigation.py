@@ -1123,7 +1123,7 @@ class NavigationFeature(Feature):
             self._notice("服务结束后操作失败：%s" % exc, True)
 
     def _on_speed_changed(self, *_args):
-        """速度只在 start() 时写进车端；停止调整 1.2 s 后自动重启服务。"""
+        """停止调整 1.2 s 后应用；服务运行中优先实时更新。"""
         if not self.__dict__.get("_speed_ready"):
             return
         root = getattr(self.ctx, "root", None)
@@ -1150,6 +1150,17 @@ class NavigationFeature(Feature):
         if not remote.get("running"):
             return
         self.ctx.cfg.setdefault("navigation", {})["speed"] = value
+        save_preferences(self.ctx.cfg, ("navigation",))
+        adapter = getattr(self.session, "remote", None)
+        setter = getattr(adapter, "set_speed", None)
+        if callable(setter):
+            try:
+                setter(value)
+            except Exception as exc:
+                self._notice("巡航速度更新失败，导航保持运行：%s" % exc, True)
+                return
+            self._notice("巡航速度已调整为 %.2f m/s，无需重启导航。" % value)
+            return
         self._restart_auto_start("速度变更")
 
     # -- 首次打开导航页的自动链路 -------------------------------------------

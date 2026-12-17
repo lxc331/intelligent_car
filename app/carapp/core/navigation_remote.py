@@ -95,6 +95,7 @@ class NavigationRemote(MappingRemote):
         self._intent_lock = threading.RLock()
         self._intent_epoch = 0
         self._motion_allowed = False
+        self._navigation_speed = None
         self._lease_exists = False
         self._heartbeat_done = threading.Event()
         self._heartbeat_thread = None
@@ -153,6 +154,8 @@ class NavigationRemote(MappingRemote):
     def _intent(self):
         with self._intent_lock:
             result = dict(epoch=self._intent_epoch,allow=self._motion_allowed)
+            if self._navigation_speed is not None:
+                result['navigation_speed'] = self._navigation_speed
             if self._motion_interlock is not None:
                 try:
                     interlock = self._motion_interlock()
@@ -277,6 +280,8 @@ class NavigationRemote(MappingRemote):
         with self._lock:
             if self._lease_exists:
                 raise NavigationRemoteError('导航服务已启动，请先结束再重新载入地图')
+            with self._intent_lock:
+                self._navigation_speed = speed
             if self._prepared:
                 self.token = uuid.uuid4().hex
             self._disallow()
@@ -317,6 +322,15 @@ class NavigationRemote(MappingRemote):
                     pass
                 self._lease_exists = False
                 raise
+
+    def set_speed(self, speed):
+        """Update the live cruise cap without replacing the Nav2 goal."""
+        speed = float(speed)
+        if not math.isfinite(speed) or not .02 <= speed <= .15:
+            raise ValueError('导航速度应在 0.02–0.15 m/s')
+        with self._intent_lock:
+            self._navigation_speed = speed
+        return True
 
     def status(self):
         with self._lock:

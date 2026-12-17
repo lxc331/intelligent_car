@@ -364,6 +364,7 @@ class TrackingPerVehicleTests(unittest.TestCase):
             camera_for=lambda vid: types.SimpleNamespace(topic="/image_raw"))
         controls.owner = types.SimpleNamespace(task_vehicle_id=ID_A)
         controls.available = True
+        controls._analysis_enabled = True
         tracker_a, tracker_b = Mock(), Mock()
         controls._trackers = {ID_A: tracker_a, ID_B: tracker_b}
         controls.on_frame(ID_A, 0., b"a", "jpeg")

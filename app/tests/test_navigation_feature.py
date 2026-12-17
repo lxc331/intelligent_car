@@ -1180,10 +1180,26 @@ class NavigationStartupTests(unittest.TestCase):
     def test_speed_change_triggers_service_restart(self):
         self.feature.session = Session()
         self.feature.session.state.update(running=True)
-        with patch.object(self.feature, "_restart_auto_start") as restart:
+        with patch("carapp.features.navigation.save_preferences"), \
+                patch.object(self.feature, "_restart_auto_start") as restart:
             self.feature._apply_speed_change()
             restart.assert_called_once()
             self.assertIn("速度", restart.call_args.args[0])
+
+    def test_speed_change_during_cruise_updates_live_speed_without_restart(self):
+        self.feature.session = Session()
+        self.feature.session.state.update(running=True, motion_active=True)
+        adapter = Mock()
+        self.feature.session.remote = adapter
+        self.feature.__dict__["_speed_ready"] = False
+        self.feature.speed.set("0.12")
+        self.feature.__dict__["_speed_ready"] = True
+        with patch("carapp.features.navigation.save_preferences"), \
+                patch.object(self.feature, "_restart_auto_start") as restart:
+            self.feature._apply_speed_change()
+        adapter.set_speed.assert_called_once_with(.12)
+        restart.assert_not_called()
+        self.assertIn("无需重启导航", self.feature._status_text)
 
     def test_speed_change_without_running_service_does_not_start_it(self):
         self.feature.session = Session()

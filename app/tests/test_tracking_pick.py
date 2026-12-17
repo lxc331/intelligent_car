@@ -3,7 +3,9 @@ import copy
 import io
 import threading
 import time
+import types
 import unittest
+from unittest.mock import Mock, PropertyMock, patch
 
 from PIL import Image, ImageDraw
 from carapp.config import DEFAULTS
@@ -223,12 +225,90 @@ class TrackingTests(unittest.TestCase):
             self.assertTrue(callable(getattr(tracking_pick, name, None)), name)
 
     def _controls(self, cfg):
-        import types
         from carapp.features.tracking_pick import TrackingPickControls
         controls = TrackingPickControls.__new__(TrackingPickControls)
         controls.ctx = types.SimpleNamespace(cfg=cfg)
         controls.cfg = cfg["tracking_pick"]
         return controls
+
+    def _switch_controls(self):
+        from carapp.features.tracking_pick import TrackingPickControls
+        controls = TrackingPickControls.__new__(TrackingPickControls)
+        controls.cfg = copy.deepcopy(DEFAULTS["tracking_pick"])
+        controls._analysis_enabled = False
+        controls.available = True
+        controls._trackers = {}
+        controls._runners = {}
+        controls._frame_listeners = {}
+        controls.analysis_var = Mock()
+        controls.events = []
+        controls.status = Mock()
+        controls.ctx = types.SimpleNamespace(
+            cfg={"tracking_pick": controls.cfg},
+            log=Mock(),
+            active_vehicle_id="car-a",
+            state=Mock(),
+            app=types.SimpleNamespace(registry=None))
+        controls.owner = types.SimpleNamespace(task_vehicle_id="car-a")
+        controls._state = lambda vehicle_id=None: controls.ctx.state
+        controls._camera_for = lambda vehicle_id=None: types.SimpleNamespace(
+            topic="/image_raw")
+        controls._ensure_frames = Mock()
+        controls._detach_frames = Mock()
+        return controls
+
+    def test_color_analysis_is_off_by_default_and_ignores_frames(self):
+        controls = self._switch_controls()
+        with patch("carapp.features.tracking_pick.ColorTracker") as tracker_type:
+            controls.on_frame("car-a", 1., b"frame", "jpeg")
+        tracker_type.assert_not_called()
+        self.assertEqual(controls._trackers, {})
+
+    def test_analysis_switch_starts_tracker_and_off_stops_it(self):
+        controls = self._switch_controls()
+        tracker = Mock()
+        runner = Mock()
+        controls._runners["car-a"] = runner
+        with patch("carapp.features.tracking_pick.ColorTracker",
+                   return_value=tracker) as tracker_type:
+            self.assertTrue(controls.set_analysis_enabled(True))
+            tracker_type.assert_called_once_with("red")
+            tracker.start.assert_called_once_with()
+            controls._ensure_frames.assert_called_once_with()
+            controls.analysis_var.set.assert_called_with(True)
+
+            self.assertTrue(controls.set_analysis_enabled(False))
+        runner.cancel.assert_called_once_with()
+        tracker.stop.assert_called_once_with()
+        controls._detach_frames.assert_called_once_with()
+        controls.ctx.state.update.assert_called_with(tracking_target=None)
+        controls.status.assert_any_call("颜色分析已关闭")
+
+    def test_tracking_controls_require_the_analysis_switch(self):
+        controls = self._switch_controls()
+        with self.assertRaisesRegex(ValueError, "启用颜色分析"):
+            controls.require_analysis()
+
+    def test_enabled_analysis_submits_only_raw_camera_frames(self):
+        controls = self._switch_controls()
+        controls._analysis_enabled = True
+        tracker = Mock()
+        controls._trackers["car-a"] = tracker
+        controls.on_frame("car-a", 1., b"frame", "jpeg")
+        tracker.submit.assert_called_once_with(b"frame")
+        controls._camera_for = lambda vehicle_id=None: types.SimpleNamespace(
+            topic="/color_track_pick/image_result")
+        controls.on_frame("car-a", 2., b"annotated", "jpeg")
+        self.assertEqual(tracker.submit.call_count, 1)
+
+    def test_leaving_gripper_page_turns_analysis_off(self):
+        from carapp.features.gripper import GripperFeature
+        feature = GripperFeature.__new__(GripperFeature)
+        feature.tracking = Mock()
+        with patch.object(GripperFeature, "motion_active",
+                          new_callable=PropertyMock, return_value=False):
+            feature.on_deactivate()
+        feature.tracking.set_analysis_enabled.assert_called_once_with(False)
 
     def test_calibration_follows_the_car_not_its_address(self):
         # 同一台车换接入方式（网线 ↔ STA）后仍用同一份夹取标定。

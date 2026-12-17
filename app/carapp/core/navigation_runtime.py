@@ -72,6 +72,7 @@ class NavigationRuntime(RoadRuntime):
         from lifecycle_msgs.srv import GetState
         from nav2_msgs.action import ComputePathToPose, NavigateToPose, FollowPath
         from nav2_msgs.srv import GetCostmap
+        from rcl_interfaces.srv import SetParameters
         from rclpy.action import ActionClient
         from rclpy.qos import qos_profile_sensor_data
         from tf2_ros import Buffer, TransformListener
@@ -79,6 +80,15 @@ class NavigationRuntime(RoadRuntime):
         self.rclpy = rclpy
         self.node = rclpy.create_node('carapp_navigation_owner_' + token)
         self.base = self.node.create_publisher(Twist, '/controller/cmd_vel', 10)
+        self._speed_clients = {
+            'controller': self.node.create_client(
+                SetParameters, '/controller_server/set_parameters'),
+            'smoother': self.node.create_client(
+                SetParameters, '/velocity_smoother/set_parameters'),
+        }
+        self._parameter_speed = float(speed)
+        self._speed_update = None
+        self._speed_retry_at = 0.
         self.pose_publisher = self.node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.tf = Buffer()
         self.tf_listener = TransformListener(self.tf, self.node)
@@ -718,6 +728,71 @@ class NavigationRuntime(RoadRuntime):
         elif self.last_sent:
             self._zero()
 
+    def _speed_requests(self, target):
+        """Build live controller/smoother updates for the sandbox RPP profile."""
+        from rcl_interfaces.msg import Parameter, ParameterValue, ParameterType
+        from rcl_interfaces.srv import SetParameters
+        controller = Parameter(
+            name='FollowPath.desired_linear_vel',
+            value=ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE, double_value=float(target)))
+        smoother = Parameter(
+            name='max_velocity',
+            value=ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE_ARRAY,
+                double_array_value=[float(target), 0., .35]))
+        return (SetParameters.Request(parameters=[controller]),
+                SetParameters.Request(parameters=[smoother]))
+
+    def _poll_speed_update(self, now):
+        update = getattr(self, '_speed_update', None)
+        if not update:
+            return
+        done = all(future.done() for future in update['futures'])
+        if not done and now < update.get('deadline', now):
+            return
+        applied = done
+        if done:
+            for future in update['futures']:
+                try:
+                    response = future.result()
+                    applied = applied and all(
+                        bool(item.successful) for item in response.results)
+                except Exception:
+                    applied = False
+        if applied:
+            self._parameter_speed = update['target']
+        else:
+            self._speed_retry_at = now + 1.
+        self._speed_update = None
+
+    def _sync_navigation_speed(self, now):
+        """Apply lease speed changes without cancelling the retained goal."""
+        value = self.lease.get('navigation_speed')
+        try:
+            value = float(value) if value is not None else None
+        except (TypeError, ValueError, OverflowError):
+            value = None
+        if (value is not None and value == value
+                and .02 <= value <= .15):
+            self.speed = value
+        self._poll_speed_update(now)
+        speed = getattr(self, 'speed', None)
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+            return
+        if (getattr(self, '_speed_update', None) is not None
+                or now < getattr(self, '_speed_retry_at', 0.)
+                or abs(getattr(self, '_parameter_speed', speed) - speed) <= 1e-9):
+            return
+        clients = getattr(self, '_speed_clients', {})
+        if not clients or not all(
+                client.service_is_ready() for client in clients.values()):
+            return
+        requests = self._speed_requests(speed)
+        futures = [clients[name].call_async(request)
+                   for name, request in zip(('controller', 'smoother'), requests)]
+        self._speed_update = dict(target=speed, futures=futures, deadline=now + 2.)
+
     def _maintain(self):
         now = time.monotonic()
         if self.goal_state=='checking_blockage' and now>getattr(self,'_blockage_deadline',0.):
@@ -728,6 +803,7 @@ class NavigationRuntime(RoadRuntime):
                 self.lease = lease
         except (OSError, ValueError, KeyError):
             self._revoke('导航控制租约无效')
+        self._sync_navigation_speed(now)
         if self.goal_state in ('accepted','navigating','paused') and (
                 int(self.lease.get('epoch',-1)) > self.goal_epoch or
                 not self.lease.get('allow')):
