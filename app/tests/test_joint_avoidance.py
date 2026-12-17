@@ -252,6 +252,52 @@ class NavigationJointRequestTests(unittest.TestCase):
         self.assertTrue(task._joint_requested)
         self.assertAlmostEqual(task._joint_speed_limit, .02)
 
+    def _requested_task(self, remote):
+        task = NavigationTask.__new__(NavigationTask)
+        task.engaged = True
+        task._joint_requested = True
+        task._joint_last_reason = "避障流程执行中"
+        task.joint_gate = VisualRadarGate(JointAvoidSettings(enabled=True))
+        task.joint_gate._triggered = True
+        task.joint_gate._last_reason = "避障流程执行中"
+        task.config = lambda: {"navigation": {"joint_avoid": {"enabled": True}}}
+        worker = Mock()
+        worker.snapshot.return_value = dict(processed_at=100., objects=())
+        task._ensure_cone_worker = lambda: worker
+        task.monitor = Mock()
+        task.monitor.snapshot.return_value = dict(
+            received_at=100., error="", joint_front_distance=None)
+        task.session = Mock()
+        task.session.snapshot.return_value = remote
+        task.motion_interlock = Mock(return_value=dict(enabled=False, blocked=False))
+        task.sandbox = Mock()
+        task.task_state = Mock(return_value=types.SimpleNamespace(update=Mock()))
+        task._notice = Mock()
+        task._cruise_log = Mock()
+        return task
+
+    def test_resuming_route_clears_stale_executing_state(self):
+        task = self._requested_task(dict(
+            running=True, busy=False, motion_active=True,
+            goal_state="joint_resuming", joint_avoid={"done": True},
+        ))
+        with patch("carapp.features.navigation.time.monotonic", return_value=100.):
+            state = task.update_joint_avoidance()
+        self.assertFalse(task._joint_requested)
+        self.assertFalse(state["triggered"])
+        self.assertNotEqual(state["reason"], "避障流程执行中")
+        task._notice.assert_called_with("视觉+雷达联合避障动作完成，正在接回剩余路线。")
+
+    def test_completed_snapshot_clears_state_when_poll_skips_resuming_phase(self):
+        task = self._requested_task(dict(
+            running=True, busy=False, motion_active=True, goal_state="paused",
+            detail="等待定位恢复", joint_avoid={"done": True},
+        ))
+        with patch("carapp.features.navigation.time.monotonic", return_value=100.):
+            state = task.update_joint_avoidance()
+        self.assertFalse(task._joint_requested)
+        self.assertFalse(state["triggered"])
+
 
 if __name__ == "__main__":
     unittest.main()

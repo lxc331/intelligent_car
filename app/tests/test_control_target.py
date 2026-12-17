@@ -5,6 +5,7 @@
 启动时锁定 vehicle_id，指令按会话路由，切车后旧车任务继续而新车不受影响。
 """
 import copy
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -94,6 +95,12 @@ class TeleopTargetTests(unittest.TestCase):
         self.assertTrue(ctx.stop_of("HW-A"))
         self.assertEqual(ctx.motion_of("HW-B"), [])
 
+    def test_stopping_idle_controller_does_not_touch_another_motion_owner(self):
+        ctx = FleetContext()
+        controller = self.controller(ctx)
+        controller.stop()
+        self.assertEqual(ctx.sent, [])
+
     def test_publish_with_bound_target_goes_to_that_car(self):
         # vehicle_id 是路由键：即使 active 是 B，带 A 目标的指令仍落到 A 的 bridge。
         from carapp.features.base import AppContext  # noqa: F401
@@ -146,6 +153,51 @@ class SwitchStopsBeforeSwitchingTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(app.registry.active_id, "HW-A0857935")
         feature.stop_all.assert_called()
+
+
+class SwitchKeepsBackgroundNavigationTests(unittest.TestCase):
+    """Idle manual-control cleanup must not inject a stop into navigation."""
+
+    class IdleManualFeature:
+        keep_task_on_vehicle_change = False
+        motion_active = False
+        tracking = None
+
+        def __init__(self, controller):
+            self.controller = controller
+
+        def stop_all(self):
+            self.controller.stop()
+
+        def on_vehicle_change(self):
+            self.controller.stop()
+
+    def test_switching_cars_does_not_publish_zero_to_background_navigation(self):
+        cfg = copy.deepcopy(DEFAULTS)
+        cfg["cars"][0]["sta_host"] = "192.168.167.118"
+        cfg["cars"][1]["sta_host"] = "192.168.167.136"
+        car_a = make_session("HW-10CCA58E", "192.168.167.118", stream=False)
+        car_b = make_session("HW-A0857935", "192.168.167.136", stream=False)
+        placeholder = types.SimpleNamespace(stop_all=lambda: None)
+        app = make_app(cfg=cfg, sessions=[car_a, car_b], features=[placeholder])
+        manual = self.IdleManualFeature(
+            TeleopController(app.ctx, autostart=False))
+        app.features = [manual]
+        app._ui_ready = False
+        car_a.bridge.published.clear()
+
+        with patch("carapp.main.save_preferences"):
+            self.assertTrue(app.change_host(
+                "192.168.167.136", "HW-A0857935", "sta"))
+
+        cmd_vel = [
+            message for topic, message in car_a.bridge.published
+            if topic == "/controller/cmd_vel"
+        ]
+        self.assertEqual(
+            cmd_vel, [],
+            "切到 2 号车时，空闲遥控页不能给仍在导航的 1 号车发零速",
+        )
 
 
 if __name__ == "__main__":

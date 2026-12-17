@@ -404,8 +404,11 @@ class NavigationTask(VehicleTask):
             pose = None
         state = observer.update(pose, time.monotonic())
         self._traffic_checkpoint_snapshot = state
-        if state.get("reason"):
-            self.task_state().update(traffic_checkpoint=state)
+        # Always publish the current snapshot. When the final checkpoint
+        # passes, TrafficCheckpointPolicy returns an empty state with no
+        # reason; skipping that update left the previous "observing/passed"
+        # text stuck in CarState and on the navigation status label.
+        self.task_state().update(traffic_checkpoint=state)
         return state
 
     def motion_interlock(self):
@@ -503,15 +506,34 @@ class NavigationTask(VehicleTask):
             return {}
         now = time.monotonic()
         if self._joint_requested:
-            if phase == "navigating":
-                self.joint_gate.complete(now)
-                self._joint_requested = False
-                self._notice("视觉+雷达联合避障完成，继续剩余路线。")
-            elif phase in ("aborted", "error", "canceled"):
+            if phase in ("aborted", "error", "canceled"):
                 self._joint_requested = False
                 self.joint_gate.cancel_trigger()
                 self._notice("视觉+雷达联合避障失败：%s" %
                              (remote.get("detail") or phase), True)
+            else:
+                car_joint = remote.get("joint_avoid") or {}
+                sequence_done = bool(car_joint.get("done"))
+                # Once the seven motion steps finish, the car first enters
+                # joint_resuming. The old desktop gate waited only for
+                # navigating, so a slow or paused resume left the UI stuck on
+                # “避障流程执行中”. A completed car-side snapshot also covers
+                # the case where a status poll skips joint_resuming and moves
+                # directly to a recoverable paused state.
+                finished = (
+                    phase in ("joint_resuming", "navigating")
+                    or (sequence_done and remote.get("running")
+                        and not remote.get("busy")
+                        and phase not in ("pending", "joint_stopping",
+                                          "joint_avoid", "canceling"))
+                )
+                if finished:
+                    self.joint_gate.complete(now)
+                    self._joint_requested = False
+                    if phase in ("joint_resuming", "paused"):
+                        self._notice("视觉+雷达联合避障动作完成，正在接回剩余路线。")
+                    else:
+                        self._notice("视觉+雷达联合避障完成，继续剩余路线。")
         snapshot = worker.snapshot()
         processed_at = (snapshot or {}).get("processed_at") or 0.
         vision_fresh = bool(snapshot and now - processed_at <= .7)
@@ -636,6 +658,7 @@ class NavigationFeature(Feature):
         self.active = self.closed = False
         # 一车一套导航实例；页面逻辑通过代理访问「正在操作的那台车」。
         self._nav = self.tasks("navigation", lambda vid: NavigationTask(self, vid))
+        self._selected_route_files = {}
         self._shown = None          # 地图面板当前贴着哪台车
         self._operating = None      # _run() 期间正在被操作的车
         self._frame_hooks = {}      # vehicle_id -> 按车帧回调
@@ -760,6 +783,9 @@ class NavigationFeature(Feature):
         choice = self.__dict__.get("auto_choice")
         if choice is not None:
             choice.set(task.auto_selected or "")
+        route_file_var = self.__dict__.get("route_file_var")
+        if route_file_var is not None:
+            route_file_var.set(self._selected_route_display(task.vehicle_id))
         for key in PLANNER_KEYS:
             name = "auto_" + key
             button = self.__dict__.get(name)
@@ -820,6 +846,18 @@ class NavigationFeature(Feature):
         # 路网工具回到主界面、紧挨路线存档：与分支最初版本一致，不藏在弹框里。
         self.btn_net_edit = self._button(actions, "人工路网编辑", self.toggle_network_edit)
         self._button(actions, "路网标注器…", self.open_road_editor)
+        route_file_row = tk.Frame(panel, bg=theme.PANEL)
+        route_file_row.pack(fill="x", pady=(2, 0))
+        tk.Label(route_file_row, text="已规划路线：", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                 font=theme.FONT_SMALL).pack(side="left", padx=(6, 2))
+        self.route_file_var = tk.StringVar(value="未选择")
+        tk.Label(route_file_row, textvariable=self.route_file_var, bg=theme.PANEL,
+                 fg=theme.TEXT, anchor="w", font=theme.FONT_SMALL).pack(
+                     side="left", fill="x", expand=True, padx=(0, 6))
+        self.btn_select_route = self._button(
+            route_file_row, "选择已规划路线…", self.select_planned_route)
+        self.btn_apply_route = self._button(
+            route_file_row, "应用路线", self.apply_selected_route, theme.ACCENT)
         style_row = tk.Frame(panel, bg=theme.PANEL)
         style_row.pack(fill="x", pady=(2, 0))
         tk.Label(style_row, text="路线规划方式：", bg=theme.PANEL, fg=theme.TEXT_DIM,
@@ -2580,6 +2618,65 @@ class NavigationFeature(Feature):
         """存档按地图区分：换图后不会把另一张图的线套上来。"""
         path = str(getattr(self.bundle, "source_path", "") or "")
         return os.path.abspath(path) if path else ""
+
+    def _selected_route_path(self, vehicle_id=None):
+        vid = vehicle_id or self._task().vehicle_id
+        files = self.__dict__.get("_selected_route_files") or {}
+        return str(files.get(vid) or "")
+
+    def _selected_route_display(self, vehicle_id=None):
+        path = self._selected_route_path(vehicle_id)
+        return os.path.basename(path) if path else "未选择"
+
+    def select_planned_route(self, path=None):
+        """只选择本地路线文件；点击「应用路线」前不改动当前路线。"""
+        if self._auto_in_progress():
+            return self._notice("正在启用导航，等流程完成后再选择路线。", True)
+        if self._busy():
+            return self._notice("导航正在运行，请先停止再选择路线。", True)
+        vehicle_id = self._task().vehicle_id
+        if path is None:
+            selected = self._selected_route_path(vehicle_id)
+            folder = (os.path.dirname(selected)
+                      if selected and os.path.isdir(os.path.dirname(selected))
+                      else self._routes_dir())
+            if not os.path.isdir(folder):
+                folder = os.path.join(APP_DIR, "savedMap")
+            try:
+                path = filedialog.askopenfilename(
+                    parent=self.ctx.root,
+                    title="选择已规划路线",
+                    initialdir=folder,
+                    filetypes=[("路线文件", "*.json"), ("所有文件", "*.*")],
+                )
+            except Exception as exc:
+                return self._notice("选择路线失败：%s" % exc, True)
+        if not path:
+            return False
+        path = os.path.abspath(os.fspath(path))
+        files = self.__dict__.get("_selected_route_files")
+        if files is None:
+            files = self._selected_route_files = {}
+        files[vehicle_id] = path
+        variable = self.__dict__.get("route_file_var")
+        if variable is not None:
+            variable.set(os.path.basename(path))
+        self.ctx.log("选择已规划路线：%s" % path)
+        self._notice("已选择已规划路线：%s；点击「应用路线」载入到当前地图。"
+                     % os.path.basename(path))
+        return True
+
+    def apply_selected_route(self):
+        """应用已选择文件并停在待发车状态；真正行驶仍由开始导航触发。"""
+        path = self._selected_route_path()
+        if not path:
+            return self._notice("请先点「选择已规划路线…」选择一份路线文件。", True)
+        if not self.load_route(path):
+            return False
+        self.ctx.log("应用已规划路线：%s" % path)
+        self._notice("已应用已规划路线：%s；确认定位就绪后点击「▶ 开始导航」。"
+                     % os.path.basename(path))
+        return True
 
     def save_route(self, name=None):
         """把当前路线存成一份可复用的档案（点 + 起点/目标，按地图区分）。"""

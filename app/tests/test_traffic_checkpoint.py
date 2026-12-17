@@ -333,6 +333,36 @@ class BroadcastWiringTests(unittest.TestCase):
             self.task(receiver)._checkpoint_observer()
 
 
+class CheckpointStateSyncTests(unittest.TestCase):
+    def test_empty_completed_state_clears_the_previous_status(self):
+        observer = types.SimpleNamespace(
+            update=Mock(side_effect=[
+                dict(observing=False, reason="红绿灯检查点：已通过"),
+                {},
+            ]),
+            snapshot=Mock(return_value={}),
+        )
+        car_state = Mock()
+        task = NavigationTask.__new__(NavigationTask)
+        task._traffic_checkpoint = observer
+        task._traffic_checkpoint_snapshot = dict(
+            observing=True, reason="红绿灯检查点：正在观察")
+        task._traffic_checkpoints = (TrafficCheckpoint(42, 0., 0.),)
+        task._signal_listening_enabled = lambda: True
+        task.model = types.SimpleNamespace(snapshot=Mock(return_value=dict(
+            pose=(.1, 0., 0.), pose_stale=False)))
+        task.task_state = lambda: car_state
+
+        task.update_traffic_checkpoint()
+        car_state.update.assert_called_once_with(
+            traffic_checkpoint=dict(
+                observing=False, reason="红绿灯检查点：已通过"))
+
+        task.update_traffic_checkpoint()
+        self.assertEqual(task._traffic_checkpoint_snapshot, {})
+        car_state.update.assert_called_with(traffic_checkpoint={})
+
+
 class ListenerGateTests(unittest.TestCase):
     def task(self, enabled):
         self.enabled = enabled

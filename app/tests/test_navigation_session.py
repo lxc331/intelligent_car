@@ -128,6 +128,18 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertEqual(session.snapshot()["goal_state"], "joint_avoid")
         self.assertIn("joint_avoid", backend.calls)
 
+    def test_status_snapshot_keeps_joint_avoid_completion_marker(self):
+        session, _backend = self.session(interval=10.)
+        session._apply_result_locked("status", {
+            "connected": True,
+            "running": True,
+            "goal_state": "joint_resuming",
+            "joint_avoid": {"done": True, "phase": "done"},
+        })
+        snapshot = session.snapshot()
+        self.assertEqual(snapshot["goal_state"], "joint_resuming")
+        self.assertTrue(snapshot["joint_avoid"]["done"])
+
     def test_background_status_polls_without_any_page_tick(self):
         session, backend = self.session(interval=.05)
         wait_until(lambda: backend.calls.count("status") >= 2)

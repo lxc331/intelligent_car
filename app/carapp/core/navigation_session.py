@@ -34,7 +34,7 @@ class NavigationSession:
         self._state = dict(connected=False, running=False, ready=False, owned=False,
                            busy=False, operation="", motion_active=False,
                            goal_state="idle", detail="未连接导航服务",
-                           ready_reasons=[])
+                           ready_reasons=[], joint_avoid={})
         self._epoch = 0
         self._status_failures = 0
         self._active_operation = ""
@@ -161,6 +161,8 @@ class NavigationSession:
             self._state.update(running=result.get("running", False), ready=False)
         if "goal_state" in result:
             self._state["goal_state"] = result["goal_state"]
+        if isinstance(result.get("joint_avoid"), dict):
+            self._state["joint_avoid"] = dict(result["joint_avoid"])
         waiting_navigation = self._pending and self._pending[0] in ("navigate", "follow_path")
         # A disconnected adapter can revoke its local grant but cannot claim a
         # vehicle-side stop acknowledgement. Keep existing motion reserved.

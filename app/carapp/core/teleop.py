@@ -132,11 +132,16 @@ class TeleopController:
             self.target = ""
 
     def _stop_locked(self):
+        # Cleanup also runs when switching vehicles. If this controller never
+        # acquired manual control, sending a fallback stop to the active car
+        # would cancel a background navigation task that it does not own.
+        should_stop = bool(self.target or any(self.last_twist))
         self.blocked.update(self.pressed)
         self.pressed.clear()
         self.last_twist = (0., 0., 0.)
-        # 停车要发到"刚才在控制的那台车"，不是切过去的新车。
-        self._stop_target()
+        if should_stop:
+            # 停车要发到"刚才在控制的那台车"，不是切过去的新车。
+            self._stop_target()
         self.target = ""
 
     def _stop_target(self):

@@ -1119,7 +1119,8 @@ class NavigationStartupTests(unittest.TestCase):
     def test_road_tools_sit_next_to_the_route_archive_buttons(self):
         """人工路网 / 标注器回到主界面，紧挨「保存路线 / 加载路线…」（与最初版本一致）。"""
         main_titles = NavigationStartupTests._buttons(self.feature.main_panel)
-        for label in ("保存路线", "加载路线…", "人工路网编辑", "路网标注器…"):
+        for label in ("保存路线", "加载路线…", "选择已规划路线…", "应用路线",
+                      "人工路网编辑", "路网标注器…"):
             self.assertIn(label, main_titles)
         dialog_titles = NavigationStartupTests._buttons(self.feature.config_dialog)
         for moved in ("人工路网编辑", "路网标注器…", "保存路网", "返回绘制"):
@@ -1701,6 +1702,40 @@ class NavigationDrawnRouteTests(unittest.TestCase):
                                stroke=[[0., 0.], [.5, 0.]]), handle)
         names = [item["name"] for item in self.feature.saved_routes()]
         self.assertEqual(names, ["本图"])
+
+    def test_selected_planned_route_is_applied_without_starting_navigation(self):
+        folder = self.saved_dir()
+        path = os.path.join(folder, "已规划路线.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(dict(
+                version=1,
+                name="已规划路线",
+                map=self.feature._route_map_key(),
+                kind="stroke",
+                stroke=[[.2, .2], [.5, .2], [.9, .2]],
+            ), handle)
+
+        with patch("carapp.features.navigation.filedialog.askopenfilename",
+                   return_value=path):
+            self.assertTrue(self.feature.select_planned_route())
+        self.assertEqual(self.feature.route_file_var.get(), "已规划路线.json")
+        self.assertEqual(self.feature.fitted_path, (),
+                         "仅选择文件时不能提前改动当前路线")
+
+        with patch("carapp.features.navigation.valid_target", return_value=True):
+            self.assertTrue(self.feature.apply_selected_route())
+        self.assertGreater(len(self.feature.fitted_path), 2)
+        self.assertIsNotNone(self.feature.start_pose)
+        self.assertIn("点击「▶ 开始导航」", self.feature._status_text)
+        self.assertFalse(
+            any(call[0] == "follow_path" for call in self.session.calls),
+            "应用路线只准备待发车状态，不能在用户点击开始导航前下发路径",
+        )
+
+    def test_apply_without_selected_route_is_refused(self):
+        self.saved_dir()
+        self.assertFalse(self.feature.apply_selected_route())
+        self.assertIn("请先", self.feature._status_text)
 
     def test_release_fits_and_plans_immediately_without_confirmation(self):
         self.assertTrue(self.draw())
