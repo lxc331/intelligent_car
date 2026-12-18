@@ -788,6 +788,11 @@
     }
 }
 
+body.fullscreen-mode .basic-control-page {
+    height: 100%;
+    min-height: 0;
+}
+
 @media (max-width: 640px) {
     .basic-control-page {
         padding: 10px;

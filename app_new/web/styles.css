@@ -1298,6 +1298,23 @@ a:focus-visible {
     display: none;
 }
 
+body.route-mode .route-toolbar,
+body.route-mode .route-hero {
+    display: none;
+}
+
+body.route-mode .route-body {
+    height: 100%;
+}
+
+body.route-mode .brand-copy {
+    display: flex;
+}
+
+body.route-mode .brand-mark {
+    font-size: 19px;
+}
+
 .route-toolbar {
     display: flex;
     min-height: 36px;
@@ -2328,6 +2345,51 @@ a:focus-visible {
     height: 12px;
 }
 
+body.fullscreen-mode .dashboard-shell {
+    height: 100vh;
+    min-height: 100vh;
+    max-height: 100vh;
+    overflow: hidden;
+    padding-bottom: var(--status-height);
+}
+
+body.fullscreen-mode .dashboard-grid {
+    min-height: 0;
+    flex: 1;
+}
+
+body.fullscreen-mode .dashboard-column,
+body.fullscreen-mode .center-top,
+body.fullscreen-mode .command-panel {
+    min-height: 0;
+}
+
+body.fullscreen-mode .route-page {
+    height: calc(100vh - var(--header-height) - var(--status-height));
+    min-height: 0;
+    overflow: hidden;
+}
+
+body.fullscreen-mode .route-workspace {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+}
+
+body.fullscreen-mode .route-body {
+    height: 100%;
+    min-height: 0;
+    flex: 1;
+}
+
+body.fullscreen-mode .route-page-host,
+body.fullscreen-mode .route-side-host,
+body.fullscreen-mode .route-capability-panel {
+    height: 100%;
+    min-height: 0;
+}
+
 @media (max-width: 1320px) {
     :root {
         --header-height: 104px;
@@ -2461,6 +2523,17 @@ a:focus-visible {
 
     .brand-block {
         display: none;
+    }
+
+    body.route-mode .command-header {
+        grid-template-columns: auto minmax(0, 1fr);
+        grid-template-areas:
+            "brand title"
+            "actions actions";
+    }
+
+    body.route-mode .brand-block {
+        display: inline-flex;
     }
 
     .header-actions {

@@ -21,8 +21,10 @@ if __package__ in (None, ""):
 from app_new.core.dashboard_data import DashboardRepository
 from app_new.core.camera_hub import CameraHub
 from app_new.core.control_hub import ControlHub
+from app_new.core.terminal_hub import TerminalHub
 from app_new.core.visual_pick_service import VisualPickService
 from app_new.core.probe import EndpointProbe
+from app_new.core.sandbox_service import SandboxService
 
 
 APP_NEW_DIR = Path(__file__).resolve().parent
@@ -38,6 +40,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     camera_hub: CameraHub | None
     control_hub: ControlHub | None
     visual_pick: VisualPickService | None
+    terminal_hub: TerminalHub | None
+    sandbox_service: SandboxService | None
     server_version = "ClawPiDashboard/0.1"
 
     def do_GET(self):
@@ -75,6 +79,54 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             else:
                 self._json(self.visual_pick.snapshot_all())
             return
+        if parsed.path == "/api/terminal/state":
+            if self.terminal_hub is None:
+                self._json({"error": "终端服务未启用"}, status=503)
+                return
+            query = parse_qs(parsed.query)
+            requested = (query.get("vehicle_id") or [None])[0]
+            if requested:
+                self._json(self.terminal_hub.state(requested))
+            else:
+                self._json(self.terminal_hub.states())
+            return
+        if parsed.path == "/api/sandbox/state":
+            if self.sandbox_service is None:
+                self._json({"error": "沙盘生态服务未启用"}, status=503)
+                return
+            self._json(self.sandbox_service.snapshot())
+            return
+        if parsed.path == "/api/terminal/events":
+            query = parse_qs(parsed.query)
+            requested = (query.get("vehicle_id") or [None])[0]
+            self._terminal_events(requested)
+            return
+        if parsed.path in ("/api/terminal/files", "/api/terminal/file"):
+            if self.terminal_hub is None:
+                self._json({"error": "终端服务未启用"}, status=503)
+                return
+            query = parse_qs(parsed.query)
+            vehicle_id = (query.get("vehicle_id") or [""])[0]
+            path = (query.get("path") or ["~"])[0]
+            scope = (query.get("scope") or ["host"])[0]
+            try:
+                if parsed.path.endswith("/files"):
+                    result = self.terminal_hub.list_directory(
+                        vehicle_id,
+                        path,
+                        scope,
+                    )
+                else:
+                    result = self.terminal_hub.read_file(
+                        vehicle_id,
+                        path,
+                        scope,
+                    )
+            except Exception as exc:
+                self._json({"ok": False, "reason": str(exc)}, status=400)
+                return
+            self._json(result)
+            return
         if parsed.path == "/api/camera/stream":
             query = parse_qs(parsed.query)
             requested = (query.get("vehicle_id") or [None])[0]
@@ -105,14 +157,26 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             "/api/visual-pick/start",
             "/api/visual-pick/cancel",
         )
-        if parsed.path not in control_paths + visual_paths:
+        terminal_paths = (
+            "/api/terminal/connect",
+            "/api/terminal/disconnect",
+            "/api/terminal/input",
+            "/api/terminal/resize",
+            "/api/terminal/clear",
+            "/api/terminal/container",
+        )
+        if parsed.path not in control_paths + visual_paths + terminal_paths:
             self._json({"error": "接口不存在"}, status=404)
             return
         is_visual = parsed.path in visual_paths
+        is_terminal = parsed.path in terminal_paths
         if is_visual and self.visual_pick is None:
             self._json({"error": "视觉夹取服务未启用"}, status=503)
             return
-        if not is_visual and self.control_hub is None:
+        if is_terminal and self.terminal_hub is None:
+            self._json({"error": "终端服务未启用"}, status=503)
+            return
+        if not is_visual and not is_terminal and self.control_hub is None:
             self._json({"error": "控制服务未启用"}, status=503)
             return
         try:
@@ -125,6 +189,49 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             vehicle_id = str(payload.get("vehicle_id") or "")
             if not vehicle_id:
                 raise ValueError("缺少 vehicle_id")
+            if is_terminal:
+                try:
+                    if parsed.path.endswith("/connect"):
+                        state = self.terminal_hub.connect(
+                            vehicle_id,
+                            payload.get("username"),
+                            payload.get("password"),
+                            payload.get("port"),
+                        )
+                        result = {"ok": True, "state": state}
+                    elif parsed.path.endswith("/disconnect"):
+                        result = {
+                            "ok": True,
+                            "state": self.terminal_hub.disconnect(vehicle_id),
+                        }
+                    elif parsed.path.endswith("/input"):
+                        result = {
+                            "ok": self.terminal_hub.send(
+                                vehicle_id,
+                                payload.get("text", ""),
+                            )
+                        }
+                    elif parsed.path.endswith("/resize"):
+                        result = {
+                            "ok": self.terminal_hub.resize(
+                                vehicle_id,
+                                payload.get("columns", 100),
+                                payload.get("rows", 30),
+                            )
+                        }
+                    elif parsed.path.endswith("/clear"):
+                        result = {
+                            "ok": self.terminal_hub.clear(vehicle_id)
+                        }
+                    else:
+                        result = {
+                            "ok": self.terminal_hub.enter_container(vehicle_id)
+                        }
+                except Exception as exc:
+                    result = {"ok": False, "reason": str(exc)}
+                status = 200 if result.get("ok") else 409
+                self._json(result, status=status)
+                return
             if is_visual:
                 if parsed.path.endswith("/analysis"):
                     result = self.visual_pick.set_analysis_enabled(
@@ -225,6 +332,42 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         for vehicle in payload.get("vehicles") or ():
             merge(vehicle)
         merge(payload.get("vehicle") or {})
+
+    def _terminal_events(self, requested_vehicle: str | None) -> None:
+        if self.terminal_hub is None:
+            self._json({"error": "终端服务未启用"}, status=503)
+            return
+        if not requested_vehicle:
+            self._json({"error": "缺少 vehicle_id"}, status=400)
+            return
+        try:
+            subscriber = self.terminal_hub.subscribe(requested_vehicle)
+        except KeyError as exc:
+            self._json({"error": str(exc)}, status=404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            while not self.terminal_hub.stopped:
+                try:
+                    event = subscriber.get(timeout=10.0)
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                if event.get("kind") == "stop":
+                    break
+                payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+                self.wfile.write(b"data: " + payload + b"\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.terminal_hub.unsubscribe(requested_vehicle, subscriber)
 
     def _camera_snapshot(self, requested_vehicle: str | None) -> None:
         try:
@@ -362,6 +505,8 @@ def build_server(
     CameraHub | None,
     ControlHub | None,
     VisualPickService | None,
+    TerminalHub | None,
+    SandboxService | None,
 ]:
     repository = DashboardRepository(SETTINGS_PATH, SAVED_MAPS_PATH)
     probe = None
@@ -393,14 +538,42 @@ def build_server(
             camera_hub,
             control_hub,
         )
+    terminal_hub = None
+    if control_targets:
+        terminal_targets = []
+        for target in control_targets:
+            terminal_cfg = (target.get("config") or {}).get("terminal") or {}
+            terminal_targets.append(
+                {
+                    "vehicle_id": target["vehicle_id"],
+                    "host": target["host"],
+                    "port": int(terminal_cfg.get("port") or 22),
+                    "username": str(terminal_cfg.get("username") or "pi"),
+                }
+            )
+        terminal_hub = TerminalHub(
+            terminal_targets,
+            known_hosts=ROOT_DIR / "app" / "config" / "ssh_known_hosts",
+        )
+        terminal_hub.start()
+    sandbox_service = None
+    try:
+        sandbox_service = SandboxService(
+            json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        )
+        sandbox_service.start()
+    except Exception:
+        sandbox_service = None
     DashboardHandler.camera_hub = camera_hub
     DashboardHandler.control_hub = control_hub
     DashboardHandler.visual_pick = visual_pick
+    DashboardHandler.terminal_hub = terminal_hub
+    DashboardHandler.sandbox_service = sandbox_service
     DashboardHandler.repository = repository
     handler = partial(DashboardHandler, directory=str(WEB_DIR))
     server = ThreadingHTTPServer((host, int(port)), handler)
     server.daemon_threads = True
-    return server, repository, probe, camera_hub, control_hub, visual_pick
+    return server, repository, probe, camera_hub, control_hub, visual_pick, terminal_hub, sandbox_service
 
 
 def _open_after_delay(url: str) -> None:
@@ -420,7 +593,7 @@ def run() -> int:
     parser.add_argument("--no-control", action="store_true")
     args = parser.parse_args()
 
-    server, _repository, probe, camera_hub, control_hub, visual_pick = build_server(
+    server, _repository, probe, camera_hub, control_hub, visual_pick, terminal_hub, sandbox_service = build_server(
         args.host,
         args.port,
         enable_probe=not args.no_probe,
@@ -446,6 +619,10 @@ def run() -> int:
             probe.stop()
         if visual_pick is not None:
             visual_pick.stop()
+        if terminal_hub is not None:
+            terminal_hub.stop()
+        if sandbox_service is not None:
+            sandbox_service.stop()
         if camera_hub is not None:
             camera_hub.stop()
         if control_hub is not None:

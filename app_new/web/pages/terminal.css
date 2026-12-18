@@ -1,0 +1,379 @@
+.terminal-page {
+    display: flex;
+    height: auto;
+    padding: 14px;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.terminal-connection-bar {
+    display: flex;
+    min-height: 54px;
+    padding: 9px 11px;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+    border: 1px solid rgba(62, 145, 194, 0.24);
+    background: rgba(6, 28, 51, 0.55);
+}
+
+.terminal-connection-bar select,
+.terminal-connection-bar input {
+    height: 34px;
+    padding: 0 9px;
+    border: 1px solid rgba(66, 153, 204, 0.32);
+    color: #e1f7ff;
+    background: #061a2e;
+    font: inherit;
+    font-size: 9px;
+}
+
+.terminal-connection-bar select {
+    min-width: 165px;
+}
+
+.terminal-connection-bar input[data-terminal-user] {
+    width: 86px;
+}
+
+.terminal-connection-bar input[data-terminal-password] {
+    width: 145px;
+}
+
+.terminal-connection-bar input[data-terminal-port] {
+    width: 62px;
+}
+
+.terminal-connection-bar button,
+.terminal-action-bar button,
+.terminal-file-toolbar button {
+    height: 32px;
+    padding: 0 12px;
+    border: 1px solid rgba(66, 158, 208, 0.34);
+    color: #d9f4ff;
+    background: rgba(11, 54, 84, 0.44);
+    cursor: pointer;
+    font-size: 9px;
+}
+
+.terminal-connection-bar button:hover:not(:disabled),
+.terminal-action-bar button:hover:not(:disabled),
+.terminal-file-toolbar button:hover:not(:disabled) {
+    border-color: var(--cyan);
+    color: #fff;
+}
+
+.terminal-connection-bar button.primary {
+    border-color: rgba(72, 223, 153, 0.44);
+    color: var(--green);
+}
+
+.terminal-connection-bar button.danger {
+    border-color: rgba(255, 103, 124, 0.45);
+    color: var(--red);
+}
+
+.terminal-connection-bar button:disabled,
+.terminal-action-bar button:disabled,
+.terminal-file-toolbar button:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+}
+
+.terminal-ssh-status {
+    display: inline-flex;
+    margin-left: auto;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 9px;
+    white-space: nowrap;
+}
+
+.terminal-ssh-status i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted-dim);
+}
+
+.terminal-ssh-status.online {
+    color: var(--green);
+}
+
+.terminal-ssh-status.online i {
+    background: var(--green);
+    box-shadow: 0 0 8px rgba(72, 223, 153, 0.46);
+}
+
+.terminal-shell {
+    display: flex;
+    height: clamp(360px, calc(100vh - 380px), 700px);
+    min-height: 360px;
+    max-height: 700px;
+    overflow: hidden;
+    border: 1px solid rgba(62, 145, 194, 0.26);
+    background: #050a10;
+    flex: 0 0 auto;
+    flex-direction: column;
+}
+
+.terminal-action-bar {
+    display: flex;
+    min-height: 42px;
+    padding: 5px 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: 1px solid rgba(67, 143, 190, 0.23);
+    background: rgba(5, 25, 46, 0.95);
+}
+
+.terminal-action-bar span {
+    margin-left: auto;
+    color: var(--muted-dim);
+    font-size: 8px;
+}
+
+.terminal-xterm-host {
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    padding: 8px;
+    flex: 1 1 0;
+}
+
+.terminal-xterm-host .xterm {
+    height: 100%;
+}
+
+.terminal-xterm-host .xterm-viewport {
+    background-color: #050a10 !important;
+}
+
+.terminal-files {
+    display: flex;
+    height: clamp(360px, calc(100vh - 380px), 700px);
+    min-height: 360px;
+    max-height: 700px;
+    padding: 12px;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.terminal-files-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.terminal-files-heading h3 {
+    margin: 0;
+    color: #e3f8ff;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.terminal-files-heading span {
+    color: var(--muted-dim);
+    font-size: 8px;
+}
+
+.terminal-file-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.terminal-file-toolbar select,
+.terminal-file-toolbar input {
+    height: 32px;
+    padding: 0 8px;
+    border: 1px solid rgba(65, 148, 196, 0.3);
+    color: #e0f6ff;
+    background: #061a2e;
+    font: inherit;
+    font-size: 8px;
+}
+
+.terminal-file-toolbar select {
+    width: 108px;
+}
+
+.terminal-file-toolbar input {
+    min-width: 80px;
+    flex: 1;
+}
+
+.terminal-file-list {
+    min-height: 260px;
+    overflow: auto;
+    border: 1px solid rgba(58, 132, 178, 0.2);
+    background: rgba(6, 25, 44, 0.45);
+    flex: 1;
+}
+
+.terminal-file-row {
+    display: grid;
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 8px;
+    align-items: center;
+    border: 0;
+    border-bottom: 1px solid rgba(58, 128, 172, 0.13);
+    color: #cce8f5;
+    background: transparent;
+    cursor: pointer;
+    grid-template-columns: minmax(0, 1fr) 58px 72px;
+    gap: 6px;
+    text-align: left;
+}
+
+.terminal-file-row:hover {
+    color: #fff;
+    background: rgba(25, 91, 132, 0.24);
+}
+
+.terminal-file-row strong,
+.terminal-file-row span {
+    overflow: hidden;
+    font-size: 8px;
+    font-weight: 400;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.terminal-file-row span {
+    color: var(--muted-dim);
+}
+
+.terminal-file-message {
+    padding: 14px;
+    color: var(--muted-dim);
+    font-size: 9px;
+    line-height: 1.6;
+}
+
+.terminal-preview {
+    display: flex;
+    min-height: 130px;
+    max-height: 34%;
+    overflow: hidden;
+    border: 1px solid rgba(58, 132, 178, 0.22);
+    background: #040a11;
+    flex-direction: column;
+}
+
+.terminal-preview header {
+    display: flex;
+    min-height: 32px;
+    padding: 0 9px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid rgba(58, 132, 178, 0.18);
+    color: #cddbe5;
+    font-size: 8px;
+}
+
+.terminal-preview header span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.terminal-preview pre {
+    min-height: 0;
+    margin: 0;
+    padding: 9px;
+    overflow: auto;
+    color: #cfe6f2;
+    flex: 1;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 9px;
+    line-height: 1.55;
+    white-space: pre;
+}
+
+@media (min-width: 1081px) {
+    body:has(.terminal-page) {
+        overflow-y: hidden;
+    }
+
+    .route-page:has(.terminal-page) {
+        height: calc(100vh - var(--header-height) - var(--status-height));
+        min-height: 0;
+        overflow: hidden;
+    }
+
+    .route-page:has(.terminal-page) .route-workspace {
+        min-height: 0;
+        flex: 1;
+    }
+
+    .route-page:has(.terminal-page) .route-body {
+        height: 100%;
+        overflow: hidden;
+    }
+
+    .route-page:has(.terminal-page) .route-page-host,
+    .route-page:has(.terminal-page) .route-side-host {
+        overflow: hidden;
+    }
+}
+
+body.fullscreen-mode .terminal-page {
+    height: 100%;
+    min-height: 0;
+}
+
+body.fullscreen-mode .terminal-shell {
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    flex: 1 1 0;
+}
+
+body.fullscreen-mode .terminal-xterm-host {
+    min-height: 0;
+}
+
+body.fullscreen-mode .terminal-files {
+    height: 100%;
+    min-height: 0;
+    max-height: none;
+}
+
+@media (max-width: 760px) {
+    .terminal-page {
+        height: auto;
+        padding: 9px;
+    }
+
+    .terminal-shell {
+        height: 620px;
+        max-height: 620px;
+    }
+
+    .terminal-connection-bar input[data-terminal-password] {
+        flex: 1 1 130px;
+    }
+
+    .terminal-ssh-status {
+        width: 100%;
+        margin-left: 0;
+    }
+
+    .terminal-xterm-host {
+        min-height: 0;
+    }
+
+    .terminal-files {
+        height: 650px;
+        min-height: 650px;
+        max-height: 650px;
+    }
+}

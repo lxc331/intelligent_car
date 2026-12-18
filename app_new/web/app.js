@@ -33,7 +33,8 @@
         toastTimer: null,
         activePageId: null,
         pageImplementation: null,
-        cameraSignature: ""
+        cameraSignature: "",
+        shellDefaults: null
     };
 
     const elements = {};
@@ -56,6 +57,46 @@
         ].forEach((id) => {
             elements[id] = document.getElementById(id);
         });
+        elements.brandLink = document.querySelector(".brand-block");
+        elements.brandMark = document.querySelector(".brand-mark");
+        elements.brandTitle = document.querySelector(".brand-copy strong");
+        elements.brandSubtitle = document.querySelector(".brand-copy small");
+        elements.shellKicker = document.querySelector(".title-kicker");
+        elements.shellTitle = document.querySelector(".title-block h1");
+        elements.shellSubtitle = document.querySelector(".title-block p");
+        state.shellDefaults = {
+            mark: elements.brandMark?.textContent || "CP",
+            brandTitle: elements.brandTitle?.textContent || "CLAWPI",
+            brandSubtitle: elements.brandSubtitle?.textContent || "MOBILE ROBOT COMMAND",
+            kicker: elements.shellKicker?.textContent || "",
+            title: elements.shellTitle?.textContent || "",
+            subtitle: elements.shellSubtitle?.textContent || ""
+        };
+    }
+
+    function applyRouteShell(page) {
+        document.body.classList.add("route-mode");
+        elements.brandLink?.setAttribute("aria-label", "返回首页");
+        if (elements.brandMark) elements.brandMark.textContent = "⌂";
+        if (elements.brandTitle) elements.brandTitle.textContent = "首页";
+        if (elements.brandSubtitle) elements.brandSubtitle.textContent = "HOME";
+        if (elements.shellKicker) elements.shellKicker.textContent = page.english || "PAGE";
+        if (elements.shellTitle) elements.shellTitle.textContent = page.title;
+        if (elements.shellSubtitle) elements.shellSubtitle.textContent = page.description || "";
+    }
+
+    function restoreOverviewShell() {
+        document.body.classList.remove("route-mode");
+        const defaults = state.shellDefaults;
+        elements.brandLink?.setAttribute("aria-label", "回到运行总览");
+        if (defaults) {
+            if (elements.brandMark) elements.brandMark.textContent = defaults.mark;
+            if (elements.brandTitle) elements.brandTitle.textContent = defaults.brandTitle;
+            if (elements.brandSubtitle) elements.brandSubtitle.textContent = defaults.brandSubtitle;
+            if (elements.shellKicker) elements.shellKicker.textContent = defaults.kicker;
+            if (elements.shellTitle) elements.shellTitle.textContent = defaults.title;
+            if (elements.shellSubtitle) elements.shellSubtitle.textContent = defaults.subtitle;
+        }
     }
 
     function iconMarkup(name, className = "") {
@@ -383,6 +424,7 @@
 
     function renderRoutePage(page) {
         clearPageMount();
+        applyRouteShell(page);
         elements.routeBreadcrumb.textContent = `运行总览 / ${page.title}`;
         elements.routePageEnglish.textContent = page.english;
         elements.routePageTitle.textContent = page.title;
@@ -448,6 +490,7 @@
     function showOverviewRoute() {
         state.activePageId = null;
         clearPageMount();
+        restoreOverviewShell();
         elements.overview.hidden = false;
         elements.routePage.hidden = true;
         updateRouteCardState();
@@ -566,7 +609,17 @@
         }, 2600);
     }
 
+    function syncFullscreenMode() {
+        const active = Boolean(document.fullscreenElement);
+        document.body.classList.toggle("fullscreen-mode", active);
+        window.requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    }
+
     function bindEvents() {
+        elements.brandLink?.addEventListener("click", (event) => {
+            event.preventDefault();
+            openOverview();
+        });
         elements.profileFleet.addEventListener("click", (event) => {
             const target = event.target.closest("[data-profile-vehicle-id]");
             if (target) selectVehicle(target.dataset.profileVehicleId);
@@ -583,6 +636,7 @@
                 showToast("当前浏览器不允许全屏切换。");
             }
         });
+        document.addEventListener("fullscreenchange", syncFullscreenMode);
         elements.cameraPair.addEventListener("click", (event) => {
             const button = event.target.closest("[data-camera-refresh]");
             const card = button?.closest("[data-camera-vehicle-id]");
@@ -613,6 +667,7 @@
         cacheElements();
         hydrateIcons();
         bindEvents();
+        syncFullscreenMode();
         updateClock();
         window.setInterval(updateClock, 1000);
         await loadDashboard();

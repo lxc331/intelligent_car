@@ -1,0 +1,333 @@
+.sandbox-page {
+    display: flex;
+    height: 100%;
+    min-height: 0;
+    padding: 14px;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.sandbox-signal-head {
+    display: flex;
+    min-height: 44px;
+    padding: 8px 12px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    border: 1px solid rgba(63, 147, 196, 0.24);
+    background: rgba(6, 29, 52, 0.54);
+}
+
+.sandbox-signal-head strong {
+    color: #e0f7ff;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.sandbox-signal-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 9px;
+}
+
+.sandbox-signal-status i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted-dim);
+}
+
+.sandbox-signal-status.online {
+    color: var(--green);
+}
+
+.sandbox-signal-status.online i {
+    background: var(--green);
+    box-shadow: 0 0 8px rgba(72, 223, 153, 0.46);
+}
+
+.sandbox-signal-grid {
+    display: grid;
+    min-height: 0;
+    flex: 1;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.sandbox-signal-axis {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    padding: 16px;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 16px;
+    border: 1px solid rgba(64, 145, 192, 0.23);
+    background:
+        linear-gradient(145deg, rgba(24, 101, 148, 0.13), transparent 58%),
+        rgba(5, 24, 44, 0.58);
+}
+
+.sandbox-signal-axis::before {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    width: 15px;
+    height: 15px;
+    content: "";
+    border-top: 1px solid var(--line-strong);
+    border-left: 1px solid var(--line-strong);
+}
+
+.sandbox-axis-title {
+    color: #cfeaf7;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+.sandbox-lamps {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: clamp(18px, 3vw, 42px);
+}
+
+.sandbox-lamp {
+    display: flex;
+    align-items: center;
+    flex-direction: column;
+    gap: 7px;
+    color: var(--muted-dim);
+    font-size: 8px;
+}
+
+.sandbox-lamp i {
+    display: block;
+    width: clamp(48px, 4.6vw, 68px);
+    height: clamp(48px, 4.6vw, 68px);
+    border: 2px solid rgba(91, 126, 149, 0.28);
+    border-radius: 50%;
+    background: #13202c;
+    box-shadow: inset 0 0 18px rgba(0, 0, 0, 0.42);
+    transition: background 160ms ease, box-shadow 160ms ease;
+}
+
+.sandbox-lamp.red.active i {
+    border-color: #ff7588;
+    background: #ff455f;
+    box-shadow: 0 0 28px rgba(255, 69, 95, 0.58), inset 0 0 18px rgba(255, 255, 255, 0.23);
+}
+
+.sandbox-lamp.yellow.active i {
+    border-color: #ffe275;
+    background: #ffc934;
+    box-shadow: 0 0 28px rgba(255, 201, 52, 0.55), inset 0 0 18px rgba(255, 255, 255, 0.25);
+}
+
+.sandbox-lamp.green.active i {
+    border-color: #72edb3;
+    background: #3bd889;
+    box-shadow: 0 0 28px rgba(59, 216, 137, 0.55), inset 0 0 18px rgba(255, 255, 255, 0.23);
+}
+
+.sandbox-axis-state {
+    color: #effbff;
+    font-size: 19px;
+    font-weight: 600;
+}
+
+.sandbox-axis-countdown {
+    min-height: 28px;
+    color: var(--gold);
+    font-family: "Bahnschrift", "Consolas", monospace;
+    font-size: 18px;
+}
+
+.sandbox-axis-countdown:empty::after {
+    content: "--";
+    color: var(--muted-dim);
+}
+
+.sandbox-cameras {
+    display: flex;
+    height: 100%;
+    min-height: 0;
+    padding: 12px;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.sandbox-cameras.main-cameras {
+    height: 100%;
+    padding: 14px;
+}
+
+.main-cameras .sandbox-camera-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: minmax(0, 1fr);
+}
+
+.sandbox-signal-side {
+    display: flex;
+    height: 100%;
+    min-height: 0;
+    padding: 12px;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sandbox-signal-side .sandbox-signal-grid {
+    min-height: 0;
+    flex: 1;
+    grid-template-columns: 1fr;
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.sandbox-signal-side .sandbox-signal-axis {
+    min-height: 0;
+    padding: 10px;
+    gap: 7px;
+}
+
+.sandbox-signal-side .sandbox-lamps {
+    gap: 18px;
+}
+
+.sandbox-signal-side .sandbox-lamp i {
+    width: 44px;
+    height: 44px;
+}
+
+.sandbox-signal-side .sandbox-axis-state {
+    font-size: 15px;
+}
+
+.sandbox-signal-side .sandbox-axis-countdown {
+    min-height: 22px;
+    font-size: 14px;
+}
+
+.sandbox-cameras-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.sandbox-cameras-heading h3 {
+    margin: 0;
+    color: #e2f8ff;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.sandbox-cameras-heading span {
+    color: var(--muted-dim);
+    font-size: 8px;
+}
+
+.sandbox-camera-list {
+    display: grid;
+    min-height: 0;
+    flex: 1;
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.sandbox-camera-card {
+    display: flex;
+    min-height: 0;
+    padding: 8px;
+    border: 1px solid rgba(61, 144, 192, 0.23);
+    background: rgba(6, 27, 49, 0.5);
+    flex-direction: column;
+}
+
+.sandbox-camera-card header {
+    display: flex;
+    min-height: 30px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.sandbox-camera-card header strong {
+    color: #d8f3ff;
+    font-size: 10px;
+    font-weight: 500;
+}
+
+.sandbox-camera-card header span {
+    color: var(--muted-dim);
+    font-size: 8px;
+}
+
+.sandbox-camera-stage {
+    position: relative;
+    min-height: 120px;
+    overflow: hidden;
+    border: 1px solid rgba(55, 136, 185, 0.24);
+    background: #020a13;
+    flex: 1;
+}
+
+.sandbox-camera-stage img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.sandbox-camera-placeholder {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 6px;
+    color: var(--muted-dim);
+    font-size: 8px;
+    text-align: center;
+}
+
+.sandbox-camera-placeholder strong {
+    color: #9bc4dc;
+    font-size: 10px;
+    font-weight: 500;
+}
+
+@media (max-width: 760px) {
+    .sandbox-page {
+        height: auto;
+        min-height: 780px;
+    }
+
+    .sandbox-signal-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .sandbox-signal-axis {
+        min-height: 280px;
+    }
+
+    .sandbox-cameras {
+        height: 760px;
+    }
+
+    .sandbox-cameras.main-cameras {
+        height: 720px;
+    }
+
+    .main-cameras .sandbox-camera-list {
+        grid-template-columns: 1fr;
+        grid-template-rows: repeat(2, minmax(0, 1fr));
+    }
+
+    .sandbox-signal-side {
+        height: 920px;
+    }
+}

@@ -84,6 +84,28 @@ window.AppNewPages.register("basic_control", {
 - 主操作区使用“运动控制 / 夹取功能”两个页签；方向和速度控制合并到“运动控制”模块内。
 - 夹取动作使用原 app 的 `/ros_robot_controller/pwm_servo/set_state` 话题和舵机配置值。
 
+## 集成终端
+
+`#/integrated-terminal` 已接入原 app 的 SSH 核心：
+
+- 每辆车独立维护 SSH PTY 会话和回滚缓冲，切换车辆只切换显示。
+- 服务启动时从仓库根目录密码文件读取本机密码，自动连接所有配置车辆的 SSH；断线后自动重试。
+- 支持 SSH 用户、密码、端口、连接、断开和连接状态；密码不会回传或写入日志。
+- 浏览器密码框只显示“已读取本机密码（留空复用）”，实际密码只保存在服务进程内存中。
+- 使用本地化的 xterm.js 显示终端，输出通过 SSE 推送，输入和终端尺寸通过本地接口发送。
+- 支持 `Ctrl+C`、清屏、复制、粘贴和“进入 ClawPi”容器。
+- 右侧提供宿主机 / ClawPi 容器只读文件浏览、用户目录和 ROS 源码快捷入口。
+- 普通文件最多只读预览前 256KB；二进制文件只显示大小，不提供编辑、上传或删除。
+- 原依赖 `paramiko`；xterm.js `5.5.0` 与 addon-fit `0.10.0` 已放在 `app_new/web/vendor/xterm/`。
+
+## 沙盘生态
+
+- 服务启动后自动监听 `signal.port`（默认 UDP `8765`）的红绿灯 JSON 广播。
+- 页面显示横向/纵向红黄绿灯、倒计时、阶段、发送端、序号、掩码和收包统计。
+- 接收逻辑复用原 app 的 `SignalReceiver` 和灯态校正规则，超时后保留最后灯态并标记。
+- 右侧预留两路路侧摄像头，支持浏览器可直接显示的 HTTP/HTTPS 图片或 MJPEG 地址。
+- 摄像头地址填写在 `app_new/data/sandbox_cameras.json` 的 `cameras[].url`；没有配置或地址格式不支持时显示等待槽位。
+
 ## 边界
 
 - 新代码全部位于 `app_new`，不修改原 `app`。
