@@ -5,13 +5,17 @@ from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font as tkfont, ttk
 
 from carapp.config import APP_DIR
 from carapp.core.ai_actions import AIActionRunner, build_system_prompt, parse_plan
-from carapp.core.ai_client import AICancelled, AIClient, AIError, AISettings, load_preferences, save_preferences
-from carapp.core.ai_session import AIToolbox, ToolCallingPlanner
-from carapp.core.ai_tools import ToolError, tool_catalog_text
+from carapp.core.ai_client import AICancelled, AIClient, AIError, AISettings, save_preferences
+from carapp.core.ai_session import AIToolbox, ToolCallingPlanner, remember_turn
+from carapp.core.ai_tools import (
+    GET_BATTERY, GET_SERVO_STATE, SHOW_TEXT, ToolError, format_battery,
+    format_servo_state, tool_catalog_text,
+)
+from carapp.core.ai_tts import LocalSpeech
 from carapp.core.ai_voice import MicrophoneRecorder, start_system_dictation
 from carapp.core.camera import fetch_snapshot
 from carapp.core.laser_scan import LaserMonitor
@@ -23,16 +27,20 @@ from carapp.ui.focus import widget_has_focus
 
 PREFERENCES = Path(APP_DIR) / "config" / "ai_settings.json"
 EMOTION_TOPIC = "/lcd_display/emotion"
+TEXT_TOPIC = "/lcd_display/emotion_text"
 EMOTION_TYPE = "std_msgs/msg/String"
-NO_VISION = "没有配置视觉模型，看不到画面；请先在页面上填写视觉模型"
+NO_VISION = "没有配置视觉模型：请先填写 DeepSeek API Key（deepseek-flash 同时用于看图）"
 TOOL_ROUNDS = 2            # 一次指令里最多先看/先测两次，防止模型来回打转
 VISION_TIMEOUT = 30
-# 服务商 -> (Base URL, 文本模型, 视觉模型)；视觉模型留空表示该服务商不能看图。
-PROVIDERS = {
-    "DeepSeek": ("https://api.deepseek.com", "deepseek-flash", ""),
-    "通义千问": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "qwen-vl-plus"),
-    "自定义兼容接口": ("", "", ""),
-}
+# 历史指令：一行只显示最近几条，点一下填回输入框；绝不折行。
+HISTORY_SIZE = 12            # 内存里保留最近多少条
+HISTORY_MAX_SHOWN = 5        # 一行最多显示几个按钮
+HISTORY_LABEL_CHARS = 8      # 单个按钮最多显示的字数
+HISTORY_ROW_HEIGHT = 34      # 固定行高：内容再多也只在同一行内裁剪
+# 只用一个 DeepSeek Key：文本、看图、语音识别全部走 DeepSeek 同一套接口。
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-flash"      # 同时支持文本与图片输入
+DEEPSEEK_ASR_MODEL = "deepseek-asr"    # /v1/tools/asr 不接收 model，仅作占位
 STOP_WORDS = frozenset(("停止", "停车", "停下", "停止全部", "急停", "紧急停止", "取消", "stop", "stop all"))
 
 
@@ -66,6 +74,34 @@ class AITask(VehicleTask):
         self.plan = self.plan_identity = None
 
 
+class _AIToolbox(AIToolbox):
+    """在原有三个工具上追加字幕与状态查询。
+
+    只在 AI 页内扩展调度，不改 ``ai_session.AIToolbox``；新工具同样不下发
+    底盘速度、不写舵机，也不读其它功能的私有状态（只读共享 CarState 快照）。
+    """
+
+    def __init__(self, *, publish_text, state, config, **kwargs):
+        super().__init__(**kwargs)
+        self.publish_text = publish_text
+        self.state = state
+        self.config = config or {}
+
+    def run(self, name, arguments, cancel_event=None):
+        if name == SHOW_TEXT:
+            sent = self.publish_text(arguments["text"], arguments["seconds"])
+            if sent is False:
+                raise ToolError("ROS 未连接，字幕没有发出去")
+            return "屏幕显示字幕「%s」，约 %.0f 秒。" % (arguments["text"], arguments["seconds"])
+        if name == GET_BATTERY:
+            return format_battery(self.state().get("battery_mv"))
+        if name == GET_SERVO_STATE:
+            servo = self.config.get("servo") or {}
+            return format_servo_state(self.state().get("servo_targets"),
+                                      servo.get("names"), servo.get("actions"))
+        return super().run(name, arguments, cancel_event)
+
+
 class AIAssistantFeature(Feature):
     key = "ai"
     title = "AI 大模型接入"
@@ -90,11 +126,17 @@ class AIAssistantFeature(Feature):
         self._recording = self._voice_opening = False
         self._recorder = self._asr_client = None
         self._asr_model = self._asr_mode = None
+        self._speech = LocalSpeech()          # 本机播报：懒启动，不阻塞界面线程
+        # 多轮对话上下文：只存用户原话与 AI 回复，断线/改配置/清空对话时清掉。
+        self._conversation = []
+        self._pending_text = None
         # 雷达按车各存一份最新帧：AI 只读快照，不绘制、不进界面队列。
         self._monitors = {}
         self._history = []
+        self._recent_commands = []          # 最近提交过的指令文本，供历史按钮回填
+        self._history_width = 0
         self._dirty = True
-        self._status = "填写 API Key 后连接测试；可发送文字，或使用系统听写。"
+        self._status = "填写 DeepSeek API Key，点「测试连接并启用」；之后文字、语音、看图都用它。"
 
     # ---------- 计划归属：计划属于生成它的那台车 ----------
     @property
@@ -182,110 +224,106 @@ class AIAssistantFeature(Feature):
         ttk.Style(parent).map("AI.TCombobox",
             fieldbackground=[("readonly",theme.PANEL_2)], foreground=[("readonly",theme.TEXT)],
             selectbackground=[("readonly",theme.PANEL_2)], selectforeground=[("readonly",theme.TEXT)])
-        try:
-            prefs = load_preferences(PREFERENCES)
-        except (ValueError, OSError):
-            prefs = {}
-        self.provider = tk.StringVar(value=prefs.get("provider", "DeepSeek"))
-        default_base,default_model,default_vision=PROVIDERS.get(self.provider.get(),("","",""))
-        self.base_url = tk.StringVar(value=prefs.get("base_url", default_base))
-        self.model = tk.StringVar(value=prefs.get("model", default_model))
-        self.vision_model = tk.StringVar(value=prefs.get("vision_model", default_vision))
-        self.api_key = tk.StringVar(value=os.environ.get("DEEPSEEK_API_KEY", "") if self.provider.get()=="DeepSeek" else "")
-        self.asr_mode = tk.StringVar(value=prefs.get("asr_mode", "dashscope"))
-        self.asr_url = tk.StringVar(value=prefs.get("asr_base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1"))
-        self.asr_model = tk.StringVar(value=prefs.get("asr_model", "qwen3-asr-flash"))
-        self.asr_key = tk.StringVar()
-        self.cloud_voice = tk.BooleanVar(value=False)
+        # 只保留一个输入项：DeepSeek API Key。文本/看图/语音识别的地址与模型全部内置。
+        self.api_key = tk.StringVar(value=os.environ.get("DEEPSEEK_API_KEY", ""))
         panel = tk.Frame(parent, bg=theme.PANEL, padx=7, pady=5)
         panel.pack(fill="x", padx=5, pady=4)
         row = tk.Frame(panel, bg=theme.PANEL)
         row.pack(fill="x")
-        self._entry(row, "模型名称", self.model, 1, 22)
-        self._entry(row, "API Key（仅本次使用）", self.api_key, 2, 34, True)
-        tk.Label(row, text="服务商", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL).grid(row=0,column=0,sticky="w",padx=4)
-        selector = ttk.Combobox(row, textvariable=self.provider, values=list(PROVIDERS), state="readonly", width=20,style="AI.TCombobox")
-        selector.grid(row=1,column=0,sticky="ew",padx=4,pady=(2,5))
-        selector.bind("<<ComboboxSelected>>", self._provider_changed)
-        row = tk.Frame(panel, bg=theme.PANEL)
-        row.pack(fill="x")
-        tk.Label(row, text="Base URL", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL).pack(side="left",padx=4)
-        tk.Entry(row, textvariable=self.base_url, bg=theme.PANEL_2, fg=theme.TEXT,
-                 insertbackground=theme.TEXT, relief="flat",font=theme.FONT_SMALL).pack(side="left",fill="x",expand=True,padx=4,ipady=4)
-        self.btn_connect = self._button(row, "连接测试", self.test_connection)
-        self._button(row, "保存地址与模型", self.save_settings)
-        row = tk.Frame(panel, bg=theme.PANEL)
-        row.pack(fill="x")
-        self._entry(row, "视觉模型（留空则不能看图）", self.vision_model, 0, 26)
-        tk.Label(row, text="与上面的 Base URL / API Key 共用；DeepSeek 没有图像接口，可改填通义 qwen-vl-plus。",
+        tk.Label(row, text="DeepSeek API Key", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                 font=theme.FONT_SMALL).pack(side="left", padx=4)
+        tk.Entry(row, textvariable=self.api_key, show="●", bg=theme.PANEL_2, fg=theme.TEXT,
+                 insertbackground=theme.TEXT, relief="flat", font=theme.FONT_SMALL).pack(
+                     side="left", fill="x", expand=True, padx=4, ipady=4)
+        self.btn_connect = self._button(row, "测试连接并启用", self.test_connection)
+        tk.Label(panel, text="只填 DeepSeek API Key：测试连接成功后，文本对话、看图（deepseek-flash）和语音识别（/v1/tools/asr）统一使用它；Key 仅本次使用，不保存、不写日志。",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
-                 anchor="w", justify="left").grid(row=1, column=1, sticky="w", padx=(10, 4), pady=(2, 6))
-        row.columnconfigure(1, weight=1)
-        tk.Checkbutton(panel, text="录音转写 API（独立语音服务，可选）", variable=self.cloud_voice,
-            command=self._toggle_voice_config, bg=theme.PANEL, fg=theme.TEXT_DIM, selectcolor=theme.BG,
-            activebackground=theme.PANEL, font=theme.FONT_SMALL).pack(anchor="w")
-        self.asr_panel = tk.Frame(panel,bg=theme.PANEL)
-        self._entry(self.asr_panel,"语音 Base URL",self.asr_url,0,35)
-        self._entry(self.asr_panel,"语音模型",self.asr_model,1,22)
-        self._entry(self.asr_panel,"语音 API Key（独立填写）",self.asr_key,2,26,True)
-        ttk.Combobox(self.asr_panel,textvariable=self.asr_mode,values=("dashscope","openai"),state="readonly",width=12,style="AI.TCombobox").grid(row=2,column=0,sticky="w",padx=4)
-        tk.Label(self.asr_panel,text="dashscope：千问语音；openai：兼容音频转写接口。语音 Key 不会自动沿用 DeepSeek Key。",
-                 bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL).grid(row=2,column=1,columnspan=2,sticky="w")
+                 anchor="w", justify="left", wraplength=900).pack(fill="x", padx=4, pady=(2, 0))
         split = ttk.Panedwindow(parent,orient="horizontal")
         split.pack(fill="both",expand=True,padx=5,pady=3)
         left = tk.Frame(split,bg=theme.PANEL,padx=7,pady=5)
         right = tk.Frame(split,bg=theme.BG)
         split.add(left,weight=3);split.add(right,weight=3)
         self.peer = tk.Label(left,text="",bg=theme.PANEL,fg=theme.ACCENT,font=theme.FONT_SMALL,anchor="w")
-        self.peer.pack(fill="x")
-        tk.Label(left,text="输入指令，例如：前进1秒，然后右转1秒，最后张开夹爪；"
-                 "也可以问：前面有人吗、离障碍多远、做个开心的表情。",
-                 bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL,anchor="w",wraplength=500).pack(fill="x",pady=4)
-        self.command = tk.Text(left,height=4,bg=theme.BG,fg=theme.TEXT,insertbackground=theme.TEXT,
-                               relief="flat",font=theme.FONT,wrap="word")
-        self.command.pack(fill="x",pady=3)
-        self.command.bind("<Control-Return>",lambda event:self.submit_command(True) or "break")
-        row = tk.Frame(left,bg=theme.PANEL);row.pack(fill="x")
+        self.peer.pack(side="top",fill="x")
+        # 底部输入区先按 side="bottom" 由下往上打包，窗口再小也不会被裁掉；
+        # 对话记录最后打包并 expand，占满中间剩余空间。
+        tk.Label(left,text="录音最长15秒，转写后自动发送；支持多轮对话，断线、改配置或点「清空对话」会清空上下文。\n"
+            "支持前后/平移/转向、云台和夹爪；还可先看图、测雷达、显示表情/字幕、查电量和夹爪状态再动作（这些工具不移动底盘）。",
+            bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL,justify="left",wraplength=510).pack(side="bottom",fill="x",pady=(2,0))
+        self.status = tk.Label(left,text=self._status,bg=theme.PANEL,fg=theme.ACCENT,font=theme.FONT_SMALL,
+                               justify="left",anchor="w",wraplength=510)
+        self.status.pack(side="bottom",fill="x",pady=(2,2))
+        self.speak_reply = tk.BooleanVar(value=False)
+        tk.Checkbutton(left,text="语音播报 AI 回复（本机扬声器）",variable=self.speak_reply,
+            command=self._speech_toggled,bg=theme.PANEL,fg=theme.TEXT_DIM,selectcolor=theme.BG,
+            activebackground=theme.PANEL,activeforeground=theme.TEXT,
+            font=theme.FONT_SMALL).pack(side="bottom",anchor="w")
+        row = tk.Frame(left,bg=theme.PANEL);row.pack(side="bottom",fill="x")
+        self._button(row,"系统语音输入（Win+H）",self.system_dictation)
+        self.btn_record = self._button(row,"录音并执行",self.toggle_recording)
+        self._button(row,"取消 AI 请求",self.stop_all,theme.WARN)
+        self._button(row,"清空对话",self.clear_conversation)
+        row = tk.Frame(left,bg=theme.PANEL);row.pack(side="bottom",fill="x")
         self.btn_send = self._button(row,"发送并执行",lambda:self.submit_command(True),theme.OK)
         self.btn_plan = self._button(row,"仅生成动作",lambda:self.submit_command(False))
         self.btn_execute = self._button(row,"执行已生成动作",self.execute_plan)
         self.btn_stop = self._button(row,"■ 停止全部",self.ctx.stop_all_motion,theme.ERR)
-        row = tk.Frame(left,bg=theme.PANEL);row.pack(fill="x")
-        self._button(row,"系统语音输入（Win+H）",self.system_dictation)
-        self.btn_record = self._button(row,"录音并执行",self.toggle_recording)
-        self._button(row,"取消 AI 请求",self.stop_all,theme.WARN)
-        tk.Label(left,text="系统听写会填入文本，点击发送后执行。录音按钮需配置独立语音 API；最长15秒。\n"
-            "支持前后/平移/转向、云台和夹爪动作；距离与角度按速度时间估算。\n"
-            "还可先看图、测雷达、显示表情再动作：三个工具都不移动底盘，需要「视觉模型」有值才能看图。\n"
-            "切页、失焦或断线会取消 AI 任务。",
-            bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL,justify="left",wraplength=510).pack(fill="x",pady=4)
-        self.status = tk.Label(left,text=self._status,bg=theme.PANEL,fg=theme.ACCENT,font=theme.FONT_SMALL,
-                               justify="left",anchor="w",wraplength=510)
-        self.status.pack(fill="x",pady=4)
-        result_frame = tk.Frame(left,bg=theme.BG);result_frame.pack(fill="both",expand=True)
-        self.result = tk.Text(result_frame,height=8,bg=theme.BG,fg=theme.TEXT,relief="flat",
+        self.command = tk.Text(left,height=3,bg=theme.BG,fg=theme.TEXT,insertbackground=theme.TEXT,
+                               relief="flat",font=theme.FONT,wrap="word")
+        self.command.pack(side="bottom",fill="x",pady=3)
+        self.command.bind("<Control-Return>",lambda event:self.submit_command(True) or "break")
+        # 历史指令栏：固定单行高度、不随内容增高；按钮超宽就裁剪或隐藏，绝不换行。
+        self.history_row = tk.Frame(left,bg=theme.PANEL,height=HISTORY_ROW_HEIGHT)
+        self.history_row.pack(side="bottom",fill="x")
+        self.history_row.pack_propagate(False)
+        self.history_row.bind("<Configure>",self._history_resized)
+        self.history_buttons = []
+        self._render_history()
+        tk.Label(left,text="输入指令，例如：前进1秒，然后右转1秒；也可以问：前面有人吗、离障碍多远。",
+                 bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL,anchor="w",wraplength=500).pack(side="bottom",fill="x",pady=(2,2))
+        # 对话记录放中间并占满：多轮对话一眼能看到。
+        result_frame = tk.Frame(left,bg=theme.BG);result_frame.pack(side="top",fill="both",expand=True,pady=(4,2))
+        self.result = tk.Text(result_frame,height=14,bg=theme.BG,fg=theme.TEXT,relief="flat",
                               font=theme.FONT_SMALL,wrap="word",state="disabled")
         scroll = ttk.Scrollbar(result_frame,command=self.result.yview)
         scroll.pack(side="right",fill="y");self.result.pack(side="left",fill="both",expand=True)
         self.result.config(yscrollcommand=scroll.set)
         self.cam = VehicleVideo(right,self.ctx)
         self.cam.pack(fill="both",expand=True)
-        for variable in (self.provider,self.base_url,self.model,self.vision_model,self.api_key,
-                         self.asr_mode,self.asr_url,self.asr_model,self.asr_key):
-            variable.trace_add("write",self._configuration_changed)
+        self.api_key.trace_add("write",self._configuration_changed)
 
     def _configuration_changed(self,*_args):
+        # 改配置等同换上下文：清掉之前的对话，避免把旧 Key 的问答带进新配置。
+        self._clear_conversation()
         if not self.closed and (self.busy or self._recording or self.motion_active or self._plan is not None):
             self.stop_all()
             self._set_status("API 配置已更改，旧请求与动作已取消，请重新发送。")
 
+    # ---------- 多轮对话上下文 ----------
+    def _clear_conversation(self):
+        self._conversation = []
+        self._pending_text = None
+
+    def clear_conversation(self):
+        """按钮「清空对话」：清掉多轮上下文与结果框；历史输入栏保留。"""
+        if self.closed: return
+        if self.busy or self._recording or self.runner.motion_active:
+            self.stop_all()          # 在途请求/动作一并取消，避免清空后又冒出旧回复
+        self._clear_conversation()
+        self._history = []
+        self._speech.stop()
+        self._set_status("对话已清空，下一条指令将开始新对话。")
+
+    def _remember_turn(self, user_text, reply):
+        self._conversation = remember_turn(self._conversation, user_text, reply)
+
     def _safe(self, text):
         text = str(text)
-        for name in ("api_key", "asr_key"):
-            variable = getattr(self,name,None)
-            key = variable.get() if variable is not None else ""
-            if key:
-                text = text.replace(key,"[已隐藏]")
+        variable = getattr(self,"api_key",None)
+        key = variable.get() if variable is not None else ""
+        if key:
+            text = text.replace(key,"[已隐藏]")
         return text[:16000]
 
     def _append(self, label, text):
@@ -297,36 +335,15 @@ class AIAssistantFeature(Feature):
         self._status = self._safe(text)
         self._dirty = True
 
-    def _provider_changed(self,_event=None):
-        self.stop_all()
-        base,model,vision = PROVIDERS.get(self.provider.get(),("","",""))
-        self.base_url.set(base);self.model.set(model);self.api_key.set("")
-        self.vision_model.set(vision)
-
-    def _toggle_voice_config(self):
-        if self.cloud_voice.get():
-            self.asr_panel.pack(fill="x",pady=3)
-        else:
-            self.asr_panel.pack_forget()
-
-    def save_settings(self):
-        try:
-            save_preferences(PREFERENCES,dict(provider=self.provider.get(),base_url=self.base_url.get(),model=self.model.get(),
-                vision_model=self.vision_model.get(),
-                asr_base_url=self.asr_url.get(),asr_model=self.asr_model.get(),asr_mode=self.asr_mode.get()))
-            self._set_status("已保存地址与模型；API Key 不写入配置或日志。")
-        except (OSError,ValueError) as exc:
-            self._set_status("保存失败："+str(exc))
-
     def _settings(self):
-        return AISettings(self.base_url.get().strip(),self.model.get().strip(),self.api_key.get().strip())
+        return AISettings(DEEPSEEK_BASE_URL,DEEPSEEK_MODEL,self.api_key.get().strip())
 
     def _vision_settings(self):
-        """看图用的模型配置；没填视觉模型就返回 None（工具会说明原因）。"""
-        model = self.vision_model.get().strip()
-        if not model:
+        """看图用同一把 DeepSeek Key 与 deepseek-flash；Key 为空时返回 None。"""
+        key = self.api_key.get().strip()
+        if not key:
             return None
-        return AISettings(self.base_url.get().strip(), model, self.api_key.get().strip())
+        return AISettings(DEEPSEEK_BASE_URL,DEEPSEEK_MODEL,key)
 
     def _can_request(self):
         if self.closed or self.busy or self.runner.motion_active or self._recording:
@@ -336,6 +353,7 @@ class AIAssistantFeature(Feature):
 
     def _new_request(self):
         self._cancel.set()
+        self._speech.stop()          # 新请求开始时打断上一条回复的播报
         self._generation += 1
         self._cancel = threading.Event()
         self.busy = True
@@ -354,12 +372,69 @@ class AIAssistantFeature(Feature):
             self._events.put((generation,kind,(value,extra),error))
         threading.Thread(target=worker,name="ai-"+kind,daemon=True).start()
 
+    def _enable_deepseek(self):
+        """连接测试通过后：把文本/看图/语音的固定配置落盘（不含 Key），并提示已启用。"""
+        try:
+            save_preferences(PREFERENCES,dict(provider="DeepSeek",base_url=DEEPSEEK_BASE_URL,
+                model=DEEPSEEK_MODEL,vision_model=DEEPSEEK_MODEL,
+                asr_mode="deepseek",asr_base_url=DEEPSEEK_BASE_URL,asr_model=DEEPSEEK_ASR_MODEL))
+        except (OSError,ValueError):
+            pass
+        self._set_status("API 已连接：文本对话、看图与语音识别都将使用这个 DeepSeek Key。")
+
     def test_connection(self):
         if not self._can_request():return
         try:client=AIClient(self._settings())
         except ValueError as exc:self._set_status(str(exc));return
-        self._new_request();self._set_status("正在测试 API 连接…")
+        self._new_request();self._set_status("正在测试 DeepSeek API 连接…")
         self._launch("test",client.check_connection)
+
+    def recall_command(self, text):
+        """点历史按钮：把这条指令填回输入框，不自动发送，避免误触发动作。"""
+        if self.closed: return
+        self.command.delete("1.0","end");self.command.insert("1.0",text)
+        self.command.focus_set()
+        self._set_status("已填入历史指令，可修改后发送。")
+
+    def _remember_command(self, text):
+        """记下刚提交的指令；重复的移到最前，只保留最近若干条。"""
+        text = text.strip()
+        if not text: return
+        if text in self._recent_commands:
+            self._recent_commands.remove(text)
+        self._recent_commands.append(text)
+        del self._recent_commands[:-HISTORY_SIZE]
+        self._render_history()
+
+    def _history_resized(self, event):
+        if abs(event.width - self._history_width) < 2: return
+        self._history_width = event.width
+        self._render_history()
+
+    def _render_history(self):
+        """重画历史按钮。只创建一行按钮：放不下的直接不显示，绝不折到第二行。"""
+        row = self.history_row
+        for child in row.winfo_children(): child.destroy()
+        self.history_buttons = []
+        if not self._recent_commands:
+            tk.Label(row,text="发送过的指令会显示在这里，点一下可填回输入框。",
+                     bg=theme.PANEL,fg=theme.TEXT_DIM,font=theme.FONT_SMALL).pack(side="left",padx=3)
+            return
+        width = row.winfo_width()
+        if width <= 1: width = 420
+        measure = tkfont.Font(font=theme.FONT_SMALL).measure
+        used = 0
+        for text in reversed(self._recent_commands):
+            if len(self.history_buttons) >= HISTORY_MAX_SHOWN: break
+            label = " ".join(text.split())
+            if len(label) > HISTORY_LABEL_CHARS:
+                label = label[:HISTORY_LABEL_CHARS] + "…"
+            need = measure(label) + 22            # padx=8*2 + 间距 3*2
+            if used + need > width: break
+            used += need
+            # 只回填不发送，所以忙时也保持可点；能否发送仍由 submit_command 把关。
+            self.history_buttons.append(
+                self._button(row,label,lambda t=text:self.recall_command(t)))
 
     def submit_command(self,execute=True,text=None):
         text = (self.command.get("1.0","end").strip() if text is None else text.strip())
@@ -381,13 +456,20 @@ class AIAssistantFeature(Feature):
         vehicle=self._request_vehicle
         planner=ToolCallingPlanner(client,self._toolbox(vehicle,vision),max_rounds=TOOL_ROUNDS,
                                    notify=lambda note:self._note(note,vehicle))
+        # 后台线程不能读 Tk 变量/可变列表：提交时在界面线程取一份上下文快照。
+        history=tuple(self._conversation)
+        cfg=self.ctx.config_for(vehicle)
+        self._pending_text=text
+        self._remember_command(text)
         self._append("你",text);self._set_status("正在理解指令并生成动作…")
         def work():
-            raw=planner.plan(text,prompt,cancel_event=cancel)
+            # 模型格式/参数不合规时，带着校验错误让它自己改一次，而不是直接放弃执行。
+            raw=planner.plan(text,prompt,cancel_event=cancel,history=history,
+                             validate=lambda reply:parse_plan(reply,cfg))
             return raw,tuple(planner.trace)
         self._launch("plan",work,execute)
 
-    # ---------- 只读/表达工具：表情、画面、雷达（都不动底盘）----------
+    # ---------- 只读/表达工具：表情、字幕、画面、雷达、电量与舵机（都不动底盘）----------
     def monitor_for(self,vehicle_id):
         """该车专属的雷达快照容器；切车后各自保留自己的最新帧。"""
         vid=vehicle_id or self.ctx.active_vehicle_id or ""
@@ -443,9 +525,18 @@ class AIAssistantFeature(Feature):
             except AICancelled: raise
             except (AIError,ValueError) as exc:
                 raise ToolError("视觉模型调用失败：%s"%exc) from None
-        return AIToolbox(publish_emotion=publish_emotion,
-                         scan=monitor.snapshot,
-                         snapshot=snapshot,describe=describe,log=self.ctx.log)
+        def publish_text(text,seconds):
+            advertise=getattr(bridge,"advertise",None)
+            if callable(advertise):
+                try: advertise(TEXT_TOPIC,EMOTION_TYPE)
+                except Exception: pass
+            payload={"text":text,"duration_seconds":float(seconds),"role":"assistant"}
+            return bridge.publish(TEXT_TOPIC,{"data":json.dumps(payload,ensure_ascii=False)})
+        return _AIToolbox(publish_emotion=publish_emotion,publish_text=publish_text,
+                          scan=monitor.snapshot,
+                          snapshot=snapshot,describe=describe,
+                          state=self.ctx.state_for(vehicle_id).snapshot,
+                          config=config,log=self.ctx.log)
 
     def execute_plan(self):
         task = self._ai.peek(self.ctx.active_vehicle_id)
@@ -480,19 +571,16 @@ class AIAssistantFeature(Feature):
             if not self._voice_opening:self._end_recording()
             return
         if not self._can_request():return
-        if not self.cloud_voice.get():
-            self._set_status("请展开并填写录音转写 API，或使用系统语音输入。 ");return
         if self.motion_in_use_here():
             self._set_status("其他功能正在执行动作，请先停止后再录音控制。 ");return
         if not self.ctx.state.get("ws_connected") or not self.ctx.state.get("cam_connected"):
             self._set_status("请先连接小车并等待画面；离线时可使用系统听写和仅生成动作。");return
         try:
-            self._settings()
-            settings=AISettings(self.asr_url.get().strip(),self.asr_model.get().strip(),self.asr_key.get().strip())
+            settings=self._settings()
             self._asr_client = AIClient(settings)
-        except ValueError as exc:self._set_status("语音配置："+str(exc));return
+        except ValueError as exc:self._set_status("语音识别配置："+str(exc));return
         self._new_request();self._recording=self._voice_opening=True
-        self._asr_model,self._asr_mode=self.asr_model.get().strip(),self.asr_mode.get()
+        self._asr_model,self._asr_mode=DEEPSEEK_ASR_MODEL,"deepseek"
         recorder = MicrophoneRecorder();self._recorder=recorder;cancel=self._cancel
         def start():
             recorder.start()
@@ -522,13 +610,17 @@ class AIAssistantFeature(Feature):
             self._was_connected=bool(st.get("ws_connected"))
             self._dirty=True
         elif identity != self._identity:
-            # 同一台车的连接/相机/标定换了：只作废这一台车的计划与动作。
+            # 同一台车的连接/相机/标定换了：只作废这一台车的计划与动作，上下文也清掉。
             self._identity=identity
+            self._clear_conversation()
             self._drop_vehicle(vid,cancel_request=True)
             self._dirty=True
         connected=bool(st.get("ws_connected"))
         if self._was_connected and not connected:
             self._drop_vehicle(vid,cancel_request=True)
+            self._clear_conversation()
+            self._append("系统","连接已断开，对话上下文已清空。")
+            self._dirty=True
         self._was_connected=connected
         task=self._ai.peek(vid)
         if task is not None and task.active() and not connected:
@@ -543,19 +635,30 @@ class AIAssistantFeature(Feature):
                 continue
             self.busy=False
             if error:
+                self._pending_text=None
                 self._set_status("AI 操作失败："+error);self._append("错误",error)
                 if kind in ("record","transcribe"):
                     self._recording=self._voice_opening=False
                     self._cancel_recording()
                 continue
             value,extra=data
-            if kind=="test":self._set_status("API 已连接，可发送指令。");self._append("连接测试",value)
+            if kind=="test":
+                self._enable_deepseek();self._append("连接测试",value)
             elif kind=="plan":
                 target=self._request_vehicle if self._request_vehicle is not None else self.ctx.active_vehicle_id
                 raw,trace=value if isinstance(value,tuple) else (value,())
                 try:plan=parse_plan(raw,self.ctx.config_for(target))
                 except (ValueError,TypeError) as exc:
+                    self._pending_text=None
                     self._set_status("动作未执行："+str(exc));self._append("动作校验",str(exc));continue
+                # 只把「用户原话 + AI 回复」记进上下文，工具细节不入长期记忆。
+                # 有动作时把上一轮动作摘要一起记下：用户说「再来一次」时模型才知道
+                # 该重复什么，而不是凭印象回答“已经做过了”。
+                user_text,self._pending_text=self._pending_text,None
+                if user_text:
+                    reply=plan.response if not plan.actions else (
+                        plan.response+"\n上轮动作："+plan.summary.replace("\n","；"))
+                    self._remember_turn(user_text,reply)
                 # 计划写到它所属的车，而不是「收到回复时正被选中的车」。
                 owner=self._ai.get(target)
                 owner.plan,owner.plan_identity=plan,self._car_identity(target)
@@ -563,7 +666,17 @@ class AIAssistantFeature(Feature):
                     continue
                 for line in trace:self._append("工具",line)
                 self._append("AI",plan.response+"\n"+plan.summary)
-                self._set_status("动作已生成。" if plan.actions else "AI 回复完成，无可执行动作。")
+                if self.speak_reply.get():
+                    self._speech.speak(plan.response)
+                failed=next((line.split("→",1)[1].strip() for line in trace if "→ 失败：" in line),"")
+                if failed.startswith("失败："): failed=failed[3:].strip()
+                if plan.actions:
+                    self._set_status("动作已生成。")
+                elif failed:
+                    # 模型常把工具失败概括成一句空话；状态栏直接给出真实原因，方便排查。
+                    self._set_status("工具调用失败："+failed[:120])
+                else:
+                    self._set_status("AI 只回复了文字，没有生成动作；若这是动作指令，请把动作和时长说得更具体后重发。")
                 if extra and plan.actions:self.execute_plan()
             elif kind=="record":
                 self._voice_opening=False;self._set_status("正在录音（最长15秒）；再次点击结束并执行。")
@@ -597,9 +710,17 @@ class AIAssistantFeature(Feature):
         recorder,self._recorder=self._recorder,None
         if recorder:threading.Thread(target=recorder.cancel,name="ai-audio-cancel",daemon=True).start()
 
+    def _speech_toggled(self):
+        """开关本机播报：关掉时立刻停声；系统不支持时提示一次。"""
+        if not self.speak_reply.get():
+            self._speech.stop()
+        elif not self._speech.supported():
+            self._set_status("当前系统不支持本机播报（仅支持 Windows 自带语音）。")
+
     def stop_all(self):
         """停所有车的 AI 请求与动作（顶部「停止全部」、离开本页、关闭程序）。"""
         self._cancel.set();self._generation+=1
+        self._speech.stop()
         self.busy=False;self._recording=self._voice_opening=False
         self._cancel_recording()
         super().stop_all()
@@ -624,6 +745,6 @@ class AIAssistantFeature(Feature):
         self._dirty=True
 
     def on_close(self):
-        self.closed=True;self._permit.clear();self.stop_all();self._ai.close()
-        self.api_key.set("");self.asr_key.set("")
+        self.closed=True;self._permit.clear();self.stop_all();self._speech.close();self._ai.close()
+        self.api_key.set("")
         self.cam.on_close()

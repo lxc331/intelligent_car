@@ -44,9 +44,35 @@ class AIPlanTests(unittest.TestCase):
         self.assertEqual(parse_plan(plan.payload(), self.cfg), plan)
 
     def test_original_x_y_z_t_arrays_are_supported_without_eval(self):
-        plan = parse_plan('{"action":[[0.06,0,0,1],[0,0,-0.25,1],[0,0,0,0]],"response":"出发"}', self.cfg)
-        self.assertEqual(plan.actions[1].wz, -.25)
+        plan = parse_plan('{"action":[[0.06,0,0,1],[0,0,-0.4,1],[0,0,0,0]],"response":"出发"}', self.cfg)
+        self.assertEqual(plan.actions[1].wz, -.4)
         self.assertEqual(plan.actions[-1].type, "stop")
+
+    def test_inplace_rotation_below_wheel_threshold_is_rejected_with_a_reason(self):
+        # 0.25 rad/s 换算出轮速约 0.18 rps，低于该车起步门限，会显示执行却原地不动。
+        for action in (dict(type="move", wz=.25, seconds=25.1),
+                       dict(type="move", wz=-.3, seconds=5)):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "原地转向角速度不能低于"):
+                self.plan([action])
+        self.assertEqual(self.plan([dict(type="move", wz=.35, seconds=1)]).actions[0].wz, .35)
+        self.assertEqual(self.plan([dict(type="move", wz=-.4, seconds=1)]).actions[0].wz, -.4)
+        # 边走边小幅修正方向不算原地转向，轮速由线速度提供，仍允许
+        self.assertEqual(self.plan([dict(type="move", vx=.06, wz=.2, seconds=1)]).actions[0].wz, .2)
+
+    def test_prompt_recommends_a_turn_speed_the_chassis_can_actually_start_with(self):
+        prompt = build_system_prompt(self.cfg)
+        self.assertIn("转向用0.4rad/s", prompt)
+        self.assertIn("0.35rad/s", prompt)
+        self.assertNotIn("0.25rad/s", prompt)
+
+    def test_prompt_maps_colloquial_actions_and_requires_repeats_to_run_again(self):
+        prompt = build_system_prompt(self.cfg)
+        for expected in ("必须在 actions 中给出完整动作", "不能只回一句话",
+                         "转一圈", "转90度", "再来一次", "重复同一句话",
+                         "重新调用对应工具", "不能直接复用历史结果",
+                         "不能反问"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, prompt)
 
     def test_only_an_entire_json_document_is_accepted(self):
         valid = json.dumps(dict(actions=[dict(type="stop")]))

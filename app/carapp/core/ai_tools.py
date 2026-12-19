@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""模型可调用的只读/表达工具：表情、画面描述、雷达测距。
+"""模型可调用的只读/表达工具：表情、字幕、画面描述、雷达测距、电量与舵机状态。
 
 本模块只做数据与文本：不导入 Tk、不碰 ROS、不发网络请求。真正的发布、
 取流与请求由 ``ai_session.AIToolbox`` 注入，方便离线验证。
 
-三个工具都不下发底盘速度、不写舵机，所以不需要走 ``motion_in_use`` 互斥，
+这些工具都不下发底盘速度、不写舵机，所以不需要走 ``motion_in_use`` 互斥，
 也不会与正在执行的巡航/导航/夹取抢底盘。
 """
 import json
@@ -13,6 +13,10 @@ import math
 MAX_QUESTION_CHARS = 200
 MAX_EMOTION_SECONDS = 5.     # 超过 5 秒要靠持续心跳维持，这里只做一次性显示
 DEFAULT_EMOTION_SECONDS = 4.
+MAX_TEXT_CHARS = 60          # 屏幕字幕一行，超过 60 字会滚得看不清
+MAX_TEXT_SECONDS = 6.
+DEFAULT_TEXT_SECONDS = 5.
+LOW_BATTERY_MV = 7000.       # 2S 锂电池 3.5 V/节 的提醒线，仅提示不参与控制
 FRONT_HALF_ANGLE = math.radians(2.)
 SIDE_MIN_ANGLE = math.radians(30.)
 SIDE_MAX_ANGLE = math.radians(150.)
@@ -60,9 +64,13 @@ EMOTIONS = (
 )
 
 SHOW_EMOTION = "show_emotion"
+SHOW_TEXT = "show_text"
 DESCRIBE_VIEW = "describe_current_view"
 LIDAR_DISTANCES = "get_lidar_distances"
-TOOL_NAMES = frozenset((SHOW_EMOTION, DESCRIBE_VIEW, LIDAR_DISTANCES))
+GET_BATTERY = "get_battery"
+GET_SERVO_STATE = "get_servo_state"
+TOOL_NAMES = frozenset((SHOW_EMOTION, SHOW_TEXT, DESCRIBE_VIEW, LIDAR_DISTANCES,
+                        GET_BATTERY, GET_SERVO_STATE))
 
 TOOL_SPECS = (
     {
@@ -110,6 +118,39 @@ TOOL_SPECS = (
                 },
                 "required": [],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": SHOW_TEXT,
+            "description": "在小车屏幕显示一行文字字幕，把回答或提示直接打到屏幕上；只显示文字，不移动底盘、不改舵机。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string",
+                             "description": "要显示的文字，不超过 60 字；尽量简短，不要换行。"},
+                    "seconds": {"type": "number", "minimum": 2, "maximum": MAX_TEXT_SECONDS,
+                                "description": "显示时长，2–6 秒，默认 5 秒。"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": GET_BATTERY,
+            "description": "读取电池电压（伏），用于回答还有多少电、还能不能继续跑；只读，不移动底盘。只有电压，没有精确电量百分比。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": GET_SERVO_STATE,
+            "description": "读取云台俯仰、云台水平、升降臂、夹爪最近一次下发的目标值（不是编码器回读），用于回答夹爪是张开还是闭合、机械臂抬没抬；只读，不移动底盘。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
 )
@@ -182,6 +223,27 @@ def validate_arguments(name, arguments):
         if not 1. <= seconds <= MAX_EMOTION_SECONDS:
             seconds = min(MAX_EMOTION_SECONDS, max(1., seconds))
         return {"emotion": emotion, "seconds": round(seconds, 1)}
+    if name == SHOW_TEXT:
+        unknown = set(arguments) - {"text", "seconds"}
+        if unknown:
+            raise ToolError("show_text 不支持参数：%s" % "、".join(sorted(unknown)))
+        text = arguments.get("text")
+        if not isinstance(text, str):
+            raise ToolError("字幕内容必须是文字")
+        text = " ".join(text.split())
+        if not text:
+            raise ToolError("字幕内容不能为空")
+        if len(text) > MAX_TEXT_CHARS:
+            raise ToolError("字幕不能超过 %d 字，请说短一点" % MAX_TEXT_CHARS)
+        seconds = arguments.get("seconds", DEFAULT_TEXT_SECONDS)
+        seconds = _number(seconds, "显示时长") if seconds is not None else DEFAULT_TEXT_SECONDS
+        if not 2. <= seconds <= MAX_TEXT_SECONDS:
+            seconds = min(MAX_TEXT_SECONDS, max(2., seconds))
+        return {"text": text, "seconds": round(seconds, 1)}
+    if name in (GET_BATTERY, GET_SERVO_STATE):
+        if arguments:
+            raise ToolError("%s 不接受参数：%s" % (name, "、".join(sorted(arguments))))
+        return {}
     if name == DESCRIBE_VIEW:
         unknown = set(arguments) - {"question"}
         if unknown:
@@ -272,6 +334,52 @@ def format_distances(reading):
     if best:
         text += "（最近 %.1f cm）" % (min(best) * 100.)
     return text
+
+
+def format_battery(millivolts):
+    """电池电压转中文；只报电压，不编造百分比。"""
+    if millivolts is None:
+        raise ToolError("还没有收到电池数据，请确认小车已连接")
+    if isinstance(millivolts, bool) or not isinstance(millivolts, (int, float)):
+        raise ToolError("电池数据格式无效")
+    value = float(millivolts)
+    if not math.isfinite(value) or value <= 0:
+        raise ToolError("电池数据无效：%s" % str(millivolts)[:20])
+    text = "电池 %.2f V（%d mV）" % (value / 1000., round(value))
+    if value < LOW_BATTERY_MV:
+        text += "，电压偏低，建议尽快充电"
+    return text
+
+
+def _gripper_label(value, actions):
+    """按标定动作判断夹爪开合；差值 20 以内算同一个姿态。"""
+    for key, label in (("open", "张开"), ("close", "闭合"), ("half_open", "半开")):
+        target = actions.get(key)
+        if isinstance(target, (int, float)) and abs(value - target) <= 20:
+            return label
+    return "中间位置"
+
+
+def format_servo_state(targets, names=None, actions=None):
+    """舵机最近一次下发的目标值；``names``/``actions`` 来自本车 servo 配置。"""
+    if not isinstance(targets, dict) or not targets:
+        raise ToolError("还没有舵机目标记录（本次连接还没下发过舵机动作）")
+    names, actions = names or {}, actions or {}
+    parts = []
+    for key in ("pitch", "yaw", "arm", "gripper"):
+        value = targets.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        label = str(names.get(key, key))
+        if key == "gripper":
+            parts.append("%s %d（%s）" % (label, int(value), _gripper_label(value, actions)))
+        else:
+            parts.append("%s %d" % (label, int(value)))
+    if not parts:
+        raise ToolError("舵机目标记录里没有可用数值")
+    return "最近下发的舵机目标：" + "，".join(parts)
 
 
 def tool_catalog_text():

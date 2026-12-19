@@ -243,19 +243,27 @@ class AIClient:
                                      {"type": "text", "text": question.strip()},
                                      {"type": "image_url",
                                       "image_url": {"url": _image_data_url(image_bytes)}}]}])
-        # 视觉模型不一定接受文本模型的 thinking 开关，这里按最保守的请求体发送。
+        host = parse.urlsplit(self.settings.base_url).hostname.lower()
+        if host == "api.deepseek.com":
+            # DeepSeek 默认开启思考模式（effort=high），会先把 max_tokens 花在思维链上，
+            # 600 的预算常导致回答被截断（finish_reason=length）而失败；看图只要简短描述，
+            # 明确关闭思考。其它服务商不发这个专有字段。
+            payload["thinking"] = {"type": "disabled"}
         text = self._content(self._json_request(payload, cancel_event))
         if len(text) > 2000:
             raise AIError("视觉模型回答过长，请把问题问得更具体")
         return text
 
     def transcribe(self, wav_bytes, model, *, mode="openai", cancel_event=None):
-        if parse.urlsplit(self.settings.base_url).hostname.lower() == "api.deepseek.com":
-            raise ValueError("DeepSeek 文本接口不用于语音识别，请单独配置 ASR 服务或使用 Windows 听写")
-        model = _text(model, "语音识别模型名称", 256)
         if (not isinstance(wav_bytes, bytes) or not 44 <= len(wav_bytes) <= MAX_AUDIO_BYTES
                 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE"):
             raise ValueError("请选择不超过 5 MB 的有效 WAV 录音")
+        host = parse.urlsplit(self.settings.base_url).hostname.lower()
+        if mode != "deepseek" and host == "api.deepseek.com":
+            raise ValueError("DeepSeek 语音识别请把语音接口类型选为 DeepSeek（/v1/tools/asr），或单独配置 ASR 服务")
+        if mode == "deepseek":
+            return self._transcribe_deepseek(wav_bytes, cancel_event)
+        model = _text(model, "语音识别模型名称", 256)
         if mode == "dashscope":
             # Qwen3-ASR-Flash OpenAI-compatible documented audio message format.
             audio = "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii")
@@ -274,6 +282,20 @@ class AIClient:
                 "Content-Type: audio/wav\r\n\r\n" % (boundary, model, boundary, boundary)).encode("utf-8")
         body += wav_bytes + ("\r\n--%s--\r\n" % boundary).encode("ascii")
         response = self._request("/audio/transcriptions", body, "multipart/form-data; boundary=" + boundary, cancel_event)
+        return self._transcript(response)
+
+    def _transcribe_deepseek(self, wav_bytes, cancel_event=None):
+        """DeepSeek 语音识别：POST /v1/tools/asr，只发 file 字段（无 model/language）。"""
+        base = self.settings.base_url
+        suffix = "/tools/asr" if base.endswith("/v1") else "/v1/tools/asr"
+        boundary = "clawpi" + uuid.uuid4().hex
+        body = ("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"command.wav\"\r\n"
+                "Content-Type: audio/wav\r\n\r\n" % boundary).encode("utf-8")
+        body += wav_bytes + ("\r\n--%s--\r\n" % boundary).encode("ascii")
+        response = self._request(suffix, body, "multipart/form-data; boundary=" + boundary, cancel_event)
+        return self._transcript(response)
+
+    def _transcript(self, response):
         text = response.get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             raise AIError("语音接口没有返回有效文字")

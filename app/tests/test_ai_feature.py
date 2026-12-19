@@ -21,6 +21,9 @@ IDLE_PLAN = json.dumps(dict(actions=[], response="看好了"))
 EMOTION_CALL = json.dumps(dict(tool="show_emotion", arguments=dict(emotion="开心", seconds=3)))
 DESCRIBE_CALL = json.dumps(dict(tool="describe_current_view", arguments=dict(question="前面有人吗")))
 LIDAR_CALL = json.dumps(dict(tool="get_lidar_distances", arguments=dict(direction="front")))
+TEXT_CALL = json.dumps(dict(tool="show_text", arguments=dict(text="前方安全，可以走")))
+BATTERY_CALL = json.dumps(dict(tool="get_battery", arguments={}))
+SERVO_CALL = json.dumps(dict(tool="get_servo_state", arguments={}))
 
 
 def scan_message():
@@ -58,8 +61,8 @@ class AIFeatureTests(unittest.TestCase):
         self.patch_env.start()
         self.camera_patch = patch('carapp.features.ai_assistant.VehicleVideo', CameraStub)
         self.camera_patch.start()
-        self.prefs_patch = patch('carapp.features.ai_assistant.load_preferences', return_value={})
-        self.prefs_patch.start()
+        self.prefs_patch = patch('carapp.features.ai_assistant.save_preferences')
+        self.save_prefs = self.prefs_patch.start()
         self.feature = self.make_feature()
 
     def tearDown(self):
@@ -142,7 +145,7 @@ class AIFeatureTests(unittest.TestCase):
 
     def test_changed_api_configuration_discards_pending_execution(self):
         release = self.pending_plan()
-        self.feature.model.set('replacement-model')
+        self.feature.api_key.set('replacement-key')
         self.finish_pending(release)
         self.assertIsNone(self.feature._plan)
         self.assertFalse(self.feature.motion_active)
@@ -201,27 +204,29 @@ class AIFeatureTests(unittest.TestCase):
         self.assertIn('API 已连接', self.feature.status.cget('text'))
         self.feature.cam.on_tick.assert_called_once()
 
-    def test_saved_preferences_exclude_both_keys_and_display_redacts_them(self):
+    def test_enable_saves_only_non_secret_config_and_display_redacts_key(self):
         self.feature.api_key.set('unit-test-key')
-        self.feature.asr_key.set('unit-asr-key')
-        with patch('carapp.features.ai_assistant.save_preferences') as save:
-            self.feature.save_settings()
-        values = save.call_args.args[1]
+        self.feature._enable_deepseek()
+        values = self.save_prefs.call_args.args[1]
         self.assertFalse(any('key' in name.lower() for name in values))
         self.assertNotIn('unit-test-key', str(values))
-        self.feature._append('错误', 'unit-test-key and unit-asr-key')
+        self.assertEqual(values['base_url'], 'https://api.deepseek.com')
+        self.assertEqual(values['model'], 'deepseek-flash')
+        self.assertEqual(values['vision_model'], 'deepseek-flash')
+        self.assertEqual(values['asr_mode'], 'deepseek')
+        self.assertEqual(values['asr_model'], 'deepseek-asr')
+        self.assertIn('API 已连接', self.feature._status)
+        self.feature._append('错误', 'unit-test-key')
         self.assertNotIn('unit-test-key', str(self.feature._history))
-        self.assertNotIn('unit-asr-key', str(self.feature._history))
 
-    def test_deepseek_environment_key_is_not_prefilled_for_another_provider(self):
-        with patch.dict('os.environ', {'DEEPSEEK_API_KEY': 'private-deepseek-test-key'}), \
-             patch('carapp.features.ai_assistant.load_preferences', return_value={'provider':'通义千问'}):
+    def test_deepseek_environment_key_is_prefilled(self):
+        with patch.dict('os.environ', {'DEEPSEEK_API_KEY': 'private-deepseek-test-key'}):
             feature = AIAssistantFeature(self.feature.ctx)
             feature.build(self.root)
             self.features.append(feature)
-            self.assertEqual(feature.api_key.get(), '')
-            self.assertEqual(feature.base_url.get(), 'https://dashscope.aliyuncs.com/compatible-mode/v1')
-            self.assertEqual(feature.model.get(), 'qwen-plus')
+            self.assertEqual(feature.api_key.get(), 'private-deepseek-test-key')
+            self.assertEqual(feature._settings().base_url, 'https://api.deepseek.com')
+            self.assertEqual(feature._settings().model, 'deepseek-flash')
 
     def test_recording_start_stop_and_transcription_use_workers(self):
         main_thread = threading.get_ident()
@@ -243,8 +248,6 @@ class AIFeatureTests(unittest.TestCase):
             self.assertEqual(audio, b'wav-test')
             return '停车'
         client = types.SimpleNamespace(transcribe=transcribe)
-        self.feature.cloud_voice.set(True)
-        self.feature.asr_key.set('unit-asr-key')
         with patch('carapp.features.ai_assistant.MicrophoneRecorder', Recorder), \
              patch('carapp.features.ai_assistant.AIClient', return_value=client):
             self.feature.toggle_recording()
@@ -300,7 +303,10 @@ class AIFeatureTests(unittest.TestCase):
                                                  chat=lambda *a, **k: next(replies))
         with patch('carapp.features.ai_assistant.AIClient', return_value=client):
             self.feature.submit_command(execute, text=text)
-        deadline = time.monotonic() + 2.
+        self.wait_plan()
+
+    def wait_plan(self, seconds=2.):
+        deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             self.tick()
             if self.feature._plan is not None:
@@ -331,23 +337,224 @@ class AIFeatureTests(unittest.TestCase):
         self.assertEqual(self.feature._plan.actions, ())
         self.assertEqual(self.sent, [], "测距不应产生任何下发")
 
-    def test_describe_without_vision_model_tells_the_model_instead_of_crashing(self):
-        self.assertEqual(self.feature.vision_model.get(), "", "DeepSeek 默认没有视觉模型")
-        self.finish_command([DESCRIBE_CALL, IDLE_PLAN], "前面有人吗")
+    def test_describe_without_vision_configuration_tells_the_model_instead_of_crashing(self):
+        with patch.object(self.feature, '_vision_settings', return_value=None):
+            self.finish_command([DESCRIBE_CALL, IDLE_PLAN], "前面有人吗")
         self.assertIn("没有配置视觉模型", "\n".join(self.feature._history))
+        self.assertIn("工具调用失败：没有配置视觉模型", self.feature._status)
         self.assertEqual(self.feature._plan.actions, ())
         self.assertEqual(self.sent, [])
 
-    def test_provider_switch_fills_a_matching_vision_model(self):
-        self.feature.provider.set('通义千问')
-        self.feature._provider_changed()
-        self.assertEqual(self.feature.vision_model.get(), 'qwen-vl-plus')
-        self.feature.api_key.set('unit-test-key')
-        self.assertEqual(self.feature._vision_settings().model, 'qwen-vl-plus')
-        self.feature.provider.set('DeepSeek')
-        self.feature._provider_changed()
-        self.assertEqual(self.feature.vision_model.get(), '')
-        self.assertIsNone(self.feature._vision_settings(), "留空时不要构造视觉客户端")
+    def test_show_text_publishes_a_subtitle_and_never_moves_the_car(self):
+        self.finish_command([TEXT_CALL, IDLE_PLAN], "把提示打到屏幕上")
+        self.assertEqual(len(self.sent), 1, "只应发布字幕，不应下发底盘速度")
+        payload = json.loads(self.sent[0]["data"])
+        self.assertEqual(payload["text"], "前方安全，可以走")
+        self.assertEqual(payload["duration_seconds"], 5.)
+        self.assertEqual(self.feature._plan.actions, ())
+        self.assertIn("show_text", "\n".join(self.feature._history))
+
+    def test_battery_reading_is_sent_back_to_the_model(self):
+        seen = []
+        replies = iter([BATTERY_CALL, IDLE_PLAN])
+        def chat(messages, **kwargs):
+            seen.append(messages)
+            return next(replies)
+        client = types.SimpleNamespace(plan=lambda *a, **k: next(replies), chat=chat)
+        self.feature.ctx.state.update(battery_mv=7836)
+        self.finish_command([BATTERY_CALL, IDLE_PLAN], "现在电量多少",
+                            execute=False, client=client)
+        self.assertIn("7.84 V", seen[0][-1]["content"])
+        self.assertEqual(self.sent, [])
+
+    def test_servo_state_uses_the_vehicle_calibration_names(self):
+        seen = []
+        replies = iter([SERVO_CALL, IDLE_PLAN])
+        def chat(messages, **kwargs):
+            seen.append(messages)
+            return next(replies)
+        client = types.SimpleNamespace(plan=lambda *a, **k: next(replies), chat=chat)
+        self.feature.ctx.state.update(servo_targets={"pitch": 1300, "yaw": 1500,
+                                                    "arm": 1700, "gripper": 2000})
+        self.finish_command([SERVO_CALL, IDLE_PLAN], "夹爪现在张开吗",
+                            execute=False, client=client)
+        self.assertIn("夹爪 2000（张开）", seen[0][-1]["content"])
+        self.assertIn("云台俯仰 1300", seen[0][-1]["content"])
+
+    def test_history_button_recalls_text_without_resending(self):
+        self.finish_command([IDLE_PLAN], "现在电量多少")
+        self.assertEqual(self.feature._recent_commands, ["现在电量多少"])
+        self.assertEqual(len(self.feature.history_buttons), 1)
+        self.feature.command.delete("1.0", "end")
+        self.feature.history_buttons[0].invoke()
+        self.assertEqual(self.feature.command.get("1.0", "end").strip(), "现在电量多少")
+        self.assertEqual(self.sent, [], "点历史只回填，不自动发送")
+        self.assertIn("已填入历史指令", self.feature._status)
+
+    def test_history_row_keeps_one_line_and_dedupes_recent_commands(self):
+        import carapp.features.ai_assistant as ai
+        replies = iter([IDLE_PLAN] * 30)
+        client = types.SimpleNamespace(plan=lambda *a, **k: next(replies))
+        texts = ["很长很长的第一条指令内容超过八个字%d" % i for i in range(ai.HISTORY_SIZE + 5)]
+        with patch('carapp.features.ai_assistant.AIClient', return_value=client):
+            for text in texts + ["重复指令", "重复指令"]:
+                self.feature.submit_command(False, text=text)
+                self.wait_plan()
+        self.assertEqual(len(self.feature._recent_commands), ai.HISTORY_SIZE)
+        self.assertEqual(self.feature._recent_commands[-1], "重复指令")
+        self.assertEqual(self.feature._recent_commands.count("重复指令"), 1)
+        self.assertLessEqual(len(self.feature.history_buttons), ai.HISTORY_MAX_SHOWN)
+        self.assertEqual(self.feature.history_row.cget("height"), ai.HISTORY_ROW_HEIGHT)
+        labels = [button.cget("text") for button in self.feature.history_buttons]
+        self.assertIn("重复指令", labels, "最新的指令排在最前")
+        for button, label in zip(self.feature.history_buttons, labels):
+            self.assertIs(button.master, self.feature.history_row)
+            self.assertEqual(button.pack_info()["side"], "left")
+            self.assertLessEqual(len(label), ai.HISTORY_LABEL_CHARS + 1)
+        self.assertTrue(any(label.endswith("…") for label in labels))
+
+    def test_reply_is_spoken_only_when_toggle_on_and_stops_on_cancel(self):
+        speech = Mock()
+        speech.supported.return_value = True
+        self.feature._speech = speech
+        self.assertFalse(self.feature.speak_reply.get(), "默认不自动出声")
+        self.finish_command([IDLE_PLAN], "前面有什么")
+        speech.speak.assert_not_called()
+        self.feature.speak_reply.set(True)
+        self.finish_command([IDLE_PLAN], "前面有什么")
+        speech.speak.assert_called_with("看好了")
+        speech.stop.reset_mock()
+        self.feature.stop_all()
+        speech.stop.assert_called()
+        speech.stop.reset_mock()
+        self.feature.speak_reply.set(False)
+        self.feature._speech_toggled()
+        speech.stop.assert_called()
+        speech.supported.return_value = False
+        self.feature.speak_reply.set(True)
+        self.feature._speech_toggled()
+        self.assertIn("不支持本机播报", self.feature._status)
+
+    def test_follow_up_command_carries_previous_turn_to_the_model(self):
+        seen = []
+        replies = iter([json.dumps(dict(actions=[], response="前方安全")),
+                        json.dumps(dict(actions=[], response="约 120 厘米"))])
+        def plan(text, prompt, cancel_event=None):
+            seen.append([{"role": "user", "content": text}])
+            return next(replies)
+        def chat(messages, **kwargs):
+            seen.append(messages)
+            return next(replies)
+        client = types.SimpleNamespace(plan=plan, chat=chat)
+        self.finish_command([], "前面有什么", execute=False, client=client)
+        self.assertEqual(len(self.feature._conversation), 2)
+        self.finish_command([], "离前面多远", execute=False, client=client)
+        messages = seen[-1]
+        self.assertEqual([item["role"] for item in messages],
+                         ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[1]["content"], "前面有什么")
+        self.assertEqual(messages[2]["content"], "前方安全")
+        self.assertEqual(messages[3]["content"], "离前面多远")
+        self.assertEqual(len(self.feature._conversation), 4)
+
+    def test_model_reply_failing_validation_is_repaired_then_executed(self):
+        seen = []
+        replies = iter(["好的，我马上前进", PLAN])
+        def plan(text, prompt, cancel_event=None):
+            seen.append(("plan", text))
+            return next(replies)
+        def chat(messages, **kwargs):
+            seen.append(("chat", messages))
+            return next(replies)
+        client = types.SimpleNamespace(plan=plan, chat=chat)
+        with patch('carapp.features.ai_assistant.AIClient', return_value=client):
+            self.feature.submit_command(False, text="前进一秒")
+        self.wait_plan()
+        self.assertEqual(self.feature._plan.actions[0].vx, .06, "修正后的动作应落地")
+        self.assertEqual(seen[0][0], "plan")
+        self.assertEqual(seen[1][0], "chat")
+        repair_note = seen[1][1][-1]["content"]
+        self.assertIn("没有通过程序校验", repair_note)
+        self.assertEqual(seen[1][1][-2]["content"], "好的，我马上前进")
+        self.assertEqual(self.feature._status, "动作已生成。")
+
+    def test_repeating_same_action_passes_the_previous_action_to_the_model(self):
+        self.finish_command([PLAN], "原地转一圈", execute=False)
+        stored = self.feature._conversation[1]["content"]
+        self.assertIn("上轮动作", stored)
+        self.assertIn("vx=0.060", stored)
+        seen = []
+        def chat(messages, **kwargs):
+            seen.append(messages)
+            return PLAN
+        client = types.SimpleNamespace(plan=lambda *a, **k: PLAN, chat=chat)
+        with patch('carapp.features.ai_assistant.AIClient', return_value=client):
+            self.feature.submit_command(False, text="原地转一圈")
+        self.wait_plan()
+        messages = seen[-1]
+        self.assertEqual([item["role"] for item in messages],
+                         ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[1]["content"], "原地转一圈")
+        self.assertIn("上轮动作", messages[2]["content"])
+        self.assertEqual(messages[3]["content"], "原地转一圈")
+        self.assertIn("重复同一句话", messages[0]["content"])
+        self.assertEqual(self.feature._plan.actions[0].vx, .06)
+
+    def test_reply_only_answer_tells_the_user_no_action_was_generated(self):
+        self.finish_command([IDLE_PLAN], "讲个笑话", execute=False)
+        self.assertIn("只回复了文字，没有生成动作", self.feature._status)
+        self.assertEqual(self.feature._plan.actions, ())
+
+    def test_conversation_clears_on_disconnect_config_change_and_button(self):
+        def run(text):
+            self.finish_command([IDLE_PLAN], text, execute=False)
+        run("第一句")
+        self.assertEqual(len(self.feature._conversation), 2)
+        self.feature.ctx.state.update(ws_connected=False)
+        self.tick()
+        self.assertEqual(self.feature._conversation, [])
+        self.assertIn("连接已断开", "\n".join(self.feature._history))
+        self.feature.ctx.state.update(ws_connected=True)
+        self.tick()
+        run("第二句")
+        self.assertEqual(len(self.feature._conversation), 2)
+        self.feature.api_key.set("another-key")
+        self.assertEqual(self.feature._conversation, [])
+        run("第三句")
+        self.assertEqual(len(self.feature._conversation), 2)
+        self.feature.clear_conversation()
+        self.assertEqual(self.feature._conversation, [])
+        self.assertEqual(self.feature._history, [])
+        self.assertIn("对话已清空", self.feature._status)
+
+    def test_recording_uses_single_deepseek_config_without_extra_switches(self):
+        captured = {}
+        fake_client = Mock()
+        def make_client(settings, *args, **kwargs):
+            captured["settings"] = settings
+            return fake_client
+        with patch('carapp.features.ai_assistant.AIClient', side_effect=make_client), \
+             patch('carapp.features.ai_assistant.MicrophoneRecorder') as recorder:
+            self.feature.toggle_recording()
+            wait_until(lambda: recorder.return_value.start.called)
+        settings = captured["settings"]
+        self.assertEqual(settings.base_url, "https://api.deepseek.com")
+        self.assertEqual(settings.model, "deepseek-flash")
+        self.assertEqual(settings.api_key, "unit-test-key")
+        self.assertEqual((self.feature._asr_model, self.feature._asr_mode),
+                         ("deepseek-asr", "deepseek"))
+        self.feature.stop_all()
+
+    def test_one_key_configures_text_vision_and_speech(self):
+        settings = self.feature._settings()
+        self.assertEqual(settings.base_url, "https://api.deepseek.com")
+        self.assertEqual(settings.model, "deepseek-flash")
+        vision = self.feature._vision_settings()
+        self.assertEqual(vision.model, "deepseek-flash")
+        self.assertEqual(vision.base_url, "https://api.deepseek.com")
+        self.assertEqual(vision.api_key, "unit-test-key")
+        self.feature.api_key.set("")
+        self.assertIsNone(self.feature._vision_settings(), "没有 Key 时不构造视觉客户端")
 
 
 class FleetContext:

@@ -19,13 +19,37 @@ MAX_STEP_SECONDS = 30.
 MAX_PLAN_SECONDS = 120.
 MAX_LINEAR = .15
 MAX_ANGULAR = .4
+# 原地纯转向换算出的轮速 = wz×(轮距+轴距)/2；0.25 rad/s 时只有约 0.18 rps，
+# 低于该车起步门限会原地不动（用户实测）。全车其它转向功能都用 0.35–0.45 rad/s。
+MIN_INPLACE_ANGULAR = .35
 
-SYSTEM_PROMPT = """你是 ClawPi 小车的动作规划助手。把用户文字转换为严格 JSON，禁止输出代码、命令行、ROS话题或Markdown。
+SYSTEM_PROMPT = """你是 ClawPi 小车的动作规划助手。把用户的自然语言转换成严格 JSON 对象，禁止输出代码、命令行、ROS话题或Markdown。
 格式：{"actions":[{"type":"move","vx":0.06,"vy":0,"wz":0,"seconds":1},{"type":"servo","targets":{"gripper":2000},"duration":0.8},{"type":"wait","seconds":1},{"type":"stop"}],"response":"简短说明"}
-move中vx正为前进、vy正为向左平移、wz正为逆时针，单位m/s、rad/s、秒。平移向量总速度不超过0.15，角速度绝对值不超过0.4，每个动作至多30秒，合计至多120秒，至多16步。通常使用0.06m/s和0.25rad/s。
+move中vx正为前进、vy正为向左平移、wz正为逆时针，单位m/s、rad/s、秒。平移向量总速度不超过0.15，角速度绝对值不超过0.4，每个动作至多30秒，合计至多120秒，至多16步。通常直行用0.06m/s，转向用0.4rad/s；原地纯转向不要低于0.35rad/s（低于此值车轮带不动，车会原地不动）。
 servo只能使用给出的本车关节与标定值，duration为0.1至10秒。wait表示原地等待。执行器在序列结束后自动停车。
-不具备视觉识物、导航规划、抓取位置推断或精确里程能力。不能完成、含糊、要求危险超速或与支持动作无关时actions为[]并说明原因。要求精确距离或角度时说明按速度时间估算，不能声称精确到位。不要把不支持的任务改成任意运动。
-停止、取消或急停要求返回stop，禁止追加移动。除了actions、response不要添加其他字段。"""
+
+## 先判断是不是要小车执行动作（最重要）
+- 用户只要在让小车做事（前进、后退、转圈、转身、平移、等待、点头/摇头/挥手、夹爪或云台动作等），就属于动作请求：必须在 actions 中给出完整动作，不能只回一句话，不能反问“你确定吗”“能再说具体点吗”。口语、简称、省略主语（如“往前走”“转个身”“退一下”“往左挪点”）都按最接近的车身动作理解并执行。
+- 只有纯聊天、知识问答、询问能力，或确实没有任何支持动作可以表达时，actions 才为 []，并在 response 里直接回答（不超过 200 字）。不要用“无法执行”敷衍能做的事。
+- 要求“前进半米”“左转90度”这类带估算的动作时照常执行，在 response 注明按速度时间估算，不要因为不精确就拒绝。
+
+## 口语到动作的默认换算
+- 前进/往前走/往前开/直走/起步：vx=+0.06；后退/倒车/往后：vx=-0.06；“一点/一下/稍微/挪一点”默认 0.5–1 秒。
+- 左转/向左转/往左拐：wz=+0.4；右转/向右转/往右拐：wz=-0.4。
+- 左移/往左平移/往左挪：vy=+0.06；右移/往右平移/往右挪：vy=-0.06。
+- 转半圈约7.9秒；转一圈约15.7秒；转90度约3.9秒；其他角度按 秒数≈弧度÷0.4。
+- 前进/后退半米约8.3秒、一米约16.7秒（按0.06m/s）。
+- “先…再…然后…”按顺序拆成多个 action；“一边…一边…”或“边转边前进”合成一个 move（同时给 vx 与 wz）。
+- “再来一次/重复刚才/再转一圈/刚才那样”表示重新执行上一轮同样的动作：必须重新输出完整 actions，不要因为历史里做过就拒绝。
+- “做N次/重复N遍/连续转三圈”把对应动作写N份（总数不超过16步、总时长不超过120秒）。
+- 点头、摇头、挥手、云台、夹爪、升降臂等：只使用“当前车辆参数”里的关节名、允许范围和已标定动作/姿态（actions、presets），不要编造数值；没有对应标定就 actions 为 [] 并说明。
+- 停止、取消或急停要求返回stop，禁止追加移动。
+
+## 对话历史怎么用
+历史消息只用于理解指代和上下文，不代表本轮已经执行。用户每一轮发出动作指令（包括重复同一句话）都要重新给出完整 actions；这一轮要看画面、测距、做表情或查状态时也要重新调用对应工具，不能直接复用历史结果。禁止以“已经做过”“刚才已完成”“无需重复”为由只回复文字。
+
+## 限制
+不具备视觉识物、导航规划、抓取位置推断或精确里程能力；要看画面、测距、显示表情字幕或查状态时用下方工具。没有对应工具、确实无法完成或要求危险超速时，actions为[]并说明原因；不要把不支持的任务改成任意运动。除了actions、response不要添加其他字段。"""
 
 # 接入只读/表达工具后才追加的一段。工具调用是「不加其他字段」的唯一例外，
 # 必须写清楚，否则模型会以为不允许出现 tool 字段。
@@ -169,6 +193,8 @@ def parse_plan(raw, cfg):
             seconds = _number(row["seconds"], "移动时间")
             if math.hypot(vx, vy) > MAX_LINEAR + 1e-9 or abs(wz) > MAX_ANGULAR + 1e-9:
                 raise ValueError("模型动作超出速度限制：平移≤0.15m/s，转向≤0.4rad/s")
+            if (math.hypot(vx, vy) < 1e-6 and wz != 0. and abs(wz) < MIN_INPLACE_ANGULAR):
+                raise ValueError("原地转向角速度不能低于%.2frad/s（过低车轮带不动），建议0.4rad/s" % MIN_INPLACE_ANGULAR)
             if not 0. <= seconds <= MAX_STEP_SECONDS or seconds == 0. and any((vx, vy, wz)):
                 raise ValueError("移动时间应为0–30秒，非零速度需要正时长")
             steps.append(AIStep("move", vx, vy, wz, seconds) if seconds else AIStep("stop"))
@@ -354,11 +380,19 @@ class AIActionRunner:
                 self._phase("AI 动作等待交通规则放行")
                 cancel.wait(interval)
                 continue
-            self._phase("AI 正在执行" + ("移动" if step.type == "move" else "舵机动作" if step.type == "servo" else "等待"))
+            if step.type != "move":
+                self._phase("AI 正在执行" + ("舵机动作" if step.type == "servo" else "等待"))
             started = self.clock()
             if step.type == "move":
                 if not self._send(epoch, cancel, step.vx, step.vy, step.wz):
                     return False
+                # 状态栏带上实际下发速度与剩余秒数：能直接看出下发的是不是 0、有没有在走。
+                parts = []
+                if step.vx: parts.append("vx=%+.2f" % step.vx)
+                if step.vy: parts.append("vy=%+.2f" % step.vy)
+                if step.wz: parts.append("wz=%+.2f" % step.wz)
+                self._phase("AI 正在执行移动（%s，剩余 %d 秒）" % (
+                    "、".join(parts) or "速度为零", max(1, int(math.ceil(remaining)))))
             elif step.type == "servo" and not sent_servo:
                 if not self._send(epoch, cancel, servo=step.targets, duration=step.duration):
                     return False

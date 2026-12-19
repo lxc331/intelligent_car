@@ -55,11 +55,13 @@ class EmotionTests(unittest.TestCase):
 
 
 class ToolSpecTests(unittest.TestCase):
-    def test_only_three_read_only_tools_and_none_can_move_the_base(self):
+    def test_only_read_only_tools_and_none_can_move_the_base(self):
         names = [spec["function"]["name"] for spec in tools.TOOL_SPECS]
         self.assertEqual(sorted(names), sorted(tools.TOOL_NAMES))
+        self.assertEqual(set(names), {"show_emotion", "show_text", "describe_current_view",
+                                      "get_lidar_distances", "get_battery", "get_servo_state"})
         blob = json.dumps(tools.TOOL_SPECS, ensure_ascii=False)
-        for forbidden in ("vx", "vy", "wz", "linear", "angular", "servo", "cmd_vel", "vx="):
+        for forbidden in ("vx", "vy", "wz", "linear", "angular", "cmd_vel", "targets"):
             self.assertNotIn(forbidden, blob)
 
     def test_specs_are_strict_json_objects(self):
@@ -161,3 +163,71 @@ class ScanTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ShowTextTests(unittest.TestCase):
+    def test_text_is_normalized_and_seconds_are_clamped(self):
+        self.assertEqual(tools.validate_arguments("show_text", {"text": "  前面  有人  "}),
+                         {"text": "前面 有人", "seconds": 5.})
+        self.assertEqual(tools.validate_arguments("show_text", {"text": "好", "seconds": 99})["seconds"], 6.)
+        self.assertEqual(tools.validate_arguments("show_text", {"text": "好", "seconds": 0})["seconds"], 2.)
+
+    def test_empty_or_overlong_text_and_extra_fields_are_rejected(self):
+        cases = ({}, {"text": "   "}, {"text": "字" * (tools.MAX_TEXT_CHARS + 1)},
+                 {"text": 42}, {"text": "好", "emotion": "开心"},
+                 {"text": "好", "seconds": "long"})
+        for arguments in cases:
+            with self.subTest(arguments=str(arguments)[:40]), self.assertRaises(tools.ToolError):
+                tools.validate_arguments("show_text", arguments)
+
+    def test_parsed_tool_call_uses_the_same_validation(self):
+        call = tools.parse_tool_call('{"tool":"show_text","arguments":{"text":"前方安全"}}')
+        self.assertEqual(call, {"name": "show_text", "arguments": {"text": "前方安全", "seconds": 5.}})
+
+
+class BatteryTextTests(unittest.TestCase):
+    def test_voltage_is_reported_in_volts_and_millivolts(self):
+        text = tools.format_battery(7836)
+        self.assertIn("7.84 V", text)
+        self.assertIn("7836 mV", text)
+        self.assertNotIn("偏低", text)
+
+    def test_low_voltage_adds_a_warning_without_inventing_a_percentage(self):
+        text = tools.format_battery(6500)
+        self.assertIn("偏低", text)
+        self.assertNotIn("%", text)
+
+    def test_missing_or_broken_battery_values_raise_tool_error(self):
+        for value in (None, 0, -1, float("nan"), "7836", True):
+            with self.subTest(value=value), self.assertRaises(tools.ToolError):
+                tools.format_battery(value)
+
+    def test_state_tools_reject_any_argument(self):
+        for name in ("get_battery", "get_servo_state"):
+            with self.subTest(name=name), self.assertRaises(tools.ToolError):
+                tools.validate_arguments(name, {"anything": 1})
+            self.assertEqual(tools.validate_arguments(name, {}), {})
+
+
+class ServoTextTests(unittest.TestCase):
+    NAMES = {"pitch": "云台俯仰", "yaw": "云台水平", "arm": "升降臂", "gripper": "夹爪"}
+    ACTIONS = {"open": 2000, "close": 1500, "half_open": 1750}
+
+    def test_targets_are_labelled_with_calibration_names_and_gripper_state(self):
+        text = tools.format_servo_state({"pitch": 1300, "yaw": 1500, "arm": 1700, "gripper": 2000},
+                                        self.NAMES, self.ACTIONS)
+        for expected in ("云台俯仰 1300", "云台水平 1500", "升降臂 1700", "夹爪 2000（张开）"):
+            self.assertIn(expected, text)
+        closed = tools.format_servo_state({"gripper": 1500}, self.NAMES, self.ACTIONS)
+        self.assertIn("夹爪 1500（闭合）", closed)
+        between = tools.format_servo_state({"gripper": 1900}, self.NAMES, self.ACTIONS)
+        self.assertIn("夹爪 1900（中间位置）", between)
+
+    def test_empty_or_non_numeric_targets_raise_tool_error(self):
+        for targets in ({}, None, [], {"pitch": "1300"}, {"pitch": True}):
+            with self.subTest(targets=targets), self.assertRaises(tools.ToolError):
+                tools.format_servo_state(targets, self.NAMES, self.ACTIONS)
+
+    def test_missing_calibration_falls_back_to_raw_keys(self):
+        text = tools.format_servo_state({"pitch": 1300})
+        self.assertIn("pitch 1300", text)

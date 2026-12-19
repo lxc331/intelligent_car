@@ -229,6 +229,38 @@ class AIClientTests(unittest.TestCase):
             client.transcribe(wav, "dummy-asr")
         client._opener.open.assert_not_called()
 
+    def test_deepseek_asr_posts_only_the_file_to_tools_asr(self):
+        client = ai.AIClient(ai.AISettings("https://api.deepseek.com", "deepseek-flash", KEY))
+        opener = Mock()
+        client._opener = opener
+        opener.open.return_value = Reply({"text": " 前进一秒 ", "duration_ms": 1200})
+        wav = b"RIFF" + b"\x00" * 4 + b"WAVE" + b"\x00" * 40
+        self.assertEqual(client.transcribe(wav, "deepseek-asr", mode="deepseek"), "前进一秒")
+        req = opener.open.call_args.args[0]
+        self.assertEqual(req.full_url, "https://api.deepseek.com/v1/tools/asr")
+        self.assertIn("multipart/form-data; boundary=", req.get_header("Content-type"))
+        self.assertIn(b'name="file"; filename="command.wav"', req.data)
+        self.assertIn(wav, req.data)
+        self.assertNotIn(b'name="model"', req.data, "官方接口没有 model 字段")
+        self.assertNotIn(b'name="language"', req.data)
+        self.assertNotIn(KEY.encode(), req.data)
+
+    def test_deepseek_asr_accepts_v1_base_and_needs_no_model_name(self):
+        client = ai.AIClient(ai.AISettings("https://api.deepseek.com/v1", "deepseek-flash", KEY))
+        opener = Mock()
+        client._opener = opener
+        opener.open.return_value = Reply({"text": "向左转"})
+        wav = b"RIFF" + b"\x00" * 4 + b"WAVE" + b"\x00" * 40
+        self.assertEqual(client.transcribe(wav, "", mode="deepseek"), "向左转")
+        self.assertEqual(opener.open.call_args.args[0].full_url,
+                         "https://api.deepseek.com/v1/tools/asr")
+        opener.open.return_value = Reply({"text": "   "})
+        with self.assertRaises(ai.AIError):
+            client.transcribe(wav, "deepseek-asr", mode="deepseek")
+        opener.open.return_value = Reply({"text": "x" * 4001})
+        with self.assertRaises(ai.AIError):
+            client.transcribe(wav, "deepseek-asr", mode="deepseek")
+
 
 class AIPreferencesTests(unittest.TestCase):
     def test_only_nonsecret_allowlisted_fields_persist(self):
@@ -327,3 +359,20 @@ class AIMultimodalTests(unittest.TestCase):
         self.assertEqual(self.client.describe_image(png, "这是什么"), "ok")
         url = self.payload()["messages"][-1]["content"][1]["image_url"]["url"]
         self.assertTrue(url.startswith("data:image/png;base64,"))
+
+    def test_deepseek_vision_disables_default_thinking_other_hosts_untouched(self):
+        deepseek = ai.AIClient(ai.AISettings("https://api.deepseek.com", "deepseek-flash", KEY))
+        opener = Mock()
+        deepseek._opener = opener
+        opener.open.return_value = Reply(completion("前方安全"))
+        jpeg = b"\xff\xd8" + b"x" * 200
+        self.assertEqual(deepseek.describe_image(jpeg, "前面有什么"), "前方安全")
+        body = json.loads(opener.open.call_args.args[0].data)
+        self.assertEqual(body["model"], "deepseek-flash")
+        self.assertEqual(body["thinking"], {"type": "disabled"},
+                         "不关思考会被默认 high 思维链吃掉 max_tokens 导致截断")
+        self.assertNotIn("enable_thinking", body)
+        # 非 DeepSeek 主机不应带上 DeepSeek 专有字段
+        self.answer(completion("ok"))
+        self.client.describe_image(jpeg, "这是什么")
+        self.assertNotIn("thinking", self.payload())

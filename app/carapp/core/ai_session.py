@@ -16,7 +16,35 @@ from carapp.core.ai_tools import (
 )
 
 FINAL_HINT = "如果信息已经足够，请不要再调用工具，直接按原格式返回 actions 与 response。"
+PLAN_REPAIR_HINT = (
+    "上一条回复没有通过程序校验：%s\n"
+    "请只返回一个 JSON 对象，格式为 {\"actions\":[...],\"response\":\"简短说明\"}，"
+    "不要输出解释、Markdown 或其它文字。若确实没有可执行动作，actions 返回 []。"
+)
 MAX_ROUNDS = 2
+# 对话上下文只保留用户原话与 AI 回复，不存工具细节；超出轮数/字数从最早的丢弃。
+CONTEXT_TURNS = 6
+CONTEXT_CHARS = 3000
+CONTEXT_REPLY_CHARS = 500
+CONTEXT_USER_CHARS = 500
+
+
+def _clean_line(value, limit):
+    return " ".join(str(value or "").split())[:limit]
+
+
+def remember_turn(history, user_text, reply, *, turns=CONTEXT_TURNS, total=CONTEXT_CHARS):
+    """把一轮问答追加进上下文，返回新列表（不改原列表）。"""
+    user_text, reply = _clean_line(user_text, CONTEXT_USER_CHARS), _clean_line(reply, CONTEXT_REPLY_CHARS)
+    result = [dict(item) for item in (history or ())]
+    if not user_text or not reply:
+        return result
+    result.append({"role": "user", "content": user_text})
+    result.append({"role": "assistant", "content": reply})
+    result = result[-turns * 2:] if turns > 0 else []
+    while len(result) > 2 and sum(len(item["content"]) for item in result) > total:
+        del result[:2]
+    return result
 
 
 def _cancelled(cancel_event):
@@ -103,20 +131,35 @@ class AIToolbox:
 class ToolCallingPlanner:
     """模型可以先用工具看清情况，再给动作；最多 MAX_ROUNDS 轮。"""
 
-    def __init__(self, client, toolbox, *, max_rounds=MAX_ROUNDS, notify=None):
+    def __init__(self, client, toolbox, *, max_rounds=MAX_ROUNDS, repair_rounds=1, notify=None):
         self.client = client
         self.toolbox = toolbox
         self.max_rounds = max(0, int(max_rounds))
+        self.repair_rounds = max(0, int(repair_rounds))
         self.notify = notify or (lambda text: None)
         self.trace = []
 
-    def plan(self, text, prompt, cancel_event=None):
-        """返回最终的动作 JSON 文本；不是工具调用的回复原样返回。"""
+    def plan(self, text, prompt, cancel_event=None, history=None, validate=None):
+        """返回最终的动作 JSON 文本；有历史时把前几轮问答一起带给模型。
+
+        ``validate`` 是可选的结果校验（如 ``parse_plan``）：模型给出非工具
+        回复但校验不通过时，把错误原因回给模型让它自行修正，最多
+        ``repair_rounds`` 次；未提供时行为与旧版一致。
+        """
         self.trace = []
-        raw = self.client.plan(text, prompt, cancel_event=cancel_event)
-        messages = [{"role": "system", "content": prompt},
-                    {"role": "user", "content": text}]
+        messages = [{"role": "system", "content": prompt}]
+        for item in history or ():
+            if (isinstance(item, dict) and item.get("role") in ("user", "assistant")
+                    and isinstance(item.get("content"), str) and item["content"].strip()):
+                messages.append({"role": item["role"], "content": item["content"]})
+        messages.append({"role": "user", "content": text})
+        chat = getattr(self.client, "chat", None)
+        if len(messages) > 2 and callable(chat):
+            raw = chat(list(messages), cancel_event=cancel_event)
+        else:
+            raw = self.client.plan(self._dialog_text(messages), prompt, cancel_event=cancel_event)
         used = 0
+        repairs = 0
         while True:
             _cancelled(cancel_event)
             try:
@@ -128,7 +171,17 @@ class ToolCallingPlanner:
                 raw = self._ask_again(messages, raw, "工具用法有误：%s" % exc, cancel_event)
                 continue
             if call is None:
-                return raw
+                if not callable(validate):
+                    return raw
+                try:
+                    validate(raw)
+                    return raw
+                except (ValueError, TypeError) as exc:
+                    if repairs >= self.repair_rounds:
+                        raise
+                    repairs += 1
+                    raw = self._ask_again(messages, raw, PLAN_REPAIR_HINT % exc, cancel_event)
+                    continue
             if used >= self.max_rounds:
                 raise ToolError("模型连续要求调用工具 %d 次，已停止；请直接用文字描述要做的动作。" % used)
             used += 1
@@ -143,15 +196,25 @@ class ToolCallingPlanner:
                                   "工具 %s 的结果：%s\n%s" % (name, result, FINAL_HINT),
                                   cancel_event)
 
+    @staticmethod
+    def _dialog_text(messages):
+        """没有 chat() 的旧客户端：把历史拼成一段文字交给 plan()。"""
+        parts = messages[1:]
+        if len(parts) == 1:
+            return parts[0]["content"]
+        lines = ["%s：%s" % ("用户" if item["role"] == "user" else "助手", item["content"])
+                 for item in parts]
+        return "\n".join(lines)[-3900:]
+
     def _ask_again(self, messages, raw, note, cancel_event):
-        """带着工具结果再问一次；只实现 plan() 的客户端退化为拼接指令。"""
+        """把模型这次回复与校正说明接进对话，再问一次。"""
+        messages.extend([{"role": "assistant", "content": raw},
+                         {"role": "user", "content": note}])
         chat = getattr(self.client, "chat", None)
         if callable(chat):
-            history = list(messages) + [{"role": "assistant", "content": raw},
-                                        {"role": "user", "content": note}]
-            return chat(history, cancel_event=cancel_event)
-        prompt, text = messages[0]["content"], messages[1]["content"]
-        return self.client.plan(text + "\n\n" + note, prompt, cancel_event=cancel_event)
+            return chat(list(messages), cancel_event=cancel_event)
+        prompt = messages[0]["content"]
+        return self.client.plan(self._dialog_text(messages), prompt, cancel_event=cancel_event)
 
 
 def _brief(arguments):
