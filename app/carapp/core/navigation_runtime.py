@@ -203,12 +203,19 @@ class NavigationRuntime(RoadRuntime):
     def _odom(self, message):
         self.odom_at = time.monotonic()
 
+    # AMCL 收敛得很好时，协方差会因浮点误差掉到 0 以下（现场实测 -7.6e-14）。
+    # 负数没有物理意义，按 0 处理；否则会被判成「定位未就绪」，PC 随后取消导航，
+    # 现场表现就是「雷达定位在动、车却一步不走」。
+    COVARIANCE_FLOOR = -1e-9
+
     def _amcl(self, message):
         covariance = list(message.pose.covariance)
+        floor = self.COVARIANCE_FLOOR
         self.pose_covariance_ok = (len(covariance) == 36 and
                                    all(math.isfinite(x) for x in covariance) and
-                                   0 <= covariance[0] <= .50 and 0 <= covariance[7] <= .50 and
-                                   0 <= covariance[35] <= 1.)
+                                   floor <= covariance[0] <= .50 and
+                                   floor <= covariance[7] <= .50 and
+                                   floor <= covariance[35] <= 1.)
         self.amcl_at = time.monotonic()
 
     def _path(self, message):

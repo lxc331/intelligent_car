@@ -163,3 +163,77 @@ def rounded_path(vertices,radius=.10,step=.025):
         yaw=math.atan2(following[1]-point[1],following[0]-point[0]) if following else output[-1][2]
         output.append((point[0],point[1],yaw))
     return tuple(output)
+
+
+def smooth_turns(points, radius=.06, step=.05, threshold=math.radians(12.), passes=8):
+    """Round only the sharp corners of an already-sampled path.
+
+    Dotted routes are sampled as straight segments between numbered nodes, so
+    the heading jumps by the full corner angle at each node.  RPP looks 0.14 m
+    ahead; crossing a 90° corner in one sample makes it cut the inside or stop
+    and rotate.  Moving just the points near a turn (a plain segment is left
+    untouched) gives the controller a continuous heading while keeping the
+    route where the user drew it.
+
+    ``radius`` bounds how far any sample may be pulled from the original line;
+    callers still validate the result against the keepout mask.
+    """
+    if not points or radius <= 0 or len(points) < 3:
+        return tuple(points)
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    origin = list(pts)
+    # 窗口按半径取整而不是向上取整：0.06 m 半径、0.05 m 采样只需 ±1 点，
+    # 取 ±2 点会让切角半径变成 0.10 m，路线明显内缩。
+    span = max(1, int(float(radius) / max(step, 1e-6)))
+    limit = float(radius) * .35
+    # 累计位移上限：多次迭代若只按中点吸引，会把整段持续往里拽，
+    # 圆角越切越深（实测 2 m 折线缩短 0.12 m，等于抄近路）。限制每个点
+    # 离原始折线的距离不超过半径，切角深度就与圆角半径一致。
+    budget = float(radius) * .9
+
+    def turn_angle(index):
+        ax, ay = pts[index][0] - pts[index-1][0], pts[index][1] - pts[index-1][1]
+        bx, by = pts[index+1][0] - pts[index][0], pts[index+1][1] - pts[index][1]
+        first, second = math.hypot(ax, ay), math.hypot(bx, by)
+        if first < 1e-9 or second < 1e-9:
+            return 0.
+        cosine = max(-1., min(1., (ax*bx + ay*by) / (first*second)))
+        return math.acos(cosine)
+
+    for _ in range(int(passes)):
+        updated = list(pts)
+        moved = False
+        for index in range(1, len(pts) - 1):
+            if turn_angle(index) < threshold:
+                continue
+            low, high = max(1, index - span), min(len(pts) - 2, index + span)
+            for inner in range(low, high + 1):
+                tx = (pts[inner-1][0] + pts[inner+1][0]) * .5
+                ty = (pts[inner-1][1] + pts[inner+1][1]) * .5
+                dx, dy = tx - pts[inner][0], ty - pts[inner][1]
+                distance = math.hypot(dx, dy)
+                if distance < 1e-9:
+                    continue
+                scale = min(limit, distance) / distance * .5
+                nx = pts[inner][0] + dx * scale
+                ny = pts[inner][1] + dy * scale
+                if math.hypot(nx - origin[inner][0], ny - origin[inner][1]) > budget:
+                    continue
+                updated[inner] = (nx, ny)
+                moved = True
+        if not moved:
+            break
+        pts = updated
+
+    output = []
+    for index, (x, y) in enumerate(pts):
+        if math.hypot(x - origin[index][0], y - origin[index][1]) < 1e-12:
+            # 没被移动的点保留原朝向：直线段的 yaw 必须与采样时完全一致，
+            # 否则相邻点只要被轻微内收，整段 heading 就会被算出一个微小角度。
+            yaw = points[index][2]
+        elif index + 1 < len(pts):
+            yaw = math.atan2(pts[index+1][1] - y, pts[index+1][0] - x)
+        else:
+            yaw = output[-1][2] if output else 0.
+        output.append((x, y, yaw))
+    return tuple(output)

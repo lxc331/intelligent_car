@@ -256,6 +256,7 @@ class NavigationJointRequestTests(unittest.TestCase):
         task = NavigationTask.__new__(NavigationTask)
         task.engaged = True
         task._joint_requested = True
+        task._joint_seen_active = True
         task._joint_last_reason = "避障流程执行中"
         task.joint_gate = VisualRadarGate(JointAvoidSettings(enabled=True))
         task.joint_gate._triggered = True
@@ -296,6 +297,55 @@ class NavigationJointRequestTests(unittest.TestCase):
         with patch("carapp.features.navigation.time.monotonic", return_value=100.):
             state = task.update_joint_avoidance()
         self.assertFalse(task._joint_requested)
+        self.assertFalse(state["triggered"])
+
+    def test_stale_navigating_before_car_ack_does_not_complete_joint_avoid(self):
+        """提交刚返回时缓存仍是 navigating，不能当成避障已经结束。"""
+        task = self._requested_task(dict(
+            running=True, busy=True, motion_active=True, goal_state="navigating",
+            joint_avoid={},
+        ))
+        task._joint_seen_active = False
+        with patch("carapp.features.navigation.time.monotonic", return_value=100.):
+            state = task.update_joint_avoidance()
+        self.assertTrue(task._joint_requested)
+        self.assertTrue(state["triggered"])
+
+    def test_trigger_is_released_when_current_phase_cannot_accept_it(self):
+        task = NavigationTask.__new__(NavigationTask)
+        task.engaged = True
+        task._joint_requested = False
+        task._joint_seen_active = False
+        task._joint_last_reason = ""
+        gate = Mock()
+        gate.observe.return_value = True
+        gate.snapshot.return_value = dict(
+            enabled=True, triggered=True, cone_active=True, cone_streak=3,
+            front_distance=.2, reason="前方 0.20 m 无法通过，启动联合避障",
+            cooldown=False)
+        gate.cancel_trigger.side_effect = lambda: gate.snapshot.return_value.update(
+            triggered=False, reason="等待红色锥桶确认")
+        task.joint_gate = gate
+        task.config = lambda: {"navigation": {"joint_avoid": {"enabled": True}}}
+        worker = Mock()
+        worker.snapshot.return_value = dict(processed_at=100., objects=())
+        task._ensure_cone_worker = lambda: worker
+        task.monitor = Mock()
+        task.monitor.snapshot.return_value = dict(
+            received_at=100., error="", joint_front_distance=.2)
+        task.session = Mock()
+        task.session.snapshot.return_value = dict(
+            running=True, busy=False, motion_active=True,
+            goal_state="joint_resuming")
+        task.motion_interlock = Mock(return_value=dict(enabled=False, blocked=False))
+        task.sandbox = Mock()
+        task.task_state = Mock(return_value=types.SimpleNamespace(update=Mock()))
+        task._notice = Mock()
+        task._cruise_log = Mock()
+        with patch("carapp.features.navigation.time.monotonic", return_value=100.):
+            state = task.update_joint_avoidance()
+        task.session.submit.assert_not_called()
+        gate.cancel_trigger.assert_called_once()
         self.assertFalse(state["triggered"])
 
 

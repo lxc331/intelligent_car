@@ -24,7 +24,8 @@ from carapp.core.laser_scan import LaserMonitor
 from carapp.core.joint_avoidance import (VisualRadarGate,
                                          joint_approach_speed_limit)
 from carapp.core.map_data import MapModel
-from carapp.core.navigation_path import checked_path, interpolate, swept_clear
+from carapp.core.navigation_path import (checked_path, interpolate, smooth_turns,
+                                         swept_clear)
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.navigation_map import load_navigation_map, valid_target
 from carapp.core.navigation_record import NavigationRecord
@@ -68,7 +69,7 @@ _NAV_FIELDS = frozenset((
     "start_traffic_checkpoint",
     "stop_traffic_checkpoint", "update_traffic_checkpoint",
     "cone_worker", "_cone_settings", "joint_gate", "_joint_requested",
-    "_joint_last_reason", "_joint_speed_limit", "update_joint_avoidance",
+    "_joint_seen_active", "_joint_last_reason", "_joint_speed_limit", "update_joint_avoidance",
     "motion_interlock",
     "_auto",
     "auto_start", "auto_goal", "auto_start_node", "auto_goal_node",
@@ -192,6 +193,7 @@ class NavigationTask(VehicleTask):
         self._cone_settings = None
         self.joint_gate = VisualRadarGate(joint_avoid_settings(self.config()))
         self._joint_requested = False
+        self._joint_seen_active = False
         self._joint_last_reason = ""
         self._joint_speed_limit = None
         # 自主规划：两次点击产生三条候选线，后台线程只回传不可变结果。
@@ -482,6 +484,7 @@ class NavigationTask(VehicleTask):
         if worker is not None:
             worker.stop(timeout=.1)
         self._joint_requested = False
+        self._joint_seen_active = False
         self._joint_last_reason = ""
         self._joint_speed_limit = None
         self.joint_gate.reset()
@@ -508,28 +511,32 @@ class NavigationTask(VehicleTask):
         if self._joint_requested:
             if phase in ("aborted", "error", "canceled"):
                 self._joint_requested = False
+                self._joint_seen_active = False
                 self.joint_gate.cancel_trigger()
                 self._notice("视觉+雷达联合避障失败：%s" %
                              (remote.get("detail") or phase), True)
             else:
+                if phase in ("joint_stopping", "joint_avoid"):
+                    self._joint_seen_active = True
                 car_joint = remote.get("joint_avoid") or {}
                 sequence_done = bool(car_joint.get("done"))
-                # Once the seven motion steps finish, the car first enters
-                # joint_resuming. The old desktop gate waited only for
-                # navigating, so a slow or paused resume left the UI stuck on
-                # “避障流程执行中”. A completed car-side snapshot also covers
-                # the case where a status poll skips joint_resuming and moves
-                # directly to a recoverable paused state.
+                # Submit returns before the car acknowledges joint_stopping, so
+                # the cached phase can still read "navigating". Only complete
+                # after the avoidance actually ran; otherwise the gate is
+                # re-armed mid-maneuver and a trigger then is dropped while
+                # latched, leaving every following cone unhandled.
+                seen_active = bool(getattr(self, "_joint_seen_active", False))
                 finished = (
-                    phase in ("joint_resuming", "navigating")
-                    or (sequence_done and remote.get("running")
+                    phase == "joint_resuming"
+                    or (seen_active and sequence_done
+                        and remote.get("running")
                         and not remote.get("busy")
-                        and phase not in ("pending", "joint_stopping",
-                                          "joint_avoid", "canceling"))
+                        and phase in ("navigating", "paused"))
                 )
                 if finished:
                     self.joint_gate.complete(now)
                     self._joint_requested = False
+                    self._joint_seen_active = False
                     if phase in ("joint_resuming", "paused"):
                         self._notice("视觉+雷达联合避障动作完成，正在接回剩余路线。")
                     else:
@@ -573,15 +580,21 @@ class NavigationTask(VehicleTask):
                 angular_speed=settings.angular_speed)
             if accepted:
                 self._joint_requested = True
+                self._joint_seen_active = False
                 self.sandbox.joint_avoid_started()
                 self._notice("视觉+雷达联合避障：前方红色锥桶 %.2f m，开始避让。" %
                              (joint_front_distance or 0.))
             else:
                 self.joint_gate.cancel_trigger()
+                gate_state = self.joint_gate.snapshot()
                 self._notice("视觉+雷达联合避障请求未提交，继续等待。", True)
-        elif trigger and interlock_blocked:
+        elif trigger:
+            # 当前阶段不能接单（联锁停车、接回路线途中或已有请求在途）：
+            # 必须松开触发锁，否则后续锥桶会一直看到「避障流程执行中」。
             self.joint_gate.cancel_trigger()
-            self._notice("视觉+雷达联合避障等待：红绿灯或其他运动联锁正在停车。")
+            gate_state = self.joint_gate.snapshot()
+            if interlock_blocked:
+                self._notice("视觉+雷达联合避障等待：红绿灯或其他运动联锁正在停车。")
         state = gate_state
         state.update(front_distance=joint_front_distance,
                      radar_fresh=radar_fresh,
@@ -2523,6 +2536,24 @@ class NavigationFeature(Feature):
             path = checked_path(dotted_path_on_network(points, labels, self.network))
         except ValueError as exc:
             return self._notice("打点线路无法下发：%s" % exc, True)
+        # 打点路线是节点直连，节点处航向整段突变：RPP 前视 0.14 m 会跨过
+        # 拐角切内线，或者停下原地转向，看起来就是"偏离路线"。只在拐角附近
+        # 做小半径圆滑；圆滑后任一点越出可行驶区就保留原折线。
+        # 离线测试的页面替身没有 config()/task_config()：取不到就按默认半径，
+        # 与页面行为一致的都是同一个默认值。
+        try:
+            nav_cfg = (self.task_config() or {}).get("navigation") or {}
+        except (AttributeError, TypeError):
+            nav_cfg = {}
+        radius = float(nav_cfg.get("corner_radius", .05) or 0.)
+        if radius > 0:
+            try:
+                smoothed = checked_path(smooth_turns(path, radius=radius))
+            except (TypeError, ValueError):
+                smoothed = ()
+            if smoothed and (getattr(self.bundle, "grid", None) is None
+                             or all(valid_target(self.bundle, x, y) for x, y, _ in smoothed)):
+                path = smoothed
         # 线段中段也要逐点校验，不能只看标号点本身。
         if getattr(self.bundle, "grid", None) is not None:
             for x, y, _ in path:
@@ -2996,6 +3027,11 @@ class NavigationFeature(Feature):
                 return self._notice("先启动导航定位，并停止其他运动，再标定当前位置。", True)
             if self.session.submit("initial_pose", *pose):
                 self._reset_pose()
+                # 手动标定过的位置就是车的真实位置，点「开始导航」时不能再被
+                # 路线起点覆盖：起点是「路线该从哪开始」，不是「车现在在哪」。
+                # 覆盖会把 AMCL 拽到错误坐标，再慢慢漂回真实位置，期间 Nav2
+                # 按错位姿算接入段，现场表现就是「雷达定位在动、车一步不走」。
+                self._initial_from_route = True
                 self._paint("set_initial", pose)
                 self._paint("set_plan", [])
                 self._notice("已发送当前位置和朝向，等待雷达定位确认；已回到路线绘制。")

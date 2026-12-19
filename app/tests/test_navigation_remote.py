@@ -530,6 +530,27 @@ class RuntimeBoundaryTests(unittest.TestCase):
         runtime.amcl_at = 99.
         self.assertFalse(runtime._localized())
 
+    def test_tiny_negative_covariance_still_counts_as_localized(self):
+        """AMCL 收敛到极好时协方差会掉成 -7.5e-14，不能因此判「定位未就绪」。"""
+        runtime = self.runtime()
+        message = types.SimpleNamespace(pose=types.SimpleNamespace(covariance=[0.] * 36))
+        message.pose.covariance[0] = message.pose.covariance[7] = -7.55e-14
+        message.pose.covariance[35] = -1.2e-13
+        with patch('carapp.core.navigation_runtime.time.monotonic', return_value=102.):
+            runtime._amcl(message)
+            self.assertTrue(runtime.pose_covariance_ok)
+            self.assertTrue(runtime._localized())
+
+    def test_large_covariance_still_blocks_localization(self):
+        """放宽负数不等于放宽精度：协方差真的偏大时仍必须拦住。"""
+        runtime = self.runtime()
+        message = types.SimpleNamespace(pose=types.SimpleNamespace(covariance=[0.] * 36))
+        message.pose.covariance[0] = .9
+        with patch('carapp.core.navigation_runtime.time.monotonic', return_value=102.):
+            runtime._amcl(message)
+        self.assertFalse(runtime.pose_covariance_ok)
+        self.assertFalse(runtime._localized())
+
     def test_cancel_keeps_the_real_cause_instead_of_a_generic_label(self):
         runtime = self.runtime()
         runtime.goal_state = 'navigating'
