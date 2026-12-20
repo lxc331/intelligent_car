@@ -12,7 +12,8 @@ __pycache__/
 
 # Local captured frames, videos and maps
 /app/捕获/
-/app_new/data/
+/app_1_2/data/
+/app_web/data/
 
 # Local runtime artifacts (Sogou IME writes app/debug.log here)
 /app/debug.log

@@ -249,6 +249,7 @@
     },
     "sandbox_verify_path": false,
     "route_style": "auto",
+    "corner_radius": 0.05,
     "traffic_checkpoint": {
       "enabled": true,
       "approach_distance": 0.2,
@@ -283,7 +284,7 @@
     },
     "startup": {
       "enabled": false,
-      "project_path": "C:/Users/EdwardTennyson/Desktop/intelligent_car/app/savedMap/sandbox_track_20261102/sandbox.json",
+      "project_path": "D:/林兴城的文件/读研/智慧交通工程中心/app/savedMap/sandbox_track_20261102/sandbox.json",
       "map_path": "",
       "username": "pi"
     },

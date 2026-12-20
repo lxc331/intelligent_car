@@ -1,0 +1,285 @@
+.center-top {
+    grid-template-columns: minmax(0, 1fr) clamp(275px, 29vw, 440px);
+}
+
+.header-actions .fleet-cruise-button {
+    width: auto;
+    flex-shrink: 0;
+}
+
+.fleet-cruise-button[aria-busy="true"] {
+    opacity: 0.65;
+    cursor: wait;
+}
+
+body.route-mode .fleet-cruise-button {
+    display: none;
+}
+
+.dashboard-grid .profile-panel {
+    flex: 1 0 auto;
+}
+
+.dashboard-grid .status-panel {
+    flex: 0 0 auto;
+}
+
+.overview-map-panel,
+.overview-camera-panel {
+    display: flex;
+    flex-direction: column;
+}
+
+.overview-map-body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.overview-map-tools,
+.overview-map-legend,
+.overview-map-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.overview-map-actions button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    background: var(--panel-soft);
+    color: var(--cyan-soft);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.overview-map-actions button:hover,
+.overview-map-actions button:focus-visible {
+    border-color: var(--cyan);
+    color: var(--text);
+}
+
+.overview-map-stage {
+    position: relative;
+    flex: 1;
+    min-height: clamp(330px, 63vh, 760px);
+    border: 1px solid var(--line);
+    background: #061321;
+}
+
+.overview-map-stage canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+}
+
+#overviewVehicleLayer {
+    pointer-events: none;
+}
+
+.overview-map-message {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.overview-map-message[hidden] {
+    display: none;
+}
+
+.overview-map-tools {
+    justify-content: space-between;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.overview-map-legend,
+.overview-map-actions {
+    gap: 12px;
+}
+
+.overview-map-legend span,
+.overview-map-actions label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.map-key-road {
+    width: 14px;
+    height: 9px;
+    background: #58c8e7;
+    clip-path: polygon(0 40%, 64% 40%, 64% 0, 100% 50%, 64% 100%, 64% 60%, 0 60%);
+}
+
+.map-key-signal {
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid var(--gold);
+    border-radius: 50%;
+}
+
+.overview-map-actions input {
+    accent-color: var(--cyan);
+    margin: 0;
+}
+
+.overview-map-actions button:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.overview-camera-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+}
+
+.overview-camera-message {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.overview-camera-card {
+    min-width: 0;
+    border: 1px solid var(--line);
+    background: var(--panel-soft);
+}
+
+.overview-camera-card header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 7px 8px;
+}
+
+.overview-camera-card header > div {
+    min-width: 0;
+}
+
+.overview-camera-card header strong,
+.overview-camera-card header small {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.overview-camera-card header strong {
+    color: var(--text);
+    font-size: 12px;
+}
+
+.overview-camera-card header small {
+    color: var(--muted);
+    font-size: 10px;
+}
+
+.camera-live-badge {
+    padding: 2px 5px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 9px;
+}
+
+.camera-live-badge.online {
+    border-color: var(--green);
+    color: var(--green);
+}
+
+.overview-camera-frame {
+    position: relative;
+    min-height: 110px;
+    border-top: 1px solid var(--line);
+    background: #030c19;
+    aspect-ratio: 16 / 10;
+}
+
+.overview-camera-frame img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+.overview-camera-frame .camera-placeholder {
+    padding: 6px;
+    gap: 3px;
+}
+
+.overview-camera-frame .camera-icon {
+    width: 28px;
+    height: 28px;
+}
+
+.overview-camera-frame [data-camera-description]:empty {
+    display: none;
+}
+
+body.fullscreen-mode .left-column,
+body.fullscreen-mode .overview-camera-grid {
+    overflow-y: auto;
+}
+
+body.fullscreen-mode .overview-map-stage {
+    min-height: 0;
+}
+
+@media (min-width: 1081px) and (min-height: 720px) {
+    .center-top {
+        max-height: calc(100dvh - var(--header-height) - var(--status-height) - 18px);
+    }
+
+    .overview-map-stage {
+        min-height: 320px;
+    }
+
+    .overview-camera-grid {
+        flex: 1;
+        grid-auto-rows: minmax(134px, 1fr);
+        overflow-y: auto;
+    }
+
+    .overview-camera-card {
+        display: flex;
+        flex-direction: column;
+    }
+
+    .overview-camera-frame {
+        flex: 1;
+        min-height: 0;
+        aspect-ratio: auto;
+    }
+}
+
+@media (max-width: 1320px) {
+    .center-top {
+        grid-template-columns: minmax(0, 1fr) minmax(260px, 34%);
+    }
+}
+
+@media (max-width: 1080px) {
+    .center-top {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@media (max-width: 520px) {
+    .overview-map-stage {
+        min-height: clamp(280px, 92vw, 460px);
+    }
+}
