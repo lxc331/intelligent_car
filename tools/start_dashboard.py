@@ -25,6 +25,12 @@ class StaticServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
 
+class DashboardFileHandler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+
 def probe(port, path):
     connection = HTTPConnection(HOST, port, timeout=0.5)
     try:
@@ -57,11 +63,11 @@ def backend_health():
 
 @contextmanager
 def frontend():
-    handler = partial(SimpleHTTPRequestHandler, directory=str(WEB_DIR))
+    handler = partial(DashboardFileHandler, directory=str(WEB_DIR))
     try:
         server = StaticServer((HOST, WEB_PORT), handler)
     except OSError as exc:
-        response = probe(WEB_PORT, "/index.html")
+        response = probe(WEB_PORT, "/")
         if response != (200, (WEB_DIR / "index.html").read_bytes()):
             raise RuntimeError(f"端口 {WEB_PORT} 已被占用。请退出旧大屏再启动。") from exc
         print("已使用运行中的静态大屏。")
@@ -136,7 +142,7 @@ def run():
             serve_backend(args.offline)
             return 0
         with frontend() as web, backend(args.offline) as vehicle_process:
-            url = f"http://{HOST}:{WEB_PORT}/"
+            url = f"http://{HOST}:{WEB_PORT}/?launch={time.time_ns()}"
             print(f"大屏地址 {url}", flush=True)
             if not args.no_browser:
                 webbrowser.open(url)

@@ -1,0 +1,56 @@
+.rover-brand {
+    display: none;
+    width: 100%;
+    height: 76px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+}
+
+body:not(.route-mode) .brand-block.has-rover {
+    width: min(100%, 304px);
+}
+
+body:not(.route-mode) .brand-block.has-rover .rover-brand {
+    display: grid;
+}
+
+body:not(.route-mode) .brand-block.has-rover :is(.brand-mark, .brand-copy) {
+    display: none;
+}
+
+.rover-brand-slot {
+    position: relative;
+}
+
+.rover-brand-slot::before {
+    position: absolute;
+    right: 13%;
+    bottom: 7%;
+    left: 13%;
+    height: 26%;
+    border: 1px solid rgb(75 187 243 / 30%);
+    border-radius: 50%;
+    background: radial-gradient(ellipse, rgb(36 153 231 / 22%), transparent 73%);
+    box-shadow: 0 0 14px rgb(36 153 231 / 13%);
+    content: "";
+}
+
+.rover-brand-model {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+@media (max-width: 1320px) {
+    .rover-brand {
+        height: 70px;
+    }
+}
+
+@media (max-width: 1080px) {
+    body:not(.route-mode) .brand-block.has-rover {
+        width: min(27vw, 260px);
+    }
+}

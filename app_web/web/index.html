@@ -4,8 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#020a18">
-    <title>ClawPi 智能小车运行中心</title>
+    <title>智慧交通运行中心</title>
     <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./rover-brand.css?v=2">
     <link rel="stylesheet" href="./styles.css?v=20261218-sandbox-meta">
     <link rel="stylesheet" href="./overview.css?v=fleet-pose-1">
     <link rel="stylesheet" href="./pages/basic-control.css?v=20261218-sandbox-meta">
@@ -18,6 +19,14 @@
     <div class="dashboard-shell">
         <header class="command-header">
             <a class="brand-block" href="#overview" aria-label="回到运行总览">
+                <span class="rover-brand" aria-hidden="true">
+                    <span class="rover-brand-slot">
+                        <canvas class="rover-brand-model" data-rover="clawpi" width="352" height="168"></canvas>
+                    </span>
+                    <span class="rover-brand-slot">
+                        <canvas class="rover-brand-model" data-rover="legacy" width="352" height="168"></canvas>
+                    </span>
+                </span>
                 <span class="brand-mark">CP</span>
                 <span class="brand-copy">
                     <strong>CLAWPI</strong>
@@ -27,7 +36,7 @@
 
             <div class="title-block">
                 <span class="title-kicker">INTELLIGENT CAR OPERATIONS CENTER</span>
-                <h1>ClawPi 智能小车运行中心</h1>
+                <h1>智慧交通运行中心</h1>
                 <p>沙盘路网 · 车辆状态 · 实时图传</p>
             </div>
 
@@ -273,6 +282,7 @@
     <script src="./overview-poses.js"></script>
     <script src="./overview-map.js?v=fleet-pose-1"></script>
     <script src="./app.js?v=fleet-cruise-1"></script>
+    <script src="./rover-brand.js?v=2" defer></script>
     <script src="./pages/basic-control.js?v=static-client-1"></script>
     <script src="./pages/terminal.js?v=static-client-1"></script>
     <script src="./pages/sandbox.js?v=static-client-1"></script>
