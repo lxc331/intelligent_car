@@ -62,6 +62,16 @@ class TrafficNavigationTests(unittest.TestCase):
         self.assertFalse(intent['paused'])
         self.assertIsNone(intent['traffic_speed_limit'])
 
+    def test_cone_approach_above_old_cap_is_not_a_failed_interlock(self):
+        interlock = dict(enabled=True, blocked=False, speed_limit=.225)
+        remote = NavigationRemote('unused.invalid', 'user', motion_interlock=lambda: interlock)
+        remote.set_speed(.35)
+        intent = remote._intent()
+        self.assertFalse(intent['paused'])
+        self.assertEqual(intent['traffic_speed_limit'], .225)
+        interlock.update(speed_limit=.351)
+        self.assertTrue(remote._intent()['paused'])
+
     def test_runtime_limits_only_existing_commands_and_disabled_ignores_stale_traffic_fields(self):
         runtime = self.runtime()
         runtime.lease.update(paused=False, traffic_enabled=True, traffic_speed_limit=.1)

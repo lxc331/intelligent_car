@@ -244,7 +244,8 @@ class GripperFeature(Feature):
                                         presets=tuple(float(v) for v in level_values.values()),
                                         on_apply=self.speed_changed)
         self.speed_picker.pack(side="left", padx=(0, 10))
-        self.custom_speed = float(initial) if "speed" in self.base_cfg else None
+        # 遥控可保存更高的 base.speed；夹取点动和序列只使用本页显示的限速。
+        self.custom_speed = self.speed_picker.value() if "speed" in self.base_cfg else None
 
         self.hold_btns = []
         for text, vx, wz in (("↑ 前进", 1, 0), ("↓ 后退", -1, 0),

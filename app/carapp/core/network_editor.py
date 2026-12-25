@@ -9,12 +9,14 @@ an edited project still passes ``load_project``.
 import math
 from collections import deque
 
+from carapp.core.network_move import build_move
 from carapp.core.road_network import RoadNetwork, RoadNode
 from carapp.core.sandbox_project import save_network
 
 FOOTPRINT = (.20, .10, .09)  # (front, rear, half) — 0.30 x 0.18 m carriage
 BLOCKED = 100  # keep-out grid: 0 free, 100 obstacle, 255 unknown
 MIN_NODE_CLEARANCE = 0.0
+MIN_NODE_SPACING = .08
 LONGEST_EDGE = 2.0
 CURVE_STEP = .18
 CURVE_BEND = .28
@@ -85,18 +87,29 @@ class NetworkEditor:
         self.clearance = _Clearance(self.grid)
         self.footprint = tuple(footprint or project.metadata.get("footprint") or FOOTPRINT)
         self.nodes = {node.id: (float(node.x), float(node.y)) for node in project.network}
+        self._original_nodes = {node.id: node for node in project.network}
+        self._moves = deque(maxlen=100)
         self.traffic_lights = {node.id for node in project.network if node.traffic_light}
+        self.pickup_points = {node.id for node in project.network
+                              if getattr(node, "pickup_point", False)}
+        self.dropoff_points = {node.id for node in project.network
+                               if getattr(node, "dropoff_point", False)}
         self.directed_edges = {(source, target)
                                for source, target, _metres in project.network.edges()}
         self.edges = {_edge_key(source, target)
                       for source, target in self.directed_edges}
         self.curves = {}
+        self.turns = {}
         for source in project.network:
             for target, cx, cy in source.curves:
                 self.curves[(source.id, target)] = (cx, cy)
+            for target, direction in getattr(source, "turns", ()):
+                self.turns[(source.id, target)] = direction
         self.next_id = max(self.nodes) + 1 if self.nodes else 0
-        self.widths = {_edge_key(int(key.split(":")[0]), int(key.split(":")[1])): float(width)
-                       for key, width in (project.metadata.get("edge_widths") or {}).items()}
+        # Opposite directions can have different curves and corridor widths.
+        stored = project.metadata.get("edge_widths") or {}
+        self.widths = {(a, b): float(stored.get(f"{a}:{b}", stored.get(f"{b}:{a}", 0.)))
+                       for a, b in self.directed_edges}
 
     # -- lookup -----------------------------------------------------------------
     def node_near(self, x, y, tolerance=.12):
@@ -130,10 +143,15 @@ class NetworkEditor:
         the window can reload the project to get the old graph back.
         """
         self.nodes.clear()
+        self._original_nodes.clear()
+        self._moves.clear()
         self.traffic_lights.clear()
+        self.pickup_points.clear()
+        self.dropoff_points.clear()
         self.edges.clear()
         self.directed_edges.clear()
         self.curves.clear()
+        self.turns.clear()
         self.widths.clear()
         self.next_id = 0
         return "网络已清空；从现在开始放节点连线。"
@@ -142,22 +160,30 @@ class NetworkEditor:
         clear = self.clearance.at(x, y)
         if clear < MIN_NODE_CLEARANCE:
             return None, "这里位于未知区域或地图外，不能新增节点。"
-        if self.node_near(x, y, .08) is not None:
+        if self.node_near(x, y, MIN_NODE_SPACING) is not None:
             return None, "附近 8 cm 已有节点，直接点它即可。"
         node_id = self.next_id
         self.next_id += 1
         self.nodes[node_id] = (float(x), float(y))
+        self._moves.clear()
         return node_id, ""
 
     def remove_node(self, node_id):
         if node_id not in self.nodes:
             return "没有这个节点"
         self.nodes.pop(node_id)
+        self._moves.clear()
+        self._original_nodes.pop(node_id, None)
+        self.widths = {edge: width for edge, width in self.widths.items() if node_id not in edge}
         self.traffic_lights.discard(node_id)
+        self.pickup_points.discard(node_id)
+        self.dropoff_points.discard(node_id)
         self.edges = {edge for edge in self.edges if node_id not in edge}
         self.directed_edges = {edge for edge in self.directed_edges if node_id not in edge}
         self.curves = {edge: control for edge, control in self.curves.items()
                        if node_id not in edge}
+        self.turns = {edge: direction for edge, direction in self.turns.items()
+                      if node_id not in edge}
         return ""
 
     def traffic_light(self, node_id):
@@ -179,6 +205,46 @@ class NetworkEditor:
         self.set_traffic_light(node_id, enabled)
         return enabled, ""
 
+    def pickup_point(self, node_id):
+        return node_id in self.pickup_points
+
+    def set_pickup_point(self, node_id, enabled):
+        if node_id not in self.nodes:
+            return "没有这个节点"
+        if enabled:
+            # 路网上只保留一个取货点；重新设置时移动标记。
+            self.pickup_points = {node_id}
+        else:
+            self.pickup_points.discard(node_id)
+        return ""
+
+    def toggle_pickup_point(self, node_id):
+        if node_id not in self.nodes:
+            return None, "没有这个节点"
+        enabled = node_id not in self.pickup_points
+        self.set_pickup_point(node_id, enabled)
+        return enabled, ""
+
+    def dropoff_point(self, node_id):
+        return node_id in self.dropoff_points
+
+    def set_dropoff_point(self, node_id, enabled):
+        if node_id not in self.nodes:
+            return "没有这个节点"
+        if enabled:
+            # 路网上只保留一个放货点；重新设置时移动标记。
+            self.dropoff_points = {node_id}
+        else:
+            self.dropoff_points.discard(node_id)
+        return ""
+
+    def toggle_dropoff_point(self, node_id):
+        if node_id not in self.nodes:
+            return None, "没有这个节点"
+        enabled = node_id not in self.dropoff_points
+        self.set_dropoff_point(node_id, enabled)
+        return enabled, ""
+
     def remove_edge(self, left, right):
         key = _edge_key(left, right)
         if key not in self.edges:
@@ -188,7 +254,11 @@ class NetworkEditor:
         self.directed_edges.discard((right, left))
         self.curves.pop((left, right), None)
         self.curves.pop((right, left), None)
-        self.widths.pop(key, None)
+        self.turns.pop((left, right), None)
+        self.turns.pop((right, left), None)
+        self.widths.pop((left, right), None)
+        self.widths.pop((right, left), None)
+        self._moves.clear()
         return ""
 
     def connect(self, left, right):
@@ -218,7 +288,8 @@ class NetworkEditor:
             width = 2 * clear if width is None else min(width, 2 * clear)
         self.edges.add(key)
         self.directed_edges.add((left, right))
-        self.widths[key] = width
+        self.widths[(left, right)] = width
+        self._moves.clear()
         return True, "已连单向边 %d→%d，最窄 %.2f m。" % (left, right, width)
 
     def connect_curve(self, left, right, bend=1):
@@ -255,29 +326,67 @@ class NetworkEditor:
         self.edges.add(key)
         self.directed_edges.add((left, right))
         self.curves[(left, right)] = (cx, cy)
-        self.widths[key] = width
+        self.widths[(left, right)] = width
+        self._moves.clear()
         direction = "左弯" if bend > 0 else "右弯"
         return True, "已添加%s单向曲线 %d→%d，最窄 %.2f m。" % (
             direction, left, right, width)
+
+    def preview_move(self, node_id, x, y):
+        return build_move(self.network(), node_id, (x, y), self.clearance,
+                          MIN_NODE_SPACING, LONGEST_EDGE)
+
+    def move_node(self, node_id, x, y):
+        """Validate all incident edges, then commit the move as one undoable edit."""
+        move = self.preview_move(node_id, x, y)
+        if move.error:
+            return move.error
+        if math.dist(self.nodes[node_id], (x, y)) < 1e-9:
+            return ""
+        self._moves.append((node_id, self.nodes[node_id],
+                            {edge: self.curves[edge] for edge in move.controls},
+                            {edge: self.widths[edge] for edge in move.widths}))
+        self.nodes[node_id] = (x, y)
+        self.curves.update(move.controls)
+        self.widths.update(move.widths)
+        return ""
+
+    def undo_move(self):
+        if not self._moves:
+            return None
+        node_id, position, controls, widths = self._moves.pop()
+        self.nodes[node_id] = position
+        self.curves.update(controls)
+        self.widths.update(widths)
+        return node_id
 
     # -- output -----------------------------------------------------------------
     def network(self):
         links = {node_id: set() for node_id in self.nodes}
         for left, right in self.directed_edges:
             links[left].add(right)
-        return RoadNetwork([RoadNode(node_id, x, y, to=tuple(sorted(links[node_id])),
-                                     name="路口%d" % node_id,
-                                     traffic_light=node_id in self.traffic_lights,
-                                     curves=tuple(
-                                         (target,) + self.curves[(node_id, target)]
-                                         for target in sorted(links[node_id])
-                                         if (node_id, target) in self.curves))
-                            for node_id, (x, y) in sorted(self.nodes.items())])
+        nodes = []
+        for node_id, (x, y) in self.nodes.items():
+            original = self._original_nodes.get(node_id)
+            targets = links[node_id]
+            ordered = tuple(t for t in original.to if t in targets) if original else ()
+            ordered += tuple(sorted(targets.difference(ordered)))
+            nodes.append(RoadNode(
+                node_id, x, y, to=ordered, yaw=original.yaw if original else None,
+                name=original.name if original else "路口%d" % node_id,
+                traffic_light=node_id in self.traffic_lights,
+                curves=tuple((t,) + self.curves[node_id, t] for t in sorted(targets)
+                             if (node_id, t) in self.curves),
+                turns=tuple((t, self.turns[node_id, t]) for t in ordered
+                            if (node_id, t) in self.turns),
+                pickup_point=node_id in self.pickup_points,
+                dropoff_point=node_id in self.dropoff_points))
+        return RoadNetwork(nodes)
 
     def edge_widths(self):
         widths = {}
         for left, right in self.directed_edges:
-            value = round(max(0., self.widths.get(_edge_key(left, right), 0.)), 3)
+            value = round(max(0., self.widths.get((left, right), 0.)), 3)
             widths["%d:%d" % (left, right)] = value
         return widths
 
@@ -285,4 +394,5 @@ class NetworkEditor:
         if not self.edges:
             raise ValueError("还没有连线；先放两个节点再点它们连线。")
         self.project = save_network(self.project.path, self.network(), self.edge_widths(), self.footprint)
+        self._moves.clear()
         return self.project

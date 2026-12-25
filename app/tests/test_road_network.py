@@ -87,6 +87,31 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(again.node(4).traffic_light)
         self.assertFalse(again.node(5).traffic_light)
 
+    def test_pickup_and_dropoff_points_load_and_round_trip(self):
+        network = load_road_network(self.write(
+            "waypoints:\n"
+            "- id: 4\n"
+            "  pose: [1, 2]\n"
+            "  pickup_point: true\n"
+            "- id: 5\n"
+            "  pose: [2, 2]\n"
+            "  dropoff_point: true\n"))
+        self.assertTrue(network.node(4).pickup_point)
+        self.assertFalse(network.node(4).dropoff_point)
+        self.assertTrue(network.node(5).dropoff_point)
+        again = parse_road_network(network.text())
+        self.assertTrue(again.node(4).pickup_point)
+        self.assertTrue(again.node(5).dropoff_point)
+        self.assertNotIn("pickup_point", network.text().split("- id: 5", 1)[1])
+
+    def test_multiple_pickup_or_dropoff_points_are_rejected(self):
+        for field in ("pickup_point", "dropoff_point"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "最多只能设置一个"):
+                parse_road_network(
+                    "waypoints:\n"
+                    "- id: 1\n  pose: [0, 0]\n  %s: true\n"
+                    "- id: 2\n  pose: [1, 0]\n  %s: true\n" % (field, field))
+
     def test_curve_control_points_load_and_round_trip(self):
         network = load_road_network(self.write(
             "waypoints:\n"
@@ -103,6 +128,30 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(network.curve(4, 5), (2., 3.))
         again = parse_road_network(network.text())
         self.assertEqual(again.curve(4, 5), (2., 3.))
+
+    def test_turns_are_optional_directed_and_independent_of_curve_geometry(self):
+        original = ("waypoints:\n"
+                    "- id: 0\n  pose: [0, 0]\n  to: [1, 2]\n  curve_to: {1: [1, 0]}\n"
+                    "- id: 1\n  pose: [1, 1]\n  to: [0]\n"
+                    "- id: 2\n  pose: [0, 1]\n")
+        plain = parse_road_network(original)
+        self.assertNotIn("turn_to", plain.text())
+        marked = parse_road_network(original.replace(
+            "- id: 1", "  turn_to: {1: left, 2: right}\n- id: 1"))
+        again = parse_road_network(marked.text())
+        self.assertEqual(again.turn(0, 1), "left")
+        self.assertEqual(again.turn(0, 2), "right")
+        self.assertIsNone(again.turn(1, 0))
+        self.assertIsNone(again.curve(0, 2))
+        self.assertEqual(again.dense_path((0, 1, 0, 2)), plain.dense_path((0, 1, 0, 2)))
+
+    def test_invalid_turns_are_rejected(self):
+        template = ("waypoints:\n- id: 0\n  pose: [0, 0]\n  to: [1]\n  turn_to: %s\n"
+                    "- id: 1\n  pose: [1, 0]\n- id: 2\n  pose: [1, 1]\n")
+        for value in ("[left]", "{1: straight}", "{1: true}", "{2: right}",
+                      "{'1': left}", "{true: left}", "{1: left, 1: right}"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_road_network(template % value)
 
     def test_malformed_documents_are_rejected(self):
         cases = {
@@ -193,6 +242,22 @@ class ActiveSandboxDirectionTests(unittest.TestCase):
             self.assertNotIn(reverse, edges)
         self.assertEqual(self.network.node(1).to, (123,))
         self.assertEqual(self.network.node(297).to, (170,))
+
+    def test_turn_labels_match_travel_direction_and_five_manual_segments(self):
+        expected = {(155, 220): "right", (296, 292): "right", (162, 167): "right",
+                    (185, 186): "right", (255, 260): "left"}
+        for a, b in expected:
+            self.assertIsNone(self.network.curve(a, b))
+        for start in self.network:
+            for target, cx, cy in start.curves:
+                end = self.network.node(target)
+                cross = (cx - start.x) * (end.y - cy) - (cy - start.y) * (end.x - cx)
+                self.assertNotEqual(cross, 0.)
+                expected[start.id, target] = "left" if cross > 0 else "right"
+        actual = {(n.id, b): direction for n in self.network for b, direction in n.turns}
+        self.assertEqual(actual, expected)
+        self.assertEqual(list(actual.values()).count("left"), 18)
+        self.assertEqual(list(actual.values()).count("right"), 13)
 
 
 class PlanTests(unittest.TestCase):

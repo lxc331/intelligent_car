@@ -164,6 +164,17 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(msg["linear"]["x"], .1)
         self.assertEqual(msg["angular"]["z"], .2)
 
+    def test_fast_manual_commands_and_limit(self):
+        h = Harness()
+        h.go_online()
+        for speed in (.20, .25, .35):
+            self.assertTrue(h.session.publish_twist(speed))
+            self.assertEqual(h.bridge.published[-1][1]['linear']['x'], speed)
+        self.assertFalse(h.session.publish_twist(.351))
+        self.assertFalse(h.session.publish_twist(0., -.351))
+        self.assertFalse(h.session.publish_twist(.25, .25))
+        self.assertEqual(len(h.bridge.published), 3)
+
     def test_over_limit_and_invalid_are_rejected(self):
         h = Harness()
         h.go_online()

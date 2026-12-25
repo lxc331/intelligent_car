@@ -302,7 +302,8 @@ class CameraStream(threading.Thread):
         except queue.Empty:
             pass
         try:
-            self.frame_q.put_nowait((time.time(), payload))
+            # 与实时回调共用接收时刻，避免联合避障用不同的时钟判断画面是否过期。
+            self.frame_q.put_nowait((self.last_frame_at, payload))
         except queue.Full:
             pass
 

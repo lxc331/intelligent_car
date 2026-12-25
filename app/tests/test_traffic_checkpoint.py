@@ -32,7 +32,7 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(settings.enabled)
         self.assertAlmostEqual(settings.approach_distance, .20)
         self.assertAlmostEqual(settings.stop_distance, .10)
-        self.assertAlmostEqual(settings.red_speed, .05)
+        self.assertAlmostEqual(settings.red_speed, .08)
         self.assertFalse(hasattr(settings, "camera_pitch"))
         self.assertFalse(hasattr(settings, "restore_pitch"))
 
@@ -68,14 +68,14 @@ class PolicyTests(unittest.TestCase):
 
         boundary = self.policy.update((.20, 0., 0.), signal("red"), 10.31)
         self.assertTrue(boundary["observing"])
-        self.assertAlmostEqual(boundary["speed_limit"], .05)
+        self.assertAlmostEqual(boundary["speed_limit"], .08)
 
     def test_red_inside_approach_distance_only_limits_speed(self):
         self.policy.update((.15, 0., 0.), signal("green"), 10.)
         state = self.policy.update((.15, 0., 0.), signal("red"), 10.31)
         self.assertTrue(state["observing"])
         self.assertFalse(state["blocked"])
-        self.assertAlmostEqual(state["speed_limit"], .05)
+        self.assertAlmostEqual(state["speed_limit"], .08)
         self.assertIn("低速接近", state["reason"])
 
     def test_approach_slows_while_waiting_for_the_first_valid_signal(self):
@@ -84,14 +84,14 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(state["observing"])
         self.assertFalse(state["blocked"])
         self.assertFalse(state["signal_ready"])
-        self.assertAlmostEqual(state["speed_limit"], .05)
+        self.assertAlmostEqual(state["speed_limit"], .08)
         self.assertIn("正在监听", state["reason"])
 
     def test_green_still_approaches_slowly_then_restores_speed_after_checkpoint(self):
         self.policy.update((.15, 0., 0.), signal("green"), 10.)
         approach = self.policy.update((.12, 0., 0.), signal("green"), 10.31)
         self.assertFalse(approach["blocked"])
-        self.assertAlmostEqual(approach["speed_limit"], .05)
+        self.assertAlmostEqual(approach["speed_limit"], .08)
         self.assertIn("绿灯", approach["reason"])
 
         passed = self.policy.update((.05, 0., 0.), signal("green"), 10.62)
@@ -185,7 +185,7 @@ class PolicyTests(unittest.TestCase):
         state = self.policy.update((1.85, 0., 0.), signal("red"), 11.31)
         self.assertEqual(state["checkpoint_node"], 43)
         self.assertFalse(state["blocked"])
-        self.assertAlmostEqual(state["speed_limit"], .05)
+        self.assertAlmostEqual(state["speed_limit"], .08)
 
 
 class MotionInterlockTests(unittest.TestCase):

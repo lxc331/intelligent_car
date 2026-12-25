@@ -8,6 +8,8 @@ import threading
 import time
 from collections import deque
 
+from carapp.core.navigation_path import world_to_grid
+
 
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -53,15 +55,6 @@ def inverse_pose(pose):
     return -c * x - s * y, s * x - c * y, -yaw
 
 
-def world_to_grid(grid, x, y):
-    """Map-frame metres to continuous cell coordinates (origin can be rotated)."""
-    ox, oy, yaw = grid["origin"]
-    dx, dy = x - ox, y - oy
-    c, s = math.cos(yaw), math.sin(yaw)
-    resolution = grid["resolution"]
-    return (c * dx + s * dy) / resolution, (-s * dx + c * dy) / resolution
-
-
 def _display_pixels(data, width, height):
     """Worker-side palette indices, top row first: unknown=0/free=1/wall=2.
 
@@ -84,7 +77,7 @@ class MapModel:
     MAX_TF = 512
     POSE_TIMEOUT = 2.0
     # 两帧之间超过这个距离只可能是重新标定/AMCL 重收敛，不是真的开过去：
-    # 车最高 0.15 m/s，正常帧间隔下位移只有几毫米。
+    # 正常帧间隔下，即使最高巡航档的位移也远小于这个阈值。
     MAX_TRAJECTORY_JUMP = .6
 
     def __init__(self):

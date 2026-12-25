@@ -79,6 +79,7 @@ class NavigationFeatureTests(unittest.TestCase):
             as_upload=lambda: dict(yaml_text="image: map.pgm", image_bytes=b"P5"))
         self.feature.bundle = self.bundle
         self.feature.model.accept_map(grid, time.monotonic())
+        self.bundle.grid = self.feature.model.snapshot()['grid']
         self.feature.goal = (.5, .5, 0.)
         self.feature.monitor.snapshot = Mock(return_value=dict(error="", received_at=time.monotonic()))
 
@@ -482,7 +483,7 @@ class NavigationFeatureTests(unittest.TestCase):
 
     def test_start_validates_speed_before_remote_start(self):
         self.session.state["running"] = False
-        for value in ("nan", "inf", "0.01", "0.16", "bad"):
+        for value in ("nan", "inf", "0.01", "0.351", "bad"):
             self.feature.speed.set(value)
             self.feature.start()
         self.assertFalse(any(call[0][0] == "start" for call in self.session.calls))
@@ -496,6 +497,27 @@ class NavigationFeatureTests(unittest.TestCase):
         start = next(call for call in self.session.calls if call[0][0] == "start")
         avoid = start[1]["avoid"]
         self.assertFalse(avoid["enabled"])
+
+    def test_fast_preset_buttons_start_and_update_the_same_session(self):
+        buttons = {b['text']: b for b in self.feature.speed_picker.winfo_children()
+                   if isinstance(b, tk.Button)}
+        self.assertEqual(list(buttons), ['0.03', '0.06', '0.10', '0.15', '0.20', '0.25', '0.35'])
+        self.session.state["running"] = False
+        self.session.remote = Mock()
+        with patch("carapp.features.navigation.save_preferences"), \
+                patch.object(self.feature, "_start_record"):
+            buttons["0.35"].invoke()
+            self.assertTrue(self.feature.start())
+            self.assertEqual(self.session.calls[-1][1]["speed"], .35)
+            self.session.state["running"] = True
+            for speed in (.20, .25, .35, .10):
+                buttons[f"{speed:.2f}"].invoke()
+                self.root.after_cancel(self.feature._speed_job)
+                self.feature._apply_speed_change()
+                self.session.remote.set_speed.assert_called_with(speed)
+                self.assertEqual(self.app.cfg["navigation"]["speed"], speed)
+                self.assertEqual(self.feature._task().cruise_speed, speed)
+            self.assertFalse(self.session.cancels)
 
     def test_paused_for_an_obstacle_keeps_the_session_and_names_the_reason(self):
         self.feature._handle_event(dict(operation="status", error=None, result=dict(
@@ -703,6 +725,70 @@ class NavigationPerVehicleTests(unittest.TestCase):
         self.assertEqual(self.feature.goal, a.goal)
         self.assertIs(self.feature.map_panel.model, a.model)
 
+    def test_pending_speed_change_cannot_retarget_another_vehicle(self):
+        a, session_a = self.attach(ID_A)
+        b, session_b = self.attach(ID_B)
+        session_a.remote = Mock()
+        session_b.remote = Mock()
+        a.cruise_speed, b.cruise_speed = .25, .10
+        self.feature.speed_picker.set_value(.35)
+        self.assertTrue(self.feature._speed_job)
+        self.switch(ID_B)
+        self.assertIsNone(self.feature._speed_job)
+        self.assertEqual(self.feature.speed_picker.value(), .10)
+        self.feature._apply_speed_change(a)
+        self.switch(ID_A)
+        self.assertEqual(self.feature.speed_picker.value(), .25)
+        session_a.remote.set_speed.assert_not_called()
+        session_b.remote.set_speed.assert_not_called()
+
+    def test_background_start_and_retry_keep_the_enabling_vehicles_speed(self):
+        a = self.feature._task(ID_A)
+        self.feature.speed_picker.set_value(.20)
+        self.feature.btn_enable.invoke()
+        with patch.object(self.feature, "_auto_step_for_task"):
+            self.switch(ID_B)
+        self.feature.speed_picker.set_value(.35)
+        a.session = Session()
+        a.session.state.update(running=False)
+        a.bundle = types.SimpleNamespace(as_upload=lambda: {})
+        a._auto["stage"] = "wait_connect"
+        with patch("carapp.features.navigation.save_preferences") as save, \
+                patch.object(self.feature, "_start_record"):
+            self.feature._auto_start_step()
+            a._auto.update(start_at=0., retry_at={})
+            self.feature._auto_start_step()
+            save.assert_not_called()
+        self.assertEqual([kwargs["speed"] for args, kwargs in a.session.calls
+                          if args[0] == "start"], [.20, .20])
+        self.assertEqual(a.cruise_speed, .20)
+        self.assertEqual(self.feature.speed_picker.value(), .35)
+
+    def test_lower_speed_during_upload_is_delivered_when_service_becomes_ready(self):
+        a = self.feature._task(ID_A)
+        self.feature.speed_picker.set_value(.35)
+        self.feature.btn_enable.invoke()
+        a.session = Session()
+        a.session.remote = Mock()
+        a.session.state.update(running=False)
+        a.bundle = types.SimpleNamespace(as_upload=lambda: {})
+        a._auto["stage"] = "wait_connect"
+        with patch("carapp.features.navigation.save_preferences"), \
+                patch.object(self.feature, "_start_record"):
+            self.feature._auto_start_step()
+            self.assertEqual(a.cruise_speed, .35)
+            self.feature.speed_picker.set_value(.20)
+            self.root.after_cancel(self.feature._speed_job)
+            self.feature._apply_speed_change(a)
+            a.session.remote.set_speed.assert_not_called()
+            self.switch(ID_B)
+            self.feature.speed_picker.set_value(.25)
+            a.session.state.update(running=True)
+            self.feature._auto_start_step()
+        a.session.remote.set_speed.assert_called_once_with(.20)
+        self.assertEqual(a.cruise_speed, .20)
+        self.assertEqual(self.feature.speed_picker.value(), .25)
+
     def test_stopping_one_vehicle_leaves_the_other_navigating(self):
         a, session_a = self.attach(ID_A)
         b, session_b = self.attach(ID_B)
@@ -906,6 +992,19 @@ class NavigationStartupTests(unittest.TestCase):
                          '保存配置后应立刻重新执行自动链路，无需再点「载入」')
         self.assertEqual(self.feature.ctx.cfg["navigation"]["startup"]["project_path"],
                          "savedMap/sandbox_nav_ready_20261101/sandbox.json")
+
+    def test_save_uses_portable_paths_only_for_bundled_maps(self):
+        from carapp.config import APP_DIR
+        project = Path(APP_DIR) / "savedMap" / "sandbox_track_20261102" / "sandbox.json"
+        external_map = Path(APP_DIR).parent / "other" / "map.yaml"
+        self.feature.project_path.set(str(project))
+        self.feature.map_path.set(str(external_map))
+        with patch("carapp.features.navigation.save_preferences"), \
+                patch.object(self.feature, "_restart_auto_start"):
+            saved = self.feature._save_startup_config(silent=True)
+        self.assertEqual(saved["project_path"], "savedMap/sandbox_track_20261102/sandbox.json")
+        self.assertEqual(Path(self.feature._resolve_path(saved["project_path"])), project)
+        self.assertEqual(saved["map_path"], str(external_map))
 
     def test_saving_keeps_both_paths_and_reports_the_load_order(self):
         """两项都能配、都能生效：先地图后工程，不再清空或拒绝。"""
@@ -1581,6 +1680,7 @@ class NavigationDrawnRouteTests(unittest.TestCase):
                             orientation=dict(x=0., y=0., z=0., w=1.))))
         self.feature.bundle = types.SimpleNamespace(
             source_path=Path("offline.yaml"), grid_message=grid, width=4, height=4,
+            grid=dict(width=4, height=4, resolution=.5, origin=(0., 0., 0.), data=grid['data']),
             resolution=.5, origin=(0., 0., 0.),
             as_upload=lambda: dict(yaml_text="image: map.pgm", image_bytes=b"P5"))
         self.session = Session()

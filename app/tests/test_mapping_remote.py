@@ -123,7 +123,8 @@ class MappingSaveTests(unittest.TestCase):
     def test_container_save_publishes_complete_portable_map_with_manifest(self):
         result = self.remote.save_map('/home/ubuntu/maps', '沙盘', self.root)
         destination = Path(result['local_dir'])
-        self.assertEqual(destination.parent, self.root)
+        # Windows may return an 8.3 alias for TEMP while save_map resolves it.
+        self.assertTrue(destination.parent.samefile(self.root))
         self.assertTrue((destination / 'map.pgm').exists())
         self.assertTrue((destination / 'map.yaml').exists())
         manifest = (destination / 'manifest.json').read_text(encoding='utf-8')

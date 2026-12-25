@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 
+from carapp.core.drive_speed import MAX_DRIVE_SPEED, navigation_speed
 from carapp.core.mapping_remote import MappingRemote, MappingRemoteError
 from carapp.core.navigation_remote_scripts import HEARTBEAT_SCRIPT, REMOTE_SCRIPT
 from carapp.core.navigation_config import LAUNCH_SOURCE
@@ -165,9 +166,15 @@ class NavigationRemote(MappingRemote):
                     limit = interlock.get('speed_limit') if enabled else None
                     if limit is not None:
                         limit = float(limit)
-                        if not math.isfinite(limit) or not 0. < limit <= .15:
+                        # This field also carries the approach ramp before a cone.
+                        if not math.isfinite(limit) or not 0. < limit <= MAX_DRIVE_SPEED:
                             raise ValueError('交通场景速度限制无效')
                     result.update(traffic_enabled=enabled, traffic_speed_limit=limit)
+                    # Vision is a short-lived permission, not a motion request.
+                    # The owner's scan decides both distance thresholds locally.
+                    cone = interlock.get('joint_cone')
+                    if cone and self._motion_allowed and self._clock_offset is not None:
+                        result['joint_cone'] = dict(cone, until=cone['until'] + self._clock_offset)
                 except Exception:
                     # An enabled interlock must not fail open because its
                     # camera worker or state provider is temporarily unavailable.
@@ -260,23 +267,27 @@ class NavigationRemote(MappingRemote):
         self._heartbeat_thread.start()
 
     def start(self, map_bundle, speed=.06, avoid=None):
-        speed = float(speed)
-        if not math.isfinite(speed) or not .02 <= speed <= .15:
-            raise ValueError('导航速度应在 0.02–0.15 m/s')
+        speed = navigation_speed(speed)
         avoid = avoid_values(avoid)
         files = validate_bundle(map_bundle)
         folder = Path(__file__).parent
         files['runtime.py'] = (folder/'navigation_runtime.py').read_bytes()
+        files['drive_speed.py'] = (folder/'drive_speed.py').read_bytes()
+        files['route_speed.py'] = (folder/'route_speed.py').read_bytes()
         files['road_runtime.py'] = (folder/'sandbox_runtime.py').read_bytes()
         files['joint_avoidance.py'] = (folder/'joint_avoidance.py').read_bytes()
+        files['joint_curve.py'] = (folder/'joint_curve.py').read_bytes()
+        files['joint_runtime.py'] = (folder/'joint_runtime.py').read_bytes()
+        files['path_rules.py'] = (folder/'navigation_path.py').read_bytes()
         files['config_builder.py'] = (folder/'navigation_config.py').read_bytes()
         files['navigation.launch.py'] = LAUNCH_SOURCE.encode('utf8')
         if 'project_id' in map_bundle:
             files['keepout.yaml']=map_bundle['keepout_yaml'].encode('utf8')
             files['keepout.pgm']=map_bundle['keepout_bytes']
             files['project.json']=json.dumps({'id':map_bundle['project_id']}).encode()
-            for source,target in [('sandbox_navconfig.py','road_config.py'),('navigation_path.py','path_rules.py')]:
-                files[target]=(folder/source).read_bytes()
+            files['road_config.py'] = (folder/'sandbox_navconfig.py').read_bytes()
+            files['road_steering.py'] = (folder/'road_steering.py').read_bytes()
+            files['road_tracking.py'] = (folder/'road_tracking.py').read_bytes()
         with self._lock:
             if self._lease_exists:
                 raise NavigationRemoteError('导航服务已启动，请先结束再重新载入地图')
@@ -325,9 +336,7 @@ class NavigationRemote(MappingRemote):
 
     def set_speed(self, speed):
         """Update the live cruise cap without replacing the Nav2 goal."""
-        speed = float(speed)
-        if not math.isfinite(speed) or not .02 <= speed <= .15:
-            raise ValueError('导航速度应在 0.02–0.15 m/s')
+        speed = navigation_speed(speed)
         with self._intent_lock:
             self._navigation_speed = speed
         return True
@@ -376,12 +385,16 @@ class NavigationRemote(MappingRemote):
             return self._remote('plan',values=values,epoch=self.capture_intent(),
                                 request_timeout=25,timeout=30)
 
-    def follow_path(self, points, *, project_id, intent_epoch=None, pass_cost=253, verify_path=False):
+    def follow_path(self, points, *, project_id, intent_epoch=None, pass_cost=253,
+                    verify_path=False, turn_profile=None):
         from carapp.core.navigation_path import checked_path
+        from carapp.core.route_speed import checked_turn_profile
         points=checked_path(points)
         pass_cost=max(253,min(254,int(pass_cost)))
-        raw=json.dumps(dict(points=points,project_id=project_id,pass_cost=pass_cost,verify_path=bool(verify_path)),
-                       allow_nan=False).encode()
+        payload = dict(points=points, project_id=project_id, pass_cost=pass_cost, verify_path=bool(verify_path))
+        if turn_profile is not None:
+            payload['turn_profile'] = checked_turn_profile(turn_profile, points)
+        raw=json.dumps(payload, allow_nan=False).encode()
         with self._lock:
             ticket=self.capture_intent() if intent_epoch is None else intent_epoch
             name='route_'+uuid.uuid4().hex+'.json'
@@ -424,7 +437,7 @@ class NavigationRemote(MappingRemote):
                 self.request_cancel()
                 raise
 
-    def joint_avoid(self, *, speed=.06, angular_speed=.35):
+    def joint_avoid(self, *, speed=.10, angular_speed=.55, intent_epoch=None):
         """Ask the car runtime to take over the retained route and avoid once."""
         speed = float(speed)
         angular_speed = float(angular_speed)
@@ -436,15 +449,20 @@ class NavigationRemote(MappingRemote):
             if not self._lease_exists or self._clock_offset is None:
                 raise NavigationRemoteError("请先启动导航服务并确认定位")
             with self._intent_lock:
-                self._intent_epoch += 1
+                if not self._motion_allowed or (intent_epoch is not None and intent_epoch != self._intent_epoch):
+                    raise NavigationRemoteError('原路线已取消，不能重新授予避障运动许可')
                 epoch = self._intent_epoch
-                self._motion_allowed = True
             try:
                 self._remote("heartbeat", timeout=5, **self._intent())
-                return self._remote(
+                if self.capture_intent() != epoch:
+                    raise NavigationRemoteError('联合避障请求已取消')
+                result = self._remote(
                     "joint_avoid",
                     values=dict(speed=speed, angular_speed=angular_speed),
                     epoch=epoch, request_timeout=12, timeout=18)
+                if self.capture_intent() != epoch:
+                    raise NavigationRemoteError('联合避障请求已取消')
+                return result
             except Exception:
                 with self._intent_lock:
                     if self._intent_epoch == epoch:

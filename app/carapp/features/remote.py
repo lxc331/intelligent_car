@@ -1,6 +1,7 @@
 """Mouse/keyboard teleoperation with a shared live camera stream."""
 import tkinter as tk
 
+from carapp.core.drive_speed import MAX_DRIVE_SPEED, MIN_DRIVE_SPEED, drive_presets
 from carapp.core.teleop import CONTROL_KEYS, TeleopController
 from carapp.config import save_preferences
 from carapp.features.base import Feature
@@ -36,8 +37,6 @@ class RemoteFeature(Feature):
                            command=self.change_mode, bg=theme.PANEL, fg=theme.TEXT,
                            selectcolor=theme.BG, activebackground=theme.PANEL,
                            activeforeground=theme.ACCENT, font=theme.FONT).pack(side="left", padx=8)
-        tk.Label(mode, text="速度", bg=theme.PANEL, fg=theme.TEXT_DIM,
-                 font=theme.FONT_SMALL).pack(side="left", padx=(18, 4))
         base = self.ctx.cfg.get("base", {})
         level_values = base.get("speed_levels", {"慢": .06, "中": .1, "快": .15})
         levels = list(level_values)
@@ -45,9 +44,10 @@ class RemoteFeature(Feature):
         self.var_level = tk.StringVar(value=default if default in levels else levels[0])
         self.custom_speed = None
         initial = base.get("speed", level_values.get(self.var_level.get(), .06))
-        self.speed_picker = SpeedPicker(mode, label="速度（m/s）", low=.02, high=.15,
+        self.speed_picker = SpeedPicker(mode, label="速度（m/s）",
+                                        low=MIN_DRIVE_SPEED, high=MAX_DRIVE_SPEED,
                                         value=float(initial),
-                                        presets=tuple(float(v) for v in level_values.values()),
+                                        presets=drive_presets(level_values.values()),
                                         on_apply=self.speed_changed)
         self.speed_picker.pack(side="left", padx=(4, 0))
         self._button(mode, "■ 停止 / 退出键盘", self.stop_all, theme.ERR).pack(side="right", padx=8)

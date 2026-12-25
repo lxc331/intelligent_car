@@ -1,6 +1,6 @@
 {
   "car": {
-    "host": "192.168.167.136",
+    "host": "192.168.167.118",
     "http_port": 8080,
     "ws_port": 9090,
     "subnet_prefix": "192.168.150",
@@ -8,7 +8,7 @@
       "192.168.150",
       "192.168.149"
     ],
-    "profile_id": "HW-A0857935",
+    "profile_id": "HW-10CCA58E",
     "transport": "sta",
     "sta_ssid": "zte-lab"
   },
@@ -47,6 +47,9 @@
     "speed": 0.15
   },
   "camera": {
+    "show_mode": "active",
+    "width": 0,
+    "quality": 75,
     "default_topic": "/image_raw",
     "topics": [
       "/image_raw",
@@ -240,7 +243,7 @@
     "serialize": true
   },
   "navigation": {
-    "speed": 0.1,
+    "speed": 0.25,
     "sandbox_pass_cost": 254,
     "sandbox_footprint": {
       "front": 0.19,
@@ -248,13 +251,13 @@
       "half": 0.08
     },
     "sandbox_verify_path": false,
-    "route_style": "auto",
+    "route_style": "dots",
     "corner_radius": 0.05,
     "traffic_checkpoint": {
       "enabled": true,
       "approach_distance": 0.2,
       "stop_distance": 0.1,
-      "red_speed": 0.05,
+      "red_speed": 0.08,
       "settle_seconds": 0.3,
       "signal_timeout": 1.2
     },
@@ -272,19 +275,19 @@
       "enabled": true,
       "cone_frames": 3,
       "cone_hold": 1.5,
-      "radar_distance": 0.35,
-      "slow_distance": 0.48,
+      "radar_distance": 0.57,
+      "slow_distance": 0.9,
       "radar_confirm": 0.2,
       "cooldown": 3.0,
-      "linear_speed": 0.06,
-      "angular_speed": 0.35,
+      "linear_speed": 0.1,
+      "angular_speed": 0.55,
       "model": "models/vision/red_cone_yolov8n_320_int8_openvino_model",
       "confidence": 0.25,
       "imgsz": 320
     },
     "startup": {
       "enabled": false,
-      "project_path": "D:/林兴城的文件/读研/智慧交通工程中心/app/savedMap/sandbox_track_20261102/sandbox.json",
+      "project_path": "savedMap/sandbox_track_20261102/sandbox.json",
       "map_path": "",
       "username": "pi"
     },

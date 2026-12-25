@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.sandbox_project import load_project
@@ -125,6 +126,36 @@ class NetworkEditorTests(unittest.TestCase):
         self.assertEqual(error, "")
         self.assertFalse(self.editor.network().node(node_id).traffic_light)
 
+    def test_pickup_and_dropoff_each_allow_only_one_selected_node(self):
+        first, _ = self.editor.add_node(1.3, .5)
+        second, _ = self.editor.add_node(1.3, 1.5)
+        third, _ = self.editor.add_node(1.3, 2.5)
+
+        self.assertEqual(self.editor.toggle_pickup_point(first), (True, ""))
+        self.assertTrue(self.editor.network().node(first).pickup_point)
+        self.assertEqual(self.editor.toggle_pickup_point(second), (True, ""))
+        graph = self.editor.network()
+        self.assertFalse(graph.node(first).pickup_point)
+        self.assertTrue(graph.node(second).pickup_point)
+        self.assertEqual(self.editor.toggle_pickup_point(second), (False, ""))
+        self.assertFalse(self.editor.network().node(second).pickup_point)
+
+        self.assertEqual(self.editor.toggle_dropoff_point(second), (True, ""))
+        self.assertEqual(self.editor.toggle_dropoff_point(third), (True, ""))
+        graph = self.editor.network()
+        self.assertFalse(graph.node(second).dropoff_point)
+        self.assertTrue(graph.node(third).dropoff_point)
+
+    def test_removing_marked_node_clears_pickup_and_dropoff(self):
+        pickup, _ = self.editor.add_node(1.3, .5)
+        dropoff, _ = self.editor.add_node(1.3, 1.5)
+        self.editor.toggle_pickup_point(pickup)
+        self.editor.toggle_dropoff_point(dropoff)
+        self.editor.remove_node(pickup)
+        self.editor.remove_node(dropoff)
+        self.assertFalse(self.editor.pickup_points)
+        self.assertFalse(self.editor.dropoff_points)
+
     def test_curve_connection_keeps_only_the_two_endpoint_nodes(self):
         left, _ = self.editor.add_node(1.3, .5)
         right, _ = self.editor.add_node(1.3, 1.5)
@@ -203,6 +234,92 @@ class NetworkEditorTests(unittest.TestCase):
         self.assertEqual(self.editor.directed_edges, {(left, right)})
         self.assertNotIn((right, left), self.editor.directed_edges)
 
+    def test_move_follows_incoming_and_outgoing_curves_and_restores_metadata(self):
+        from carapp.core.road_network import RoadNetwork, RoadNode
+        project = project_with(self.grid)
+        project.network = RoadNetwork([
+            RoadNode(0, 1.2, .5, .7, (1, 2), "入口", True, ((1, 1.05, .8),),
+                     turns=((1, "right"), (2, "left"))),
+            RoadNode(1, 1.2, 1.5, to=(0,), curves=((0, 1.38, 1.2),), turns=((0, "right"),)),
+            RoadNode(2, 1.6, .5, to=(3,)),
+            RoadNode(3, 1.6, 1.5),
+        ])
+        project.metadata["edge_widths"] = {"0:1": .43, "1:0": .35, "0:2": .2, "2:3": .77}
+        editor = NetworkEditor(project)
+        before = editor.network()
+        widths = editor.edge_widths()
+        draft = editor.preview_move(0, 1.4, .7)
+        self.assertFalse(draft.error)
+        self.assertEqual(editor.network().text(), before.text())
+        self.assertEqual(editor.move_node(0, 1.4, .7), "")
+        after = editor.network()
+        self.assertEqual(after.text(), draft.network.text())
+        self.assertEqual(after.node(0).pose, (1.4, .7, .7))
+        self.assertEqual(after.node(0).name, "入口")
+        self.assertTrue(after.node(0).traffic_light)
+        self.assertEqual(after.turn(0, 1), "right")
+        self.assertEqual(after.turn(0, 2), "left")
+        self.assertEqual(after.turn(1, 0), "right")
+        self.assertEqual(after.node(2), before.node(2))
+        self.assertEqual(editor.edge_widths()["2:3"], .77)
+        self.assertEqual(editor.directed_edges, {(0, 1), (1, 0), (0, 2), (2, 3)})
+        self.assertIsNone(after.curve(0, 2))
+        self.assertNotEqual(after.length(0, 2), before.length(0, 2))
+        for a, b in ((0, 1), (1, 0)):
+            def relative(graph):
+                start = complex(*graph.node(a).pose[:2])
+                end = complex(*graph.node(b).pose[:2])
+                return (complex(*graph.curve(a, b)) - start) / (end - start)
+            self.assertAlmostEqual(relative(before), relative(after))
+            self.assertEqual(editor.widths[a, b], draft.widths[a, b])
+        self.assertEqual(editor.undo_move(), 0)
+        self.assertEqual(editor.network().text(), before.text())
+        self.assertEqual(editor.edge_widths(), widths)
+        self.assertIsNone(editor.undo_move())
+
+    def test_deleted_turns_do_not_reappear_on_reconnect_or_rebuild(self):
+        editor = self.editor
+        a, b, c = [editor.add_node(1.3, y)[0] for y in (.5, 1., 1.5)]
+        for start, end in ((a, b), (b, a), (b, c), (c, b)):
+            self.assertTrue(editor.connect(start, end)[0])
+            editor.turns[start, end] = "left"
+        self.assertEqual(editor.remove_edge(a, b), "")
+        self.assertTrue(editor.connect(a, b)[0])
+        self.assertIsNone(editor.network().turn(a, b))
+        self.assertEqual(editor.turns, {(b, c): "left", (c, b): "left"})
+        self.assertEqual(editor.remove_node(c), "")
+        self.assertFalse(editor.turns)
+        editor.turns[a, b] = "right"
+        editor.clear()
+        self.assertFalse(editor.turns)
+
+    def test_invalid_move_is_atomic_and_does_not_replace_previous_undo(self):
+        editor = self.editor
+        a, b, c = [editor.add_node(x, .5)[0] for x in (.3, 1.3, 1.6)]
+        editor.connect(a, b)
+        editor.connect_curve(b, c)
+        self.assertEqual(editor.move_node(b, 1.35, .5), "")
+        before = editor.network().text(), editor.edge_widths()
+        for x, y, reason in ((1.54, .5, "8 cm"), (2.5, .5, "2.0 m"),
+                             (-.1, .5, "地图外"), (float("nan"), .5, "无效")):
+            with self.subTest(x=x):
+                self.assertIn(reason, editor.move_node(b, x, y))
+                self.assertEqual((editor.network().text(), editor.edge_widths()), before)
+        self.grid["data"][15 * self.grid["width"] + 16] = -1
+        self.assertIn("0→1", editor.move_node(b, 1.3, 1.))
+        self.assertEqual((editor.network().text(), editor.edge_widths()), before)
+        self.assertEqual(editor.undo_move(), b)
+        self.assertEqual(editor.nodes[b], (1.3, .5))
+
+    def test_move_across_wall_updates_width_and_does_not_revive_deleted_edges(self):
+        a, b = [self.editor.add_node(1.3, y)[0] for y in (.5, 1.5)]
+        self.editor.connect(a, b)
+        self.assertEqual(self.editor.move_node(a, .7, .5), "")
+        self.assertEqual(self.editor.widths[a, b], 0.)
+        self.editor.remove_edge(a, b)
+        self.assertIsNone(self.editor.undo_move())
+        self.assertFalse(self.editor.widths)
+
 
 @unittest.skipUnless(FIXTURE.is_dir(), "缺少沙盘工程样例")
 class RoadEditorWindowTests(unittest.TestCase):
@@ -218,6 +335,59 @@ class RoadEditorWindowTests(unittest.TestCase):
 
     def tearDown(self):
         self.root.destroy()
+
+    def test_drag_preview_cancel_release_undo_and_delete_mode(self):
+        from carapp.road_editor import RoadEditorWindow
+        from carapp.ui import theme
+
+        window = RoadEditorWindow(self.root)
+        self.assertTrue(window.load(FIXTURE / "sandbox.json"))
+        panel = window.map_panel
+        panel.canvas.winfo_width = lambda: 800
+        panel.canvas.winfo_height = lambda: 600
+        panel.on_tick()
+        panel._zoom = 4.
+        editor = window.editor
+        first, second = sorted(editor.edges)[0]
+        origin = editor.nodes[first]
+        end = (origin[0] + .05, origin[1])
+
+        def event(point, offset=0.):
+            x, y = panel._point(*point, panel._geometry())
+            return SimpleNamespace(x=x + offset, y=y)
+
+        def drag_to(point):
+            panel._draw_start(event(origin, 2.))
+            panel._draw_move(event(point, 2.))
+            panel.on_tick()
+
+        before = editor.network().text()
+        drag_to(end)
+        self.assertEqual(editor.network().text(), before)
+        self.assertTrue(panel.canvas.find_withtag("nav_node_drag"))
+        self.assertFalse(panel.node_drag.preview.error)
+        self.assertAlmostEqual(panel.node_drag.preview.network.node(first).x, end[0])
+        panel.node_drag.cancel()
+        panel._draw_finish(event(end, 2.))
+        self.assertEqual(editor.network().text(), before)
+        drag_to(editor.nodes[second])
+        ring = panel.canvas.find_withtag("nav_node_drag")[0]
+        self.assertEqual(panel.canvas.itemcget(ring, "outline"), theme.ERR)
+        panel._draw_finish(event(editor.nodes[second], 2.))
+        self.assertIn("8 cm", window.info.cget("text"))
+        self.assertEqual(editor.network().text(), before)
+        drag_to(end)
+        panel._draw_finish(event(end, 2.))
+        self.assertEqual(window.selected, first)
+        self.assertAlmostEqual(editor.nodes[first][0], end[0])
+        self.assertAlmostEqual(editor.nodes[first][1], end[1])
+        panel.node_drag.undo()
+        self.assertEqual(editor.network().text(), before)
+        window.begin_delete_edge()
+        drag_to(end)
+        panel._draw_finish(event(end, 2.))
+        self.assertIsNone(window.edge_delete_first)
+        self.assertEqual(editor.network().text(), before)
 
     def test_window_loads_project_and_toggles_selection(self):
         from carapp.road_editor import RoadEditorWindow
@@ -286,6 +456,48 @@ class RoadEditorWindowTests(unittest.TestCase):
 
 @unittest.skipUnless(FIXTURE.is_dir(), "缺少沙盘工程样例")
 class SaveNetworkTests(unittest.TestCase):
+    def test_pickup_and_dropoff_points_are_saved_and_reloaded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / FIXTURE.name
+            shutil.copytree(FIXTURE, copy)
+            project = load_project(copy / "sandbox.json")
+            editor = NetworkEditor(project)
+            pickup, dropoff = sorted(editor.nodes)[:2]
+            self.assertEqual(editor.toggle_pickup_point(pickup), (True, ""))
+            self.assertEqual(editor.toggle_dropoff_point(dropoff), (True, ""))
+            saved = editor.save()
+            self.assertTrue(saved.network.node(pickup).pickup_point)
+            self.assertTrue(saved.network.node(dropoff).dropoff_point)
+            again = load_project(copy / "sandbox.json")
+            self.assertTrue(again.network.node(pickup).pickup_point)
+            self.assertTrue(again.network.node(dropoff).dropoff_point)
+            self.assertEqual(sum(node.pickup_point for node in again.network), 1)
+            self.assertEqual(sum(node.dropoff_point for node in again.network), 1)
+
+    def test_move_is_only_written_on_save_and_survives_reload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / FIXTURE.name
+            shutil.copytree(FIXTURE, copy)
+            project = load_project(copy / "sandbox.json")
+            editor = NetworkEditor(project)
+            first, second = sorted(editor.edges)[0]
+            edge = min(editor.directed_edges)
+            editor.turns[edge] = "right"
+            x, y = editor.nodes[first]
+            graph_file = copy / "road_network.yaml"
+            files = [graph_file, project.path]
+            before = [file.read_bytes() for file in files]
+            self.assertEqual(editor.move_node(first, x + .05, y), "")
+            self.assertEqual([file.read_bytes() for file in files], before)
+            expected = editor.network()
+            editor.save()
+            saved = load_project(project.path)
+            self.assertEqual(saved.network.text(), expected.text())
+            self.assertEqual(NetworkEditor(saved).network().turn(*edge), "right")
+            self.assertEqual(saved.metadata["edge_widths"], editor.edge_widths())
+            self.assertEqual(saved.network.node(second).pose, project.network.node(second).pose)
+            self.assertIsNone(editor.undo_move())
+
     def test_edited_graph_lands_in_the_project_and_still_loads(self):
         with tempfile.TemporaryDirectory() as folder:
             copy = Path(folder) / FIXTURE.name

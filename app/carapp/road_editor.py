@@ -21,9 +21,11 @@ from carapp.ui.navigation_map import NavigationMapPanel
 
 TICK_MS = 120
 HINT = ("左键点空处＝新增节点；点一个节点＝选中（黄圈），再点另一个＝按点击顺序连单向边，点自己＝取消。"
+        "按住节点拖动，松开确认；Esc 取消，Ctrl+Z 撤销移动，微调可先滚轮放大。"
         "需要反向边时，按相反顺序再点一次两个节点。"
         "连边方式可选直线、左弯或右弯；曲线只作为边的平滑形状，不新增节点。"
         "「清除两点连线」模式中点两个已有节点，会删除它们之间的直线或曲线。"
+        "选中已有节点后可设置取货点或放货点；两类点各只保留一个，重新设置会替换旧点。"
         "右键拖动平移，滚轮缩放。节点到障碍最短距离为 0 m、彼此 ≥8 cm、"
         "单段 ≤2.0 m；连线不得穿过未知区域或地图外。")
 
@@ -59,6 +61,8 @@ class RoadEditorWindow(tk.Toplevel):
         self._button(bar, "清空网络", self.clear_network, theme.WARN)
         self._button(bar, "保存路网", self.save, theme.OK)
         self._button(bar, "红绿灯检查点（设/取消）", self.toggle_traffic_light)
+        self._button(bar, "取货点（设/取消）", self.toggle_pickup_point)
+        self._button(bar, "放货点（设/取消）", self.toggle_dropoff_point)
         self._button(bar, "清除两点连线", self.begin_delete_edge)
         self._button(bar, "删除选中节点", self.delete_node)
         self._button(bar, "撤销上一条边", self.undo_edge)
@@ -67,6 +71,8 @@ class RoadEditorWindow(tk.Toplevel):
                              justify="left", wraplength=1100, font=theme.FONT_SMALL)
         self.info.pack(fill="x")
         self.map_panel = NavigationMapPanel(self, self.model, on_pose=self._click)
+        self.map_panel.enable_node_drag(
+            lambda: None if self.edge_delete_mode else self.editor, self._moved, self._status)
         self.map_panel.pack(fill="both", expand=True)
         self.map_panel.set_mode("network")
         self.after(TICK_MS, self._tick)
@@ -115,12 +121,18 @@ class RoadEditorWindow(tk.Toplevel):
         self.map_panel.set_plan([])
         self.map_panel.set_selection(None)
         self.path_label.config(text=str(project.path))
-        self._status("已载入 %s：%d 节点 / %d 边，红绿灯节点 %d 个。%s" % (
+        self._status("已载入 %s：%d 节点 / %d 边，红绿灯节点 %d 个，取货点 %s，放货点 %s。%s" % (
             project.path.parent.name, len(editor.nodes), len(editor.edges),
-            len(editor.traffic_lights), HINT))
+            len(editor.traffic_lights),
+            next(iter(editor.pickup_points), "未设置"),
+            next(iter(editor.dropoff_points), "未设置"), HINT))
         return True
 
     # -- editing -----------------------------------------------------------------
+    def _moved(self, node_id):
+        self.selected = node_id
+        self._refresh()
+
     def _refresh(self):
         self.map_panel.set_network(self.editor.network())
         self.map_panel.set_selection(self.selected)
@@ -251,6 +263,36 @@ class RoadEditorWindow(tk.Toplevel):
             return self._status(error, True)
         self._refresh()
         return self._status("节点 %d %s红绿灯检查点；改动还没保存。" % (
+            node, "已设为" if enabled else "已取消"))
+
+    def toggle_pickup_point(self):
+        if self.editor is None or self.selected is None:
+            return self._status("先点一个节点把它选中，再设置取货点。", True)
+        node = self.selected
+        was = set(self.editor.pickup_points)
+        enabled, error = self.editor.toggle_pickup_point(node)
+        if error:
+            return self._status(error, True)
+        self._refresh()
+        if enabled and was and node not in was:
+            return self._status("已将取货点改为节点 %d（原节点 %d 已取消）；改动还没保存。" %
+                                (node, next(iter(was))))
+        return self._status("节点 %d %s取货点；改动还没保存。" % (
+            node, "已设为" if enabled else "已取消"))
+
+    def toggle_dropoff_point(self):
+        if self.editor is None or self.selected is None:
+            return self._status("先点一个节点把它选中，再设置放货点。", True)
+        node = self.selected
+        was = set(self.editor.dropoff_points)
+        enabled, error = self.editor.toggle_dropoff_point(node)
+        if error:
+            return self._status(error, True)
+        self._refresh()
+        if enabled and was and node not in was:
+            return self._status("已将放货点改为节点 %d（原节点 %d 已取消）；改动还没保存。" %
+                                (node, next(iter(was))))
+        return self._status("节点 %d %s放货点；改动还没保存。" % (
             node, "已设为" if enabled else "已取消"))
 
     def undo_edge(self):

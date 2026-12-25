@@ -4,13 +4,15 @@ This module is also copied into the session's temporary directory on the car.
 It has no ROS or GUI imports and never edits the vendor's configuration.
 """
 import copy
-import math
+
+if __package__:
+    from .drive_speed import navigation_speed
+else:
+    from drive_speed import navigation_speed
 
 
 def navigation_parameters(vendor, controller, map_path, speed):
-    speed = float(speed)
-    if not math.isfinite(speed) or not .02 <= speed <= .15:
-        raise ValueError('导航速度应在 0.02–0.15 m/s')
+    speed = navigation_speed(speed)
     params = copy.deepcopy(vendor)
     for key, value in controller.items():
         params[key] = copy.deepcopy(value)
@@ -92,16 +94,20 @@ def generate_launch_description():
  config=root+'/nav2.yaml'
  raw='/carapp_nav_'+token+'/raw_cmd_vel'
  smooth='/carapp_nav_'+token+'/smoothed_cmd_vel'
+ road=os.path.isfile(root+'/keepout.yaml')
+ # Only a sandbox controller goes through the owner's predictive input.
+ # Recovery/ordinary Nav2 commands keep their original smoother input.
+ pursuit='/carapp_nav_'+token+'/pursuit_cmd_vel' if road else raw
  specs=[('nav2_map_server','map_server','map_server',[]),
         ('nav2_amcl','amcl','amcl',[]),
-        ('nav2_controller','controller_server','controller_server',[('cmd_vel',raw)]),
+        ('nav2_controller','controller_server','controller_server',[('cmd_vel',pursuit)]),
         ('nav2_planner','planner_server','planner_server',[]),
         ('nav2_smoother','smoother_server','smoother_server',[]),
         ('nav2_behaviors','behavior_server','behavior_server',[('cmd_vel',raw)]),
         ('nav2_bt_navigator','bt_navigator','bt_navigator',[]),
         ('nav2_velocity_smoother','velocity_smoother','velocity_smoother',
           [('cmd_vel',raw),('cmd_vel_smoothed',smooth)])]
- if os.path.isfile(root+'/keepout.yaml'):
+ if road:
   specs[0:0]=[('nav2_map_server','map_server','sandbox_mask_server',[]),
               ('nav2_map_server','costmap_filter_info_server','sandbox_filter_info_server',[])]
  nodes=[Node(package=package,executable=executable,name=name,

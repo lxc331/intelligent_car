@@ -7,6 +7,7 @@ from carapp.core.autonomous_planner import PLANNER_KEYS
 from carapp.core.route_chain import dotted_path_on_network
 from carapp.ui import theme
 from carapp.ui.mappanel import MapPanel
+from carapp.ui.network_drag import NetworkDrag
 
 
 class NavigationMapPanel(MapPanel):
@@ -31,6 +32,7 @@ class NavigationMapPanel(MapPanel):
         self.initial = None
         self.plan = ()
         self.network = None
+        self.node_drag = None
         self.route = ()
         self.selection = None
         self._start_id = None
@@ -45,6 +47,7 @@ class NavigationMapPanel(MapPanel):
         self._drawing = ()
         # 打点法：单链表的点列（由 NavigationFeature 维护），这里只负责显示。
         self.dots = ()
+        self._dots_final = False
         # 自主规划：三条候选线同时保留，selected 只控制线宽和颜色。
         self.auto_candidates = {}
         self.auto_selected = None
@@ -73,6 +76,8 @@ class NavigationMapPanel(MapPanel):
     def set_mode(self, mode):
         if mode not in ("draw", "dots", "auto", "goal", "start", "initial", "pan", "network"):
             raise ValueError("地图操作模式无效")
+        if self.node_drag:
+            self.node_drag.reset()
         self.mode = mode
         self._selection = None
         self._selection_error = ""
@@ -82,8 +87,13 @@ class NavigationMapPanel(MapPanel):
         """Highlight the road node the editor is currently holding."""
         self.selection = None if node_id is None else int(node_id)
 
+    def enable_node_drag(self, get_editor, changed, notice):
+        self.node_drag = NetworkDrag(self, get_editor, changed, notice)
+
     def set_model(self, model):
         """Switch a worker-prepared map even when its revision matches the old one."""
+        if self.node_drag:
+            self.node_drag.reset()
         self.model = model
         self._grid = self._source = self._photo = None
         self._source_revision = self._render_key = self._last_state = None
@@ -96,6 +106,7 @@ class NavigationMapPanel(MapPanel):
         self.drawn = self.fitted = self.snapped = ()
         self._drawing = ()
         self.dots = ()
+        self._dots_final = False
         self.auto_candidates = {}
         self.auto_selected = None
         self.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
@@ -142,6 +153,8 @@ class NavigationMapPanel(MapPanel):
 
     def set_network(self, network):
         """Overlay a road network loaded beside the map; ``None`` clears it."""
+        if self.node_drag:
+            self.node_drag.reset()
         self.network = network
         self.route = ()
         self.start = None
@@ -181,7 +194,7 @@ class NavigationMapPanel(MapPanel):
         self.snapped = self._xy(points)
         self._render_key = None
 
-    def set_dots(self, points):
+    def set_dots(self, points, *, final=False):
         """打点链表的点列（可带路网节点号和红绿灯标记）。"""
         result = []
         for point in points or ():
@@ -199,6 +212,7 @@ class NavigationMapPanel(MapPanel):
             else:
                 result.append((x, y, node_id))
         self.dots = tuple(result)
+        self._dots_final = bool(final and result)
         self._render_key = None
 
     def set_auto_candidates(self, candidates, selected=None):
@@ -293,6 +307,8 @@ class NavigationMapPanel(MapPanel):
     def _select_start(self, event):
         if self.mode == "pan":
             self._drag_start(event)
+        elif self.mode == "network" and self.node_drag and self._grid:
+            self.node_drag.start(event)
         elif self._grid:
             self._selection_error = ""
             self._selection = (self._grid["revision"], event.x, event.y, event.x, event.y)
@@ -301,6 +317,8 @@ class NavigationMapPanel(MapPanel):
     def _select_move(self, event):
         if self.mode == "pan":
             self._drag_move(event)
+        elif self.mode == "network" and self.node_drag:
+            self.node_drag.move(event)
         elif self._selection:
             revision, x, y, _, _ = self._selection
             self._selection = revision, x, y, event.x, event.y
@@ -312,6 +330,9 @@ class NavigationMapPanel(MapPanel):
     def _select_finish(self, event):
         if self.mode == "pan":
             self._pan_finish(event)
+            return "break"
+        if self.mode == "network" and self.node_drag:
+            self.node_drag.finish(event)
             return "break"
         selection, self._selection = self._selection, None
         if not selection or not self._grid or selection[0] != self._grid["revision"]:
@@ -342,6 +363,8 @@ class NavigationMapPanel(MapPanel):
         self.drawn = self.fitted = self.snapped = ()
         self._drawing = ()
         self.plan = ()
+        self.dots = ()
+        self._dots_final = False
         self.auto_candidates = {}
         self.auto_selected = None
         self.route = ()
@@ -377,22 +400,31 @@ class NavigationMapPanel(MapPanel):
 
     def _draw_network(self, geometry):
         """Road graph under the markers; the selected route is drawn brighter."""
-        network = self.network
+        preview = self.node_drag.current_preview() if self.node_drag else None
+        network = preview.network if preview else self.network
+        moving = self.node_drag.node.id if preview else None
+        highlight = theme.ERR if preview and preview.error else theme.ACCENT
         points = {node.id: self._point(node.x, node.y, geometry) for node in network}
         route = set(zip(self.route, self.route[1:]))
         dot_ids = tuple(int(point[2]) for point in self.dots
                         if len(point) > 2 and point[2] is not None)
         route.update(zip(dot_ids, dot_ids[1:]))
+        if self.mode == "network":
+            route.clear()
         for source, target, _metres in network.edges():
             if (source, target) in route or source not in points or target not in points:
                 continue
             samples = network.edge_points(source, target, step=.03)
             flat = [value for x, y, _yaw in samples for value in self._point(x, y, geometry)]
+            follows = moving in (source, target)
             self.canvas.create_line(*flat,
-                                    fill="#3d6b73", width=1,
+                                    fill=highlight if follows else "#3d6b73", width=3 if follows else 1,
                                     arrow="last", arrowshape=(8, 10, 4),
                                     tags="nav_network")
-        for source, target in route:
+        # A final route has its own validated geometry. Do not superimpose
+        # sharp graph edges on the rounded preview, even after switching cars.
+        show_edges = not (self.auto_selected or (self._dots_final and self.fitted))
+        for source, target in (route if show_edges else ()):
             if source in points and target in points:
                 samples = network.edge_points(source, target, step=.03)
                 flat = [value for x, y, _yaw in samples for value in self._point(x, y, geometry)]
@@ -417,7 +449,25 @@ class NavigationMapPanel(MapPanel):
                 self.canvas.create_text(x + 8, y - 9, text="灯", anchor="sw",
                                         fill="#ff7b82", font=theme.FONT_SMALL,
                                         tags=("nav_network", "nav_traffic"))
-        if self.selection in points:
+            if getattr(node, "pickup_point", False):
+                self.canvas.create_oval(x - 11, y - 11, x + 11, y + 11,
+                                        outline="#43d17a", width=2,
+                                        tags=("nav_network", "nav_pickup"))
+                self.canvas.create_text(x + 8, y - 23, text="取", anchor="sw",
+                                        fill="#43d17a", font=theme.FONT_SMALL,
+                                        tags=("nav_network", "nav_pickup"))
+            if getattr(node, "dropoff_point", False):
+                self.canvas.create_oval(x - 14, y - 14, x + 14, y + 14,
+                                        outline="#c084fc", width=2,
+                                        tags=("nav_network", "nav_dropoff"))
+                self.canvas.create_text(x + 8, y - 37, text="放", anchor="sw",
+                                        fill="#c084fc", font=theme.FONT_SMALL,
+                                        tags=("nav_network", "nav_dropoff"))
+        if preview:
+            x, y = points[moving]
+            self.canvas.create_oval(x - 9, y - 9, x + 9, y + 9, outline=highlight,
+                                    width=3, tags=("nav_network", "nav_node_drag"))
+        elif self.selection in points:
             x, y = points[self.selection]
             self.canvas.create_oval(x - 8, y - 8, x + 8, y + 8, outline="#ffd166", width=2,
                                     tags="nav_network")
@@ -430,16 +480,21 @@ class NavigationMapPanel(MapPanel):
         self.canvas.delete("nav_path", "nav_goal", "nav_initial", "nav_select",
                            "nav_network", "nav_route", "nav_start", "nav_drawn",
                            "nav_fitted", "nav_snapped", "nav_auto", "nav_draw", "nav_dots",
-                           "nav_traffic")
+                           "nav_traffic", "nav_pickup", "nav_dropoff")
         if not self._grid:
             return
         geometry = self._geometry()
         if self.network is not None:
             self._draw_network(geometry)
+        if self.mode != "network":
+            self._draw_routes(geometry)
+        self._draw_vehicle_and_selection(visible, snapshot, geometry)
+
+    def _draw_routes(self, geometry):
         # 打点链：虚线逐段连接，节点带序号；绿色是起始点，红色是最新点。
         if self.dots:
             pixels = [self._point(point[0], point[1], geometry) for point in self.dots]
-            if len(pixels) > 1:
+            if len(pixels) > 1 and not self._dots_final:
                 path = dotted_path_on_network(
                     [(point[0], point[1]) for point in self.dots],
                     [point[2] for point in self.dots], self.network)
@@ -464,7 +519,7 @@ class NavigationMapPanel(MapPanel):
             "bfs": "#a98bff",
             "astar": "#5ad1a5",
         }
-        for key in PLANNER_KEYS:
+        for key in sorted(PLANNER_KEYS, key=lambda name: name == self.auto_selected):
             path = self.auto_candidates.get(key, ())
             if len(path) < 2:
                 continue
@@ -485,6 +540,8 @@ class NavigationMapPanel(MapPanel):
         self._marker(self.initial, "#a98bff", "初始位姿", "nav_initial", geometry)
         if self.start is not None:
             self._marker(self.start, "#5ad1a5", "起点", "nav_start", geometry)
+
+    def _draw_vehicle_and_selection(self, visible, snapshot, geometry):
         pose = visible.get("pose")
         if pose is not None:
             self.canvas.delete("vehicle")
@@ -532,3 +589,10 @@ class NavigationMapPanel(MapPanel):
                 self.info.config(text="尚无已确认的地图坐标；紫色初始位姿是手动标定点。", fg=theme.WARN)
         if self._selection_error:
             self.info.configure(text=self._selection_error, fg=theme.WARN)
+        if self.mode == "network" and self.node_drag and self.node_drag.preview:
+            drag = self.node_drag
+            error = drag.preview.error
+            self.info.configure(
+                text="移动节点 %d（%.3f, %.3f）m · %s" % (
+                    drag.node.id, *drag.target, error or "松开确认，Esc 取消"),
+                fg=theme.ERR if error else theme.ACCENT)

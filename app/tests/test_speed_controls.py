@@ -92,6 +92,16 @@ class PageSpeedTests(unittest.TestCase):
         self.assertEqual(self.ctx.cfg["base"]["speed"], .12)
         save.assert_called_once_with(self.ctx.cfg, ("base",))
 
+    def test_fast_remote_setting_does_not_speed_up_pick_or_nudge(self):
+        self.ctx.stop_all_motion = Mock()
+        feature = GripperFeature(self.ctx)
+        feature.base_cfg = self.ctx.cfg['base']
+        feature.base_cfg['speed'] = .35
+        feature._build_wheels(self.root)
+        self.assertEqual(feature.speed_picker.value(), .15)
+        self.assertEqual(feature._speed(), .15)
+        self.assertEqual(feature.base_cfg['speed'], .35)
+
     def test_cruise_page_picks_speed_with_the_shared_control(self):
         root = make_widgets(self)
         from carapp.features.base import AppContext

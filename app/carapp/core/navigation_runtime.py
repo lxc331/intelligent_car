@@ -58,12 +58,20 @@ def start_pose(values):
 
 
 try:
+    from drive_speed import MAX_DRIVE_SPEED, navigation_speed
+    from route_speed import RouteBends, SpeedRamp, SLOW_SPEED, checked_turn_profile
     from road_runtime import RoadRuntime
+    from joint_runtime import JointRuntime, front_range
+    from joint_curve import LASER_TO_CENTRE, advance_route
 except ModuleNotFoundError:
+    from carapp.core.drive_speed import MAX_DRIVE_SPEED, navigation_speed
+    from carapp.core.route_speed import RouteBends, SpeedRamp, SLOW_SPEED, checked_turn_profile
     from carapp.core.sandbox_runtime import RoadRuntime
+    from carapp.core.joint_runtime import JointRuntime, front_range
+    from carapp.core.joint_curve import LASER_TO_CENTRE, advance_route
 
 
-class NavigationRuntime(RoadRuntime):
+class NavigationRuntime(RoadRuntime, JointRuntime):
     def __init__(self, root, token, speed, vendor_dir, avoid=None):
         import rclpy
         from geometry_msgs.msg import Twist, PoseWithCovarianceStamped
@@ -105,7 +113,16 @@ class NavigationRuntime(RoadRuntime):
         self.route_id=None;self.blocked_at=None
         self.lifecycle_names = ('map_server', 'amcl', 'controller_server', 'planner_server',
                                 'smoother_server', 'behavior_server', 'bt_navigator', 'velocity_smoother')
+        self._road_tracking = None
         if (root/'keepout.yaml').exists():
+            if __package__:
+                from .road_tracking import RoadTracking
+            else:
+                from road_tracking import RoadTracking
+            self._road_tracking = RoadTracking()
+            prefix = '/carapp_nav_' + token
+            self._smoother_input = self.node.create_publisher(Twist, prefix + '/raw_cmd_vel', 1)
+            self.node.create_subscription(Twist, prefix + '/pursuit_cmd_vel', self._pursuit, 1)
             self.lifecycle_names += ('sandbox_mask_server','sandbox_filter_info_server')
         self.lifecycle = {name: self.node.create_client(GetState, '/' + name + '/get_state')
                           for name in self.lifecycle_names}
@@ -123,6 +140,9 @@ class NavigationRuntime(RoadRuntime):
         self.intent_epoch = 0
         self.lease = dict(at=0., expires=0., allow=False, epoch=0)
         self.path = []
+        self._route_bends = None
+        self._bend_distance = None
+        self._speed_ramp = SpeedRamp()
         self.distance_remaining = None
         self.revoke_reason = ''
         self.command = None
@@ -136,13 +156,8 @@ class NavigationRuntime(RoadRuntime):
         # Compatible with older desktop clients, but the generic corridor
         # guard is removed; joint vision+radar avoidance owns obstacle maneuvers.
         self._avoid_view = dict(blocked=False, distance=None, since=0.)
-        self._joint = None
-        self._joint_request = None
-        self._joint_cancel_done = True
-        self._joint_start_at = 0.
-        self._joint_pose_wait_at = 0.
-        self._joint_view = dict(done=False, failed="", phase="idle", index=-1,
-                                count=7, step="", command=None, progress=0.)
+        self._load_joint_base_grid()
+        self._reset_joint()
         self._navigation_accept_pending = False
         self.detail = '导航服务启动中；请标记小车初始位置与朝向'
         self.pending = {}
@@ -151,7 +166,7 @@ class NavigationRuntime(RoadRuntime):
         self.launch_log = None
         self._prepare(vendor_dir)
         self.node.create_timer(.05, self._maintain)
-        self.node.create_timer(.10, self._drive)
+        self.node.create_timer(self._road_tracking.period if self._road_tracking else .10, self._drive)
         self.node.create_timer(.50, self._lifecycle_check)
         self.node.create_timer(.20, self._write_state)
 
@@ -181,6 +196,8 @@ class NavigationRuntime(RoadRuntime):
         angle = yaw_of(transform.transform.rotation)
         c, s = math.cos(angle), math.sin(angle)
         translation = transform.transform.translation
+        # Joint tracking uses base_footprint, not the laser or rectangle centre.
+        self._joint_centre = translation.x + c * LASER_TO_CENTRE
         corners = [(translation.x + c * x - s * y, translation.y + s * x + c * y)
                    for x, y in ((.24,.105),(.24,-.105),(-.11,-.105),(-.11,.105))]
         for name in ('local_costmap', 'global_costmap'):
@@ -197,11 +214,51 @@ class NavigationRuntime(RoadRuntime):
                                        stderr=subprocess.STDOUT, env=launch_env)
 
     def _scan(self, message):
+        stamp = (message.header.stamp.sec, message.header.stamp.nanosec)
+        if stamp == getattr(self, '_scan_stamp', None):
+            return
+        self._scan_stamp = stamp
         self.scan_at = time.monotonic()
         self.laser_frame = message.header.frame_id.lstrip('/')
+        self._joint_range = front_range(message) if self.laser_frame == 'lidar_frame' else None
 
     def _odom(self, message):
         self.odom_at = time.monotonic()
+        road = getattr(self, '_road_tracking', None)
+        if road:
+            road.odometry = None
+            try:
+                stamp = message.header.stamp
+                age = (self.node.get_clock().now().nanoseconds -
+                       (stamp.sec * 1000000000 + stamp.nanosec)) / 1e9
+                twist = message.twist.twist
+                if age >= -.02 and math.isfinite(twist.linear.x) and math.isfinite(twist.angular.z):
+                    road.odometry = (self.odom_at - max(0., age), twist.linear.x, twist.angular.z)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pass  # No prediction without a usable, timestamped body twist.
+
+    def _pursuit(self, message):
+        """Sandbox controller -> predictive unwind -> private velocity smoother.
+
+        This callback never writes to the base. The existing _drive relay is
+        still the only way for a smoothed navigation command to reach it.
+        """
+        from geometry_msgs.msg import Twist
+        now = time.monotonic()
+        if (self.goal_state not in ('navigating', 'joint_resuming')
+                or not self.goal_handle or not self._lease_grants_goal(now)
+                or self._traffic_holds() or self.quitting):
+            self._smoother_input.publish(Twist())
+            return
+        v, w = message.linear.x, message.angular.z
+        if not all(math.isfinite(x) for x in (v, message.linear.y, w)):
+            self._smoother_input.publish(Twist())
+            self._revoke('导航速度包含非法数值')
+            return
+        if self._resume_path and self.goal_state == 'navigating':
+            message.angular.z = self._road_tracking.steer(
+                self._route_bends, self._joint_route_index, self._pose(), self.speed, v, w, now)
+        self._smoother_input.publish(message)
 
     # AMCL 收敛得很好时，协方差会因浮点误差掉到 0 以下（现场实测 -7.6e-14）。
     # 负数没有物理意义，按 0 处理；否则会被判成「定位未就绪」，PC 随后取消导航，
@@ -225,14 +282,21 @@ class NavigationRuntime(RoadRuntime):
         points = [(p.pose.position.x, p.pose.position.y, yaw_of(p.pose.orientation)) for p in message.poses]
         if len(points) <= 20000 and all(all(math.isfinite(v) for v in point) for point in points):
             self.path = points
+            self._route_bends = RouteBends(points)
+
+    def _cap_command(self, forward, turn):
+        # During a live reduction the smoother may still emit the previous
+        # profile. Preserve its curvature, including for a cached command.
+        if self.speed < forward <= MAX_DRIVE_SPEED:
+            turn *= self.speed / forward
+        return (max(0., min(self.speed, forward)), 0., max(-.35, min(.35, turn)))
 
     def _velocity(self, message):
         values = (message.linear.x, message.linear.y, message.angular.z)
         if not all(math.isfinite(value) for value in values):
             self._revoke('导航速度包含非法数值')
             return
-        self.command = (max(0., min(self.speed, message.linear.x)), 0.,
-                        max(-.35, min(.35, message.angular.z)))
+        self.command = self._cap_command(message.linear.x, message.angular.z)
         self.command_at = time.monotonic()
 
     def _pose(self):
@@ -369,127 +433,6 @@ class NavigationRuntime(RoadRuntime):
             return
         super()._road_check_failed(request, error)
 
-    def _start_joint_avoid(self, request):
-        if self._joint is not None:
-            raise RuntimeError('联合避障已经在执行')
-        retained_path = list(self._resume_path or self.path or ())
-        retained_target = self._resume_target or (retained_path[-1] if retained_path else None)
-        if self._explicitly_stopped or not retained_path or retained_target is None:
-            raise RuntimeError('当前没有可恢复的剩余路线')
-        if self.goal_state not in ('accepted', 'navigating', 'paused',
-                                   'checking_blockage', 'canceling', 'canceled'):
-            raise RuntimeError('当前导航状态不能启动联合避障：' + str(self.goal_state))
-        self._resume_path = retained_path
-        self._resume_target = retained_target
-        values = request.get('values') or {}
-        try:
-            from joint_avoidance import JointAvoidSequence, JointAvoidSettings
-        except ImportError:
-            from carapp.core.joint_avoidance import JointAvoidSequence, JointAvoidSettings
-        settings = JointAvoidSettings(
-            linear_speed=float(values.get('speed', .06)),
-            angular_speed=float(values.get('angular_speed', .35)))
-        now = time.monotonic()
-        self._joint = JointAvoidSequence(settings)
-        self._joint_request = request
-        self._joint_cancel_done = self.goal_handle is None
-        self._joint_start_at = now + .35
-        self._joint_pose_wait_at = 0.
-        self._joint_view = self._joint.snapshot()
-        self.goal_epoch = int(request.get('epoch', self.goal_epoch))
-        self.goal_state = 'joint_stopping'
-        self._traffic_paused = False
-        self._pause_source = 'joint_avoid'
-        self.command = None
-        self._zero()
-        self.detail = '视觉+雷达联合避障：停车并取消当前 Nav2 目标'
-        if self.goal_handle and self.cancel_future is None:
-            try:
-                self.cancel_future = self.goal_handle.cancel_goal_async()
-            except Exception:
-                self._joint_cancel_done = True
-        self._reply(request, dict(running=True, accepted=True,
-                                  goal_state='joint_stopping', motion_active=True))
-
-    def _step_joint_avoid(self, now):
-        joint = getattr(self, '_joint', None)
-        if joint is None:
-            return
-        if self.goal_state == 'joint_stopping':
-            self._zero()
-            if not self._joint_cancel_done or now < self._joint_start_at:
-                return
-            pose = self._pose()
-            if pose is None:
-                self._joint_view = dict(joint.snapshot(), failed='避障开始时定位不可用')
-                self._revoke('联合避障失败：定位不可用')
-                return
-            self._joint_view = joint.begin(pose, now)
-            self.goal_state = 'joint_avoid'
-        if self.goal_state != 'joint_avoid':
-            return
-        if int(self.lease.get('epoch', -1)) > self.goal_epoch:
-            self._revoke('联合避障被新的控制操作取消')
-            return
-        if not self.lease.get('allow') or now > self.lease.get('expires', 0.):
-            self._zero()
-            self.detail = '联合避障暂停：等待控制租约恢复'
-            return
-        if self._traffic_holds():
-            joint.extend_deadline(now)
-            self._zero()
-            self.detail = '联合避障暂停：等待红绿灯或其他交通联锁放行'
-            return
-        pose = self._pose()
-        if pose is None:
-            self._zero()
-            if not self._joint_pose_wait_at:
-                self._joint_pose_wait_at = now
-            joint.extend_deadline(now)
-            self.detail = '联合避障暂停：等待定位数据恢复'
-            if now - self._joint_pose_wait_at > 5.:
-                self._revoke('联合避障失败：定位数据中断超过 5 秒')
-            return
-        self._joint_pose_wait_at = 0.
-        self._joint_view = joint.update(pose, now)
-        view = self._joint_view
-        if view.get('failed'):
-            self._zero()
-            self._revoke('联合避障失败：' + str(view['failed']))
-            return
-        command = view.get('command') or (0., 0., 0.)
-        from geometry_msgs.msg import Twist
-        message = Twist()
-        message.linear.x, message.linear.y, message.angular.z = command
-        self.base.publish(message)
-        self.last_sent = any(command)
-        self.detail = '视觉+雷达联合避障 %d/%d：%s' % (
-            int(view.get('index', 0)) + 1, int(view.get('count', 7)),
-            view.get('step') or '准备')
-        if view.get('done'):
-            self._zero()
-            self._joint = None
-            self.goal_state = 'joint_resuming'
-            self._resume_after_joint_avoid(now)
-
-    def _resume_after_joint_avoid(self, now):
-        pose = self._pose()
-        path = list(self._resume_path or self.path)
-        target = self._resume_target
-        if pose is None or not path or target is None:
-            self._revoke('联合避障完成，但当前定位或剩余路线不可用')
-            return
-        index = min(range(len(path)), key=lambda i: math.dist(pose[:2], path[i][:2]))
-        remaining = path[index:]
-        while len(remaining) > 1 and not self._ahead(pose, remaining[0]):
-            remaining.pop(0)
-        self.goal_state = 'joint_resuming'
-        self.detail = '联合避障完成，正在从当前位置接回剩余路线'
-        self._check_road(dict(
-            epoch=self.goal_epoch, internal_resume=True,
-            request_id=uuid.uuid4().hex, pass_cost=254,
-            verify_path=False), [pose] + remaining)
-
     def _write_state(self):
         pose = self._pose()
         ready = self._ready()
@@ -509,8 +452,11 @@ class NavigationRuntime(RoadRuntime):
                route_id=getattr(self,'route_id',None),blocked_at=getattr(self,'blocked_at',None),
                detail=self.detail, temporary_paths=[str(self.root / name) for name in
                  ('owner.json','lease.json','intent.lock','runtime.py','config_builder.py',
-                  'navigation.launch.py','joint_avoidance.py','map.yaml','map.pgm','nav2.yaml','state.json',
-                  'supervisor.log','nav2.log')]))
+                  'drive_speed.py','route_speed.py',
+                  'navigation.launch.py','road_runtime.py','joint_avoidance.py','joint_curve.py','joint_runtime.py',
+                  'path_rules.py','map.yaml','map.pgm','nav2.yaml','state.json',
+                  'supervisor.log','nav2.log') + (('road_config.py','road_steering.py','road_tracking.py')
+                    if getattr(self, '_road_tracking', None) else ())]))
 
     def _zero(self):
         from geometry_msgs.msg import Twist
@@ -529,12 +475,7 @@ class NavigationRuntime(RoadRuntime):
         self._resume_target = None
         self._traffic_paused = False
         self._pause_source = ''
-        self._joint = None
-        self._joint_request = None
-        self._joint_cancel_done = True
-        self._joint_pose_wait_at = 0.
-        self._joint_view = dict(done=False, failed="", phase="idle", index=-1,
-                                count=7, step="", command=None, progress=0.)
+        self._reset_joint()
         self.revoked_epoch = max(self.revoked_epoch, self.goal_epoch)
         if self.goal_handle:
             try:
@@ -623,14 +564,21 @@ class NavigationRuntime(RoadRuntime):
         try:
             path=getattr(self,'_resume_path',None)
             if path:
-                pose=self._pose(); index=min(range(len(path)),key=lambda i:math.dist(pose[:2],path[i][:2]))
-                remaining=list(path[index:])
+                pose = self._pose()
+                profile = getattr(getattr(self, '_route_bends', None), 'profile', None)
+                if profile is not None:
+                    index = advance_route(path, self._joint_route_index, pose)
+                else:
+                    index = min(range(len(path)), key=lambda i: math.dist(pose[:2], path[i][:2]))
                 # The nearest point can sit behind the body; keeping it would make
                 # _check_road read the resume as a backwards start and kill the
                 # retained goal exactly when the road has just cleared.
-                while len(remaining)>1 and not self._ahead(pose,remaining[0]):
-                    remaining.pop(0)
-                self._check_road(dict(epoch=self.goal_epoch,internal_resume=True),[pose]+remaining)
+                while index < len(path)-1 and not self._ahead(pose, path[index]):
+                    index += 1
+                request = dict(epoch=self.goal_epoch, internal_resume=True)
+                if profile is not None:
+                    request['turn_profile'] = (profile[index-1] if index else '?') + profile[index:]
+                self._check_road(request, [pose] + list(path[index:]))
             else:self._navigate(dict(epoch=self.goal_epoch, internal_resume=True), target)
         except Exception:
             self._revoke('恢复导航失败，已取消；需重新点击开始')
@@ -646,18 +594,26 @@ class NavigationRuntime(RoadRuntime):
 
     def _path_deviation(self):
         """Return the current lateral distance from the submitted route."""
+        self._bend_distance = None
         pose = self._pose()
         path = getattr(self, 'path', ())
         if not pose or len(path) < 2:
             return None
+        if getattr(self, '_resume_path', None):
+            self._joint_route_index = advance_route(path, getattr(self, '_joint_route_index', 0), pose)
         try:
             from path_rules import project_polyline
         except ImportError:
             from carapp.core.navigation_path import project_polyline
         try:
-            _arc_length, gap = project_polyline(path, pose[0], pose[1])
+            arc_length, gap = project_polyline(path, pose[0], pose[1])
         except Exception:
             return None
+        bends = getattr(self, '_route_bends', None)
+        if bends:
+            # A retained route can cross itself. Stay on its current local leg.
+            self._bend_distance = (bends.remaining(self._joint_route_index, pose)
+                                   if self._resume_path else bends.ahead(arc_length))
         return float(gap) if math.isfinite(float(gap)) else None
 
     def _hold_if_off_path(self, now):
@@ -716,15 +672,24 @@ class NavigationRuntime(RoadRuntime):
                 self._revoke(self._drive_failure_detail(now))
         if allowed and self.command is not None and now - self.command_at < .35:
             command = self.command
+            road = getattr(self, '_road_tracking', None)
+            if road and self._resume_path:
+                command = road.filter_command(self._resume_path, self._joint_route_index,
+                                              self._pose(), command)
             limit = self.lease.get('traffic_speed_limit') if self.lease.get('traffic_enabled') else None
             if limit is not None:
                 try:
                     limit = float(limit)
-                    if not math.isfinite(limit) or not 0. < limit <= .15:
+                    if not math.isfinite(limit) or not 0. < limit <= MAX_DRIVE_SPEED:
                         raise ValueError('交通场景速度限制无效')
                 except (ValueError, TypeError):
                     self._revoke('交通场景速度限制无效，导航已停止')
                     return
+            ramp = getattr(self, '_speed_ramp', None)
+            if ramp:
+                limit = ramp.limit(now, self.speed, bend=self._bend_distance,
+                                   cone=self._joint_limit, other=limit, command=command[0])
+            if limit is not None:
                 speed = math.hypot(command[0], command[1])
                 ratio = min(1., limit / speed) if speed else 1.
                 command = tuple(value * ratio for value in command)
@@ -736,19 +701,29 @@ class NavigationRuntime(RoadRuntime):
             self._zero()
 
     def _speed_requests(self, target):
-        """Build live controller/smoother updates for the sandbox RPP profile."""
+        """Use the same speed parameters as the active controller's startup profile."""
         from rcl_interfaces.msg import Parameter, ParameterValue, ParameterType
         from rcl_interfaces.srv import SetParameters
-        controller = Parameter(
-            name='FollowPath.desired_linear_vel',
-            value=ParameterValue(
-                type=ParameterType.PARAMETER_DOUBLE, double_value=float(target)))
+
+        def setting(name, value):
+            return Parameter(name='FollowPath.' + name, value=ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE, double_value=float(value)))
+
+        road = getattr(self, '_road_tracking', None)
+        if road:
+            parameters = [setting('desired_linear_vel', target)]
+            radius = setting('regulated_linear_scaling_min_radius', road.curve_radius(target))
+            # SetParameters applies each value separately. Enlarge the radius
+            # before speeding up, and lower the speed before shrinking it.
+            parameters.insert(0 if target > self._parameter_speed else 1, radius)
+        else:
+            parameters = [setting('max_vel_x', target), setting('max_speed_xy', target)]
         smoother = Parameter(
             name='max_velocity',
             value=ParameterValue(
                 type=ParameterType.PARAMETER_DOUBLE_ARRAY,
                 double_array_value=[float(target), 0., .35]))
-        return (SetParameters.Request(parameters=[controller]),
+        return (SetParameters.Request(parameters=parameters),
                 SetParameters.Request(parameters=[smoother]))
 
     def _poll_speed_update(self, now):
@@ -760,10 +735,10 @@ class NavigationRuntime(RoadRuntime):
             return
         applied = done
         if done:
-            for future in update['futures']:
+            for future, expected in zip(update['futures'], update['counts']):
                 try:
                     response = future.result()
-                    applied = applied and all(
+                    applied = applied and len(response.results) == expected and all(
                         bool(item.successful) for item in response.results)
                 except Exception:
                     applied = False
@@ -771,34 +746,53 @@ class NavigationRuntime(RoadRuntime):
             self._parameter_speed = update['target']
         else:
             self._speed_retry_at = now + 1.
+        # Even if the user already selected the previous speed again, a partial
+        # write can leave the controller and smoother on different profiles.
+        self._speed_dirty = not applied
         self._speed_update = None
 
     def _sync_navigation_speed(self, now):
         """Apply lease speed changes without cancelling the retained goal."""
         value = self.lease.get('navigation_speed')
         try:
-            value = float(value) if value is not None else None
+            if value is not None:
+                self.speed = navigation_speed(value)
         except (TypeError, ValueError, OverflowError):
-            value = None
-        if (value is not None and value == value
-                and .02 <= value <= .15):
-            self.speed = value
+            pass  # Ignore an invalid override, keeping the last accepted speed.
         self._poll_speed_update(now)
         speed = getattr(self, 'speed', None)
         if isinstance(speed, bool) or not isinstance(speed, (int, float)):
             return
+        # A lower live cap must also cover the last cached smoother command.
+        command = getattr(self, 'command', None)
+        if command and command[0] > speed:
+            self.command = self._cap_command(command[0], command[2])
+        # During a classified turn, run RPP and the smoother at the same
+        # target as the relay. Only switch at zone boundaries, never on
+        # every preview sample. self.speed remains the user's cruise setting.
+        bends = getattr(self, '_route_bends', None)
+        if (bends is not None and bends.profile is not None and self._bend_distance == 0.
+                and getattr(self, '_road_tracking', None) and self.goal_state == 'navigating'):
+            speed = min(speed, SLOW_SPEED)
         if (getattr(self, '_speed_update', None) is not None
                 or now < getattr(self, '_speed_retry_at', 0.)
-                or abs(getattr(self, '_parameter_speed', speed) - speed) <= 1e-9):
+                or (not getattr(self, '_speed_dirty', False)
+                    and abs(getattr(self, '_parameter_speed', speed) - speed) <= 1e-9)):
             return
         clients = getattr(self, '_speed_clients', {})
         if not clients or not all(
                 client.service_is_ready() for client in clients.values()):
             return
         requests = self._speed_requests(speed)
-        futures = [clients[name].call_async(request)
-                   for name, request in zip(('controller', 'smoother'), requests)]
-        self._speed_update = dict(target=speed, futures=futures, deadline=now + 2.)
+        try:
+            futures = [clients[name].call_async(request)
+                       for name, request in zip(('controller', 'smoother'), requests)]
+        except Exception:
+            self._speed_dirty = True
+            self._speed_retry_at = now + 1.
+            return
+        counts = (2, 1)
+        self._speed_update = dict(target=speed, futures=futures, counts=counts, deadline=now + 2.)
 
     def _maintain(self):
         now = time.monotonic()
@@ -811,6 +805,11 @@ class NavigationRuntime(RoadRuntime):
         except (OSError, ValueError, KeyError):
             self._revoke('导航控制租约无效')
         self._sync_navigation_speed(now)
+        road = getattr(self, '_road_tracking', None)
+        if road:
+            if self.goal_state not in ('accepted', 'navigating', 'joint_resuming', 'joint_avoid'):
+                road.begin()
+            road.sync(self._speed_clients['controller'], now)
         if self.goal_state in ('accepted','navigating','paused') and (
                 int(self.lease.get('epoch',-1)) > self.goal_epoch or
                 not self.lease.get('allow')):
@@ -938,7 +937,10 @@ class NavigationRuntime(RoadRuntime):
             if hashlib.sha256(raw).hexdigest()!=values['sha256']:raise ValueError('路径校验失败')
             payload=json.loads(raw)
             if payload['project_id']!=json.loads((self.root/'project.json').read_text())['id']:raise ValueError('路径与工程不匹配')
-            self._check_road(dict(request,pass_cost=payload.get('pass_cost',253)),payload['points']);return
+            profile = checked_turn_profile(payload.get('turn_profile'), payload['points'])
+            self._check_road(dict(request, pass_cost=payload.get('pass_cost', 253),
+                                  turn_profile=profile), payload['points'])
+            return
         if operation == 'joint_avoid':
             self._start_joint_avoid(request)
             return
@@ -1014,6 +1016,14 @@ class NavigationRuntime(RoadRuntime):
 
     def _navigate(self, request, target, path=None):
         from nav2_msgs.action import NavigateToPose
+        joint_resume = bool(request.get('joint_resume'))
+        if not request.get('internal_resume'):
+            self._reset_joint()
+            self._explicitly_stopped = False
+        self._joint_route_index = 0
+        road = getattr(self, '_road_tracking', None)
+        if road:
+            road.begin(moving=joint_resume)
         if path:
             self._explicitly_stopped = False
             from nav2_msgs.action import FollowPath
@@ -1026,6 +1036,9 @@ class NavigationRuntime(RoadRuntime):
             goal = NavigateToPose.Goal()
             goal.pose = self._stamped(*target)
         self._resume_path=path
+        self._route_bends = RouteBends(path or getattr(self, 'path', ()), request.get('turn_profile'))
+        self._bend_distance = None
+        self._speed_ramp = SpeedRamp()
         self.route_id=uuid.uuid4().hex if path else None;self.blocked_at=None
         epoch = int(request['epoch'])
         self.goal_epoch = epoch
@@ -1037,7 +1050,7 @@ class NavigationRuntime(RoadRuntime):
             self._traffic_paused = False
             self._pause_source = ''
         self._navigation_accept_pending = True
-        self.goal_state = 'accepted'
+        self.goal_state = 'joint_resuming' if joint_resume else 'accepted'
         self.command = None
         future = (self.follower if path else self.navigator).send_goal_async(goal, feedback_callback=self._feedback)
         def accepted(done):
@@ -1053,34 +1066,41 @@ class NavigationRuntime(RoadRuntime):
                     self._reply(request, error='导航已取消，未开始行驶')
                 else:
                     self.revoke_reason = ''
-                    self.goal_state = 'navigating'
+                    self.goal_state = 'joint_resuming' if joint_resume else 'navigating'
+                    if joint_resume:
+                        self._joint_accepted_at = time.monotonic()
+                        self.command = None
                     self.detail = '正在沿已验证道路路径行驶' if path else '正在导航'
-                    if self._traffic_holds() or self._traffic_paused:
+                    if not joint_resume and (self._traffic_holds() or self._traffic_paused):
                         self._pause_for_traffic()
                     self._reply(request, dict(running=True, accepted=True, goal_state=self.goal_state))
                 def finished(result):
                     if self.goal_handle is not handle:
                         return
-                    if (getattr(self, '_joint', None) is not None
-                            and self.goal_state in ('joint_stopping', 'joint_avoid')):
+                    if self._joint is not None and handle is self._joint_old_handle:
                         self.goal_handle = None
                         self.cancel_future = None
                         self.command = None
-                        self._joint_cancel_done = True
-                        self._zero()
+                        self._joint_old_handle = None
+                        try:
+                            canceled = result.result().status == 5
+                        except Exception:
+                            canceled = False
+                        if not canceled:
+                            self._revoke('原导航目标异常结束，取消联合避障')
                         return
                     if self.goal_epoch != epoch:
                         return
+                    if joint_resume and self._joint is not None:
+                        self._joint = None
                     try:
                         code = result.result().status
                     except Exception:
                         code = None
-                    if (code in (5, 6) and getattr(self, '_traffic_paused', False)
+                    if (code == 5 and getattr(self, '_traffic_paused', False)
                             and self._resume_target is not None):
-                        # This was our deliberate pause (traffic, obstacle or
-                        # health), not completion of the user's goal. In
-                        # particular, an expired heartbeat must not turn the
-                        # cancellation acknowledgement into a permanent abort.
+                        # Only CANCELED acknowledges a deliberate pause. ABORTED
+                        # must retire this goal even if a cancel raced the result.
                         self.goal_handle = None
                         self.cancel_future = None
                         self.command = None

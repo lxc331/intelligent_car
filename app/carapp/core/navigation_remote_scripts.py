@@ -1,10 +1,19 @@
 """Small audited SSH RPC payload; ROS lives in one owner runtime, not each call."""
 
+from carapp.core.drive_speed import MAX_DRIVE_SPEED, MIN_DRIVE_SPEED
+
+
+def _speed_bounds(script):
+    # prepare 写第一份租约时尚未上传 drive_speed.py，两种脚本都需自包含。
+    return script.replace('MAX_DRIVE_SPEED', str(MAX_DRIVE_SPEED)).replace(
+        'MIN_DRIVE_SPEED', str(MIN_DRIVE_SPEED))
+
+
 # 心跳/吊销专用脚本：语义与 REMOTE_SCRIPT 里的 lease() 完全一致，只是不带
 # 其余 12 KB 的 RPC 代码。心跳每 0.3 s 一次，原来的命令每次要随 SSH 上行
 # 重发 12 KB 脚本（实测整条命令 14 KB），既占空口又拖慢车端 exec，
 # 弱网下正是心跳抖动的来源之一。
-HEARTBEAT_SCRIPT = r'''
+HEARTBEAT_SCRIPT = _speed_bounds(r'''
 import fcntl,json,math,os,pathlib,re,sys,time,uuid
 p=json.loads(sys.argv[1]); token=p.get("token","")
 if not re.fullmatch("[a-f0-9]{32}",token): raise ValueError("Invalid owner token")
@@ -26,18 +35,18 @@ with (root/"intent.lock").open("a") as lock:
   traffic=bool(p.get("traffic_enabled",p.get("paused",False))); speed_limit=p.get("traffic_speed_limit") if traffic else None
   if speed_limit is not None:
    speed_limit=float(speed_limit)
-   if not math.isfinite(speed_limit) or not 0.<speed_limit<=.15: raise ValueError("Invalid traffic speed limit")
+   if not math.isfinite(speed_limit) or not 0.<speed_limit<=MAX_DRIVE_SPEED: raise ValueError("Invalid traffic speed limit")
   ns=p.get("navigation_speed")
   if ns is not None:
    ns=float(ns)
-   if not math.isfinite(ns) or not .02<=ns<=.15:raise ValueError("Invalid navigation speed")
+   if not math.isfinite(ns) or not MIN_DRIVE_SPEED<=ns<=MAX_DRIVE_SPEED:raise ValueError("Invalid navigation speed")
   atomic(root/"lease.json",dict(epoch=epoch,allow=allow,at=now,expires=min(now+2.,expires),
          paused=bool(p.get("paused")) and traffic,pause_reason=str(p.get("pause_reason",""))[:200],
-         traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns))
+         traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns,joint_cone=p.get("joint_cone") if allow else None))
 print(json.dumps(dict(connected=True,renewed=True,server_monotonic=time.monotonic())))
-'''
+''')
 
-REMOTE_SCRIPT = r'''
+REMOTE_SCRIPT = _speed_bounds(r'''
 import base64,fcntl,hashlib,json,math,os,pathlib,re,signal,stat,subprocess,sys,time,uuid
 p=json.loads(sys.argv[1]); op=p['op']; token=p.get('token','')
 if token and not re.fullmatch('[a-f0-9]{32}',token): raise ValueError('Invalid owner token')
@@ -73,14 +82,15 @@ def lease(allow=False):
    traffic=bool(p.get('traffic_enabled',p.get('paused',False))); speed_limit=p.get('traffic_speed_limit') if traffic else None
    if speed_limit is not None:
     speed_limit=float(speed_limit)
-    if not math.isfinite(speed_limit) or not 0.<speed_limit<=.15: raise ValueError('Invalid traffic speed limit')
+    if not math.isfinite(speed_limit) or not 0.<speed_limit<=MAX_DRIVE_SPEED: raise ValueError('Invalid traffic speed limit')
    ns=p.get('navigation_speed')
    if ns is not None:
     ns=float(ns)
-    if not math.isfinite(ns) or not .02<=ns<=.15:raise ValueError('Invalid navigation speed')
+    if not math.isfinite(ns) or not MIN_DRIVE_SPEED<=ns<=MAX_DRIVE_SPEED:raise ValueError('Invalid navigation speed')
    atomic(root/'lease.json',dict(epoch=epoch,allow=bool(allow),at=now,expires=min(now+2.,expires),
           paused=bool(p.get('paused')) and traffic,pause_reason=str(p.get('pause_reason',''))[:200],
-          traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns))
+          traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns,
+          joint_cone=p.get('joint_cone') if allow else None))
 
 def source_env():
  found=False
@@ -239,8 +249,9 @@ elif op=='prepare':
  output(dict(root=str(root),server_monotonic=time.monotonic(),temporary_paths=[str(root)]))
 elif op=='upload':
  if p['name'] not in ('map.yaml','map.pgm','runtime.py','config_builder.py','navigation.launch.py',
-                      'road_runtime.py','joint_avoidance.py','keepout.yaml','keepout.pgm',
-                      'project.json','road_config.py','path_rules.py') and not re.fullmatch(r'route_[a-f0-9]{32}\.json',p['name']):
+                      'drive_speed.py','route_speed.py','road_runtime.py','joint_avoidance.py','joint_curve.py','joint_runtime.py',
+                      'keepout.yaml','keepout.pgm',
+                      'project.json','road_config.py','road_steering.py','road_tracking.py','path_rules.py') and not re.fullmatch(r'route_[a-f0-9]{32}\.json',p['name']):
   raise ValueError('Unexpected session filename')
  path=root/p['name']; data=base64.b64decode(p['chunk'],validate=True)
  if len(data)>32768 or path.is_symlink(): raise ValueError('Invalid upload chunk')
@@ -279,4 +290,4 @@ elif op=='stop':
              goal_state='canceled',status='stopped' if not owned() else 'stopping',
              temporary_paths=[str(root)] if root.exists() else []))
 else: raise ValueError('Unknown navigation operation')
-'''
+''')

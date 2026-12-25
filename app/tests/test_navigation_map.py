@@ -128,6 +128,47 @@ class NavigationMapUITests(unittest.TestCase):
         self.assertAlmostEqual(actual[1], point[1])
         self.assertTrue(valid_target(grid, *point))
 
+    def test_network_gesture_respects_rotation_and_drops_stale_releases(self):
+        from carapp.core.network_editor import NetworkEditor
+        from carapp.core.road_network import RoadNetwork, RoadNode
+        from tests.test_network_editor import project_with, corridor_grid
+
+        panel = self.panel
+        panel.canvas.winfo_width = lambda: 600
+        panel.canvas.winfo_height = lambda: 400
+        project = project_with(corridor_grid())
+        project.network = RoadNetwork([RoadNode(0, 2.1, 2.8)])
+        editor = NetworkEditor(project)
+        panel.enable_node_drag(lambda: editor, lambda _: panel.set_network(editor.network()),
+                               lambda *_: None)
+        panel.set_network(project.network)
+        panel.set_mode("network")
+        panel._zoom = 2.
+        panel._pan = (34., -5.)
+
+        def event(x, y):
+            px, py = panel._point(x, y, panel._geometry())
+            return types.SimpleNamespace(x=px, y=py)
+
+        press, end = event(2.1, 2.8), event(2.13, 2.75)
+        panel._draw_start(press)
+        panel._draw_finish(end)
+        self.assertAlmostEqual(editor.nodes[0][0], 2.13)
+        self.assertAlmostEqual(editor.nodes[0][1], 2.75)
+        panel._draw_start(end)
+        panel._draw_move(press)
+        panel.set_mode("dots")
+        panel.set_mode("network")
+        panel._draw_finish(press)
+        self.assertAlmostEqual(editor.nodes[0][0], 2.13)
+        panel._draw_start(end)
+        panel._draw_move(press)
+        panel.set_model(self.model)
+        panel.on_tick()
+        panel._draw_finish(press)
+        self.assertAlmostEqual(editor.nodes[0][1], 2.75)
+        self.assertFalse(self.selections)
+
     def test_current_car_has_coordinates_heading_and_can_be_centered(self):
         self.model.accept_map_pose((2.1,3.15,.7),time.monotonic())
         self.panel.set_localization(True)
@@ -249,6 +290,25 @@ class NavigationMapUITests(unittest.TestCase):
         self.panel.on_tick()
         self.assertTrue(self.panel.canvas.find_withtag("nav_route"))
         self.assertFalse(self.panel.canvas.find_withtag("nav_drawn"))
+
+    def test_final_dots_keep_labels_but_do_not_overlay_the_raw_corner(self):
+        network = parse_road_network("waypoints:\n"
+            "  - id: 0\n    pose: [2.05, 3.05]\n    to: [1]\n"
+            "  - id: 1\n    pose: [2.3, 3.05]\n    to: [2]\n"
+            "  - id: 2\n    pose: [2.3, 3.25]\n    to: []\n")
+        self.panel.set_network(network)
+        self.panel.set_dots([(n.x, n.y, n.id) for n in network], final=True)
+        self.panel.set_fitted(((2.05, 3.05), (2.25, 3.06), (2.29, 3.1), (2.3, 3.25)))
+        self.panel.on_tick()
+        self.assertTrue(self.panel.canvas.find_withtag('nav_fitted'))
+        self.assertFalse(self.panel.canvas.find_withtag('nav_route'))
+        tags = self.panel.canvas.find_withtag('nav_dots')
+        self.assertTrue(tags)
+        self.assertNotIn('line', [self.panel.canvas.type(item) for item in tags])
+        self.panel.clear_route_overlays()
+        self.panel.on_tick()
+        self.assertFalse(self.panel.canvas.find_withtag('nav_dots'))
+        self.assertFalse(self.panel.canvas.find_withtag('nav_fitted'))
 
     def test_right_to_left_edges_put_the_arrow_at_the_target_endpoint(self):
         network = parse_road_network("waypoints:\n"

@@ -3,6 +3,8 @@ import math
 import threading
 import time
 
+from carapp.core.drive_speed import MAX_DRIVE_SPEED
+
 
 BASE_KEYS = frozenset("wsadqe")
 CAMERA_KEYS = frozenset("ikjl")
@@ -38,7 +40,7 @@ class TeleopController:
 
     def set_speed(self, linear, angular):
         with self.lock:
-            self.speed = min(.15, max(0., float(linear)))
+            self.speed = min(MAX_DRIVE_SPEED, max(0., float(linear)))
             self.turn = min(.4, max(0., float(angular)))
 
     def press(self, key):

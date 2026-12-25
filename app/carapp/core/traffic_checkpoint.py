@@ -41,7 +41,7 @@ class TrafficCheckpointSettings:
     enabled: bool = True
     approach_distance: float = .20
     stop_distance: float = .10
-    red_speed: float = .05
+    red_speed: float = .08
     settle_seconds: float = .3
     signal_timeout: float = 1.2
 
@@ -79,7 +79,7 @@ class TrafficCheckpointSettings:
             enabled=bool(values.get("enabled", True)),
             approach_distance=number("approach_distance", .20),
             stop_distance=number("stop_distance", .10),
-            red_speed=number("red_speed", .05),
+            red_speed=number("red_speed", .08),
             settle_seconds=number("settle_seconds", .3),
             signal_timeout=number("signal_timeout", values.get("frame_timeout", 1.2)))
 

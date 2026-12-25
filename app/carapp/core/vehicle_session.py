@@ -21,13 +21,14 @@ import threading
 import time
 
 from carapp.core.camera import DEFAULT_QUALITY, CameraStream, normalize_quality
+from carapp.core.drive_speed import MAX_DRIVE_SPEED
 from carapp.core.realtime_ros import RealtimeRosDelivery
 from carapp.core.rosbridge import RosBridge
 from carapp.core.vehicle_runtime import VehicleRuntime
 from carapp.model.state import CarState
 
 # 底盘指令上限；接车时由工厂按配置覆盖。超限直接拒绝而不是悄悄截断。
-DEFAULT_MAX_SPEED = .20
+DEFAULT_MAX_SPEED = MAX_DRIVE_SPEED
 DEFAULT_MAX_TURN = .80
 
 # 会话状态
@@ -508,7 +509,7 @@ class VehicleSession:
             return False
         if not all(math.isfinite(v) for v in (vx, vy, wz)):
             return False
-        if abs(vx) > self._max_speed + 1e-9 or abs(vy) > self._max_speed + 1e-9 \
+        if math.hypot(vx, vy) > self._max_speed + 1e-9 \
                 or abs(wz) > self._max_turn + 1e-9:
             self.log("拒绝超限指令：%s vx=%.2f vy=%.2f wz=%.2f" % (self.name, vx, vy, wz))
             return False

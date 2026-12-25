@@ -299,6 +299,7 @@ class SandboxNavigation:
                         f._notice('红绿灯检查点识别无法启动，已取消发车：%s'%exc,True)
                         continue
                 accepted=f.session.submit('follow_path',route.points,project_id=self.project.metadata['id'],pass_cost=cost,
+                    turn_profile=getattr(route, 'turn_profile', None),
                     verify_path=bool(self._config().get('navigation',{}).get('sandbox_verify_path',False)))
                 if accepted:
                     if not checkpoint_active:

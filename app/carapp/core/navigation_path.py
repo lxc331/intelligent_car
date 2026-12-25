@@ -17,6 +17,47 @@ def checked_path(points, limit=6000):
     return tuple(result)
 
 
+def world_to_grid(grid, x, y):
+    """Map-frame metres to continuous cell coordinates (origin can be rotated)."""
+    ox, oy, yaw = grid["origin"]
+    dx, dy = x - ox, y - oy
+    c, s = math.cos(yaw), math.sin(yaw)
+    resolution = grid["resolution"]
+    return (c * dx + s * dy) / resolution, (-s * dx + c * dy) / resolution
+
+
+def _segment_cells(start, end):
+    """Walk grid crossings exactly, including short passages between samples."""
+    x, y = start
+    dx, dy = end[0] - x, end[1] - y
+    col, row = math.floor(x), math.floor(y)
+    last_col, last_row = map(math.floor, end)
+    sx, sy = (1 if dx > 0 else -1), (1 if dy > 0 else -1)
+    while (col, row) != (last_col, last_row):
+        tx = (col + (dx > 0) - x) / dx if col != last_col else math.inf
+        ty = (row + (dy > 0) - y) / dy if row != last_row else math.inf
+        # At a corner the line enters the diagonal cell, not its neighbours.
+        if tx <= ty:
+            col += sx
+        if ty <= tx:
+            row += sy
+        yield col, row
+
+
+def check_centerline(path, grid):
+    """Only occupied cells of the trinary base map block a route, not unknowns."""
+    width, height, data = grid['width'], grid['height'], grid['data']
+    previous = None
+    for point in path:
+        current = world_to_grid(grid, *point[:2])
+        cells = (_segment_cells(previous, current) if previous is not None else
+                 ((math.floor(current[0]), math.floor(current[1])),))
+        for col, row in cells:
+            if 0 <= col < width and 0 <= row < height and data[row * width + col] == 100:
+                raise ValueError('路线中心线穿过底图障碍物，请调整路线')
+        previous = current
+
+
 def project_polyline(path, x, y):
     """Nearest point on a path: returns (arc length from the start, lateral gap)."""
     if not path:

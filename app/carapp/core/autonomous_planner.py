@@ -11,6 +11,7 @@ import time
 
 from carapp.core.navigation_path import (checked_path, interpolate, pose_clear,
                                          rounded_path, swept_clear)
+from carapp.core.road_smoothing import fixed_junctions, smooth_road_path
 
 
 DEFAULT_FOOTPRINT = (.20, .10, .09)
@@ -322,8 +323,9 @@ def _network_edge_data(network):
     return costs, headings, outgoing, incoming
 
 
-def _network_route(network, node_ids, algorithm, expanded, grid=None,
-                   footprint=DEFAULT_FOOTPRINT):
+def route_from_nodes(network, node_ids, algorithm, expanded=0, *, grid=None,
+                     footprint=DEFAULT_FOOTPRINT, keepout=None):
+    """Use the same centreline for planning and reloading; legacy mask/body args are ignored."""
     node_ids = tuple(int(node_id) for node_id in node_ids)
     if len(node_ids) < 2:
         raise ValueError("路网路线至少需要两个节点")
@@ -333,20 +335,26 @@ def _network_route(network, node_ids, algorithm, expanded, grid=None,
     route_length = network.path_length(node_ids)
     step = max(.05, min(.15, route_length / 5_000.))
     path = checked_path(network.dense_path(node_ids, step=step))
-    if grid is not None and not swept_clear(
-            grid, path, footprint, 65):
-        raise ValueError("沿有向路网的路线无法通过车体扫掠校验")
-    return PlanResult(PlannedRoute(
-        algorithm, path, _path_length(path), expanded, node_ids))
+    if grid is not None:
+        vertices = [network.node(i).pose for i in node_ids]
+        path = smooth_road_path(path, vertices, grid=grid, centerline_only=True,
+                                fixed=fixed_junctions(network, node_ids))
+    return PlannedRoute(algorithm, path, _path_length(path), expanded, node_ids)
+
+
+def _network_route(network, node_ids, algorithm, expanded, grid=None,
+                   footprint=DEFAULT_FOOTPRINT, keepout=None):
+    return PlanResult(route_from_nodes(network, node_ids, algorithm, expanded,
+                                       grid=grid, footprint=footprint, keepout=keepout))
 
 
 def plan_network_hybrid_a_star(network, start, goal, *, grid=None,
-                               footprint=DEFAULT_FOOTPRINT):
+                               footprint=DEFAULT_FOOTPRINT, keepout=None):
     """Hybrid A* over the directed road graph.
 
     States retain the incoming tangent angle, so choosing an outgoing edge can
-    include a turn penalty. The route is still emitted exclusively by
-    ``RoadNetwork.dense_path`` and therefore cannot leave a directed edge.
+    include a turn penalty. The directed edge sequence is unchanged by the
+    optional, obstacle-checked transitions at its junctions.
     """
     start, goal = int(start), int(goal)
     network.node(start)
@@ -402,11 +410,11 @@ def plan_network_hybrid_a_star(network, start, goal, *, grid=None,
     states.append(start_state)
     node_ids = tuple(item[0] for item in reversed(states))
     return _network_route(
-        network, node_ids, "hybrid", expanded, grid=grid, footprint=footprint)
+        network, node_ids, "hybrid", expanded, grid=grid, footprint=footprint, keepout=keepout)
 
 
 def plan_network_bfs(network, start, goal, *, grid=None,
-                     footprint=DEFAULT_FOOTPRINT):
+                     footprint=DEFAULT_FOOTPRINT, keepout=None):
     """Fewest-directed-edge search that never leaves the road network."""
     start, goal = int(start), int(goal)
     network.node(start)
@@ -435,11 +443,11 @@ def plan_network_bfs(network, start, goal, *, grid=None,
         node_ids.append(previous[node_ids[-1]])
     node_ids.reverse()
     return _network_route(
-        network, node_ids, "bfs", expanded, grid=grid, footprint=footprint)
+        network, node_ids, "bfs", expanded, grid=grid, footprint=footprint, keepout=keepout)
 
 
 def plan_network_a_star(network, start, goal, *, grid=None,
-                        footprint=DEFAULT_FOOTPRINT):
+                        footprint=DEFAULT_FOOTPRINT, keepout=None):
     """Shortest directed-edge A* using route length and Euclidean heuristic."""
     start, goal = int(start), int(goal)
     network.node(start)
@@ -479,11 +487,11 @@ def plan_network_a_star(network, start, goal, *, grid=None,
         node_ids.append(previous[node_ids[-1]])
     node_ids.reverse()
     return _network_route(
-        network, node_ids, "astar", expanded, grid=grid, footprint=footprint)
+        network, node_ids, "astar", expanded, grid=grid, footprint=footprint, keepout=keepout)
 
 
 def plan_network_candidates(network, start, goal, *, grid=None,
-                            footprint=DEFAULT_FOOTPRINT):
+                            footprint=DEFAULT_FOOTPRINT, keepout=None):
     """Return all three candidates, each restricted to directed road edges."""
     results = {}
     for key, planner in (
@@ -492,7 +500,7 @@ def plan_network_candidates(network, start, goal, *, grid=None,
             ("astar", plan_network_a_star)):
         try:
             results[key] = planner(
-                network, start, goal, grid=grid, footprint=footprint)
+                network, start, goal, grid=grid, footprint=footprint, keepout=keepout)
         except Exception as exc:
             results[key] = PlanResult(error="%s %s" % (PLANNER_LABELS[key], exc))
     return results

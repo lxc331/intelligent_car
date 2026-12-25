@@ -103,6 +103,30 @@ class SandboxTests(unittest.TestCase):
         route = plan_route(project, (.5, .5, 0.), 1)
         self.assertTrue(any(point[1] > .65 for point in route.points))
 
+    def test_road_entry_smooths_only_unmarked_junctions_and_keeps_approach_heading(self):
+        from carapp.core.road_network import RoadNetwork, RoadNode
+
+        grid = dict(width=50, height=50, resolution=.05, origin=(0., 0., 0.), data=[0]*2500)
+        project = types.SimpleNamespace(
+            network=RoadNetwork([RoadNode(0, .5, .5, to=(1,), turns=((1, 'right'),)),
+                                 RoadNode(1, 1., .5, to=(2,)),
+                                 RoadNode(2, 1., 1.2, to=(3,), traffic_light=True),
+                                 RoadNode(3, 1.6, 1.2)]),
+            keepout=types.SimpleNamespace(grid=grid), localization=types.SimpleNamespace(grid=grid),
+            metadata={'narrow_enabled': True, 'edge_widths': {'0:1': .5, '1:2': .5, '2:3': .5}})
+        route = plan_route(project, (.5, .6, 0.), 3)
+        self.assertEqual(route.nodes, (0, 1, 2, 3))
+        self.assertRegex(route.turn_profile, r'^\?+R+S+$')
+        self.assertEqual(len(route.turn_profile), len(route.points)-1)
+        self.assertRegex(plan_route(project, (.7, .5, 0.), 3).turn_profile, r'^\?*R+S+$')
+        self.assertAlmostEqual(route.points[0][2], -math.pi / 2)
+        xy = [point[:2] for point in route.points]
+        self.assertGreater(min(math.dist(p, (1., .5)) for p in xy), .005)
+        self.assertLess(min(math.dist(p, (1., 1.2)) for p in xy), 1e-9)
+        on_node = plan_route(project, (1., .5, 0.), 3)
+        self.assertAlmostEqual(on_node.points[0][2], math.pi / 2)
+        self.assertEqual(on_node.turn_profile, 'S' * (len(on_node.points)-1))
+
     def _blocked_feature(self):
         import json
         from carapp.config import DEFAULTS
@@ -517,6 +541,35 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(route_payload(remote)['pass_cost'],253)
         remote.close()
 
+    def test_turn_profile_survives_upload_and_owner_validation(self):
+        import base64
+        from carapp.core.navigation_runtime import NavigationRuntime
+
+        remote = FakeRemote()
+        self.addCleanup(remote.close)
+        remote.start(MAP)
+        remote.operations.clear()
+        path = [(i/20., 0., 0.) for i in range(5)]
+        with self.assertRaisesRegex(ValueError, '转向分类'):
+            remote.follow_path(path, project_id='test', turn_profile='LR')
+        self.assertFalse(remote.operations)
+        remote.follow_path(path, project_id='test', turn_profile='?SRL')
+        values = remote.operations[-1][1]['values']
+        raw = b''.join(base64.b64decode(v['chunk']) for op, v in remote.operations
+                       if op == 'upload' and v['name'] == values['path_file'])
+        owner = NavigationRuntime.__new__(NavigationRuntime)
+        owner.goal_handle = None
+        owner._navigation_accept_pending = False
+        owner._check_road = Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            owner.root = Path(folder)
+            (owner.root / 'project.json').write_text('{"id":"test"}')
+            (owner.root / values['path_file']).write_bytes(raw)
+            owner._request(dict(op='follow_path', epoch=1, values=values))
+        request, received = owner._check_road.call_args.args
+        self.assertEqual(request['turn_profile'], '?SRL')
+        self.assertEqual(checked_path(received), tuple(path))
+
     def test_road_profile_keeps_separate_localization_map(self):
         params=navigation_parameters({}, {}, '/tmp/test/map.yaml', .04)
         road_parameters(params,'/tmp/test',.04)
@@ -564,7 +617,7 @@ class SandboxTests(unittest.TestCase):
         self.assertGreaterEqual(follow['regulated_linear_scaling_min_radius'],.20)
         self.assertGreaterEqual(
             params['controller_server']['ros__parameters']['controller_frequency'],15.)
-        self.assertLessEqual(follow['rotate_to_heading_min_angle'],.2)
+        self.assertAlmostEqual(follow['rotate_to_heading_min_angle'], math.radians(30.))
         self.assertGreaterEqual(follow['rotate_to_heading_angular_vel'],.4)
         # RPP's costmap collision check cannot pass in a 25–27 cm corridor: the
         # footprint half-width is 0.105 m, inscribed inflation starts 0.115 m

@@ -87,10 +87,25 @@ class NavigationValidationTests(unittest.TestCase):
         for value in (math.nan,math.inf,-math.inf):
             with self.assertRaises(ValueError):
                 target_values(value,0,0)
-        for speed in (.019,.151,math.nan):
+        for speed in (.019,.351,math.nan,math.inf):
             with self.assertRaises(ValueError):
                 remote.start(MAP,speed=speed)
+            with self.assertRaises(ValueError):
+                navigation_parameters({}, {}, 'map.yaml', speed)
         self.assertFalse(remote.operations)
+
+    def test_new_speeds_reach_prepare_start_and_controller(self):
+        for speed in (.20, .25, .35):
+            with self.subTest(speed=speed):
+                remote = FakeRemote()
+                self.addCleanup(remote.close)
+                remote.start(MAP, speed=speed)
+                calls = dict(remote.operations)
+                self.assertEqual(calls['prepare']['navigation_speed'], speed)
+                self.assertEqual(calls['start']['speed'], speed)
+                params = navigation_parameters({}, {}, 'map.yaml', speed)
+                follow = params['controller_server']['ros__parameters']['FollowPath']
+                self.assertEqual((follow['max_vel_x'], follow['max_speed_xy']), (speed, speed))
 
     def test_parked_at_an_angle_can_still_start_navigation(self):
         """Nav2 turns to the path heading itself; only a backwards start is refused."""
@@ -192,7 +207,8 @@ class NavigationRemoteTests(unittest.TestCase):
         self.assertTrue(all(len(base64.b64decode(value['chunk'])) <= 32768 for value in uploads))
         start = next(value for operation,value in remote.operations if operation=='start')
         self.assertEqual(set(start['files']),{'map.yaml','map.pgm','runtime.py','road_runtime.py',
-                                              'joint_avoidance.py','config_builder.py',
+                                              'joint_avoidance.py','joint_curve.py','joint_runtime.py',
+                                              'path_rules.py','config_builder.py','drive_speed.py','route_speed.py',
                                               'navigation.launch.py'})
         self.assertTrue(all(len(value['sha256'])==64 for value in start['files'].values()))
         with self.assertRaises(NavigationRemoteError):
@@ -220,7 +236,9 @@ class NavigationRemoteTests(unittest.TestCase):
         remote = FakeRemote()
         remote._lease_exists = True
         remote._motion_allowed = True
+        ticket = remote.capture_intent()
         result = remote.joint_avoid(speed=.06, angular_speed=.35)
+        self.assertEqual(remote.capture_intent(), ticket)
         self.assertEqual(result['goal_state'], 'navigating')
         operations = [name for name, _values in remote.operations]
         self.assertEqual(operations[-2:], ['heartbeat', 'joint_avoid'])
@@ -404,6 +422,32 @@ class NavigationRemoteTests(unittest.TestCase):
 class HeartbeatCommandTests(unittest.TestCase):
     """心跳每 0.3 s 一次：不能每次都上行 12 KB 的完整 RPC 脚本。"""
 
+    def test_both_lease_scripts_accept_fast_ramp_and_reject_overspeed(self):
+        import tempfile
+        import sys
+        # Run exactly the lease-writing branch locally, without SSH, ROS or POSIX locks.
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(sys.modules, {'fcntl': Mock()}), patch('builtins.print'):
+            session = Path(folder) / ('carapp_nav_' + 'a' * 32)
+            session.mkdir()
+            for script in (HEARTBEAT_SCRIPT, REMOTE_SCRIPT):
+                code = compile(script.replace('/tmp/carapp_nav_', Path(folder).as_posix()
+                                              + '/carapp_nav_'), 'offline lease', 'exec')
+                request = dict(token='a' * 32, op='heartbeat', epoch=1, allow=True,
+                               navigation_speed=.35, traffic_enabled=True, traffic_speed_limit=.225)
+                with patch.object(sys, 'argv', ['offline', json.dumps(request)]):
+                    exec(code, {})
+                lease = json.loads((session / 'lease.json').read_text())
+                self.assertTrue(lease['allow'])
+                self.assertEqual(lease['navigation_speed'], .35)
+                self.assertEqual(lease['traffic_speed_limit'], .225)
+                for field in ('navigation_speed', 'traffic_speed_limit'):
+                    invalid = dict(request, **{field: .351})
+                    with patch.object(sys, 'argv', ['offline', json.dumps(invalid)]), \
+                            self.assertRaises(ValueError):
+                        exec(code, {})
+                self.assertEqual(json.loads((session / 'lease.json').read_text()), lease)
+
     def test_heartbeat_and_revoke_use_the_compact_script(self):
         for operation in ('heartbeat', 'revoke'):
             command = remote_command(operation, token='a' * 32, epoch=1,
@@ -423,11 +467,12 @@ class HeartbeatCommandTests(unittest.TestCase):
     def test_live_speed_uses_the_heartbeat_without_starting_a_new_epoch(self):
         remote = NavigationRemote('unused.invalid', 'user')
         epoch = remote.capture_intent()
-        self.assertTrue(remote.set_speed(.12))
-        intent = remote._intent()
-        self.assertAlmostEqual(intent['navigation_speed'], .12)
-        self.assertEqual(remote.capture_intent(), epoch)
-        for bad in (.019, .151, math.nan):
+        for speed in (.12, .20, .25, .35, .10):
+            self.assertTrue(remote.set_speed(speed))
+            intent = remote._intent()
+            self.assertAlmostEqual(intent['navigation_speed'], speed)
+            self.assertEqual(remote.capture_intent(), epoch)
+        for bad in (.019, .351, math.nan, math.inf):
             with self.assertRaises(ValueError):
                 remote.set_speed(bad)
 
@@ -566,7 +611,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertEqual(runtime.detail, '控制心跳中断约 2.4 秒')
         self.assertEqual(runtime.revoke_reason, '控制心跳中断约 2.4 秒')
 
-    def test_joint_avoid_can_recover_a_canceled_goal_from_retained_path(self):
+    def test_joint_avoid_cannot_revive_a_canceled_goal_from_a_stale_path(self):
         runtime = self.runtime()
         runtime._joint = None
         runtime._resume_path = None
@@ -579,11 +624,11 @@ class RuntimeBoundaryTests(unittest.TestCase):
         runtime.cancel_future = None
         runtime._zero = Mock()
         runtime._reply = Mock()
-        runtime._start_joint_avoid(dict(
-            epoch=5, values=dict(speed=.06, angular_speed=.35)))
-        self.assertEqual(runtime.goal_state, 'joint_stopping')
-        self.assertIsNotNone(runtime._joint)
-        self.assertTrue(runtime._joint_cancel_done)
+        with self.assertRaisesRegex(RuntimeError, '原导航目标'):
+            runtime._start_joint_avoid(dict(
+                epoch=5, values=dict(speed=.06, angular_speed=.35)))
+        self.assertEqual(runtime.goal_state, 'canceled')
+        self.assertIsNone(runtime._joint)
 
     def test_joint_avoid_cannot_resurrect_an_explicitly_stopped_route(self):
         runtime = self.runtime()
