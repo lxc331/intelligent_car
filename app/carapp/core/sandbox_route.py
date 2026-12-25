@@ -2,7 +2,8 @@
 from dataclasses import dataclass
 import math
 from carapp.core.road_network import RoadNetwork,RoadNode
-from carapp.core.navigation_path import interpolate,rounded_path,swept_clear
+from carapp.core.navigation_path import interpolate, swept_clear
+from carapp.core.road_smoothing import fixed_junctions, smooth_road_path
 
 
 @dataclass(frozen=True)
@@ -14,6 +15,29 @@ class RoadRoute:
 
 
 MAX_EDGE_MIN_WIDTH=.20
+
+
+def _joined_route(current, entry, graph, ids, observed, keepout, footprint):
+    """Keep the actual approach heading for the existing U-turn guard."""
+    first = entry[0]
+    follow = graph.dense_path(ids, step=.03) if len(ids) > 1 else ()
+    # The projection may already be the target of the first edge.
+    # In that case the incoming edge is behind us, not our departure heading.
+    path = follow if len(entry) == 1 and follow else entry + follow[1:]
+    labels = ids if len(entry) == 1 else (None,) + ids
+    vertices = [first] + [graph.node(i).pose for i in labels[1:]]
+    if math.dist(current[:2], first[:2]) > 1e-6:
+        yaw = math.atan2(first[1] - current[1], first[0] - current[0])
+        connector = interpolate(((current[0], current[1], yaw), first))
+        path = connector if len(path) == 1 else connector[:-1] + path
+        vertices.insert(0, current)
+        labels = (None,) + labels
+    fixed = fixed_junctions(graph, labels)
+    if len(labels) > 1 and labels[1] is None:
+        fixed.add(1)  # Preserve the exact projection, possibly a stop at a light.
+    return smooth_road_path(path, vertices, grid=observed, keepout=keepout,
+                            footprint=footprint, fixed=fixed)
+
 
 def plan_route(project,current,goal,*,blocked=(),max_entry=.25,footprint=None):
     source=project.network;keepout=project.keepout.grid;observed=project.localization.grid
@@ -43,10 +67,10 @@ def plan_route(project,current,goal,*,blocked=(),max_entry=.25,footprint=None):
             try:ids=graph.shortest_path(target,goal)
             except ValueError:continue
             entry=edge_points[edge_points.index(nearest):]
-            follow=graph.dense_path(ids,step=.03) if len(ids)>1 else ()
-            vertices=[current]+list(entry)+list(follow[1:])
-            path=rounded_path(vertices)
-            if not swept_clear(keepout,path,footprint) or not swept_clear(observed,path,footprint):continue
+            try:
+                path = _joined_route(current, entry, graph, ids, observed, keepout, footprint)
+            except ValueError:
+                continue
             distance=sum(math.dist(a[:2],b[:2]) for a,b in zip(path,path[1:]))
             edges=((first.id,target),)+tuple(zip(ids,ids[1:]))
             candidates.append(RoadRoute(path,(first.id,)+ids,edges,distance))

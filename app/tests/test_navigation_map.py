@@ -250,6 +250,25 @@ class NavigationMapUITests(unittest.TestCase):
         self.assertTrue(self.panel.canvas.find_withtag("nav_route"))
         self.assertFalse(self.panel.canvas.find_withtag("nav_drawn"))
 
+    def test_final_dots_keep_labels_but_do_not_overlay_the_raw_corner(self):
+        network = parse_road_network("waypoints:\n"
+            "  - id: 0\n    pose: [2.05, 3.05]\n    to: [1]\n"
+            "  - id: 1\n    pose: [2.3, 3.05]\n    to: [2]\n"
+            "  - id: 2\n    pose: [2.3, 3.25]\n    to: []\n")
+        self.panel.set_network(network)
+        self.panel.set_dots([(n.x, n.y, n.id) for n in network], final=True)
+        self.panel.set_fitted(((2.05, 3.05), (2.25, 3.06), (2.29, 3.1), (2.3, 3.25)))
+        self.panel.on_tick()
+        self.assertTrue(self.panel.canvas.find_withtag('nav_fitted'))
+        self.assertFalse(self.panel.canvas.find_withtag('nav_route'))
+        tags = self.panel.canvas.find_withtag('nav_dots')
+        self.assertTrue(tags)
+        self.assertNotIn('line', [self.panel.canvas.type(item) for item in tags])
+        self.panel.clear_route_overlays()
+        self.panel.on_tick()
+        self.assertFalse(self.panel.canvas.find_withtag('nav_dots'))
+        self.assertFalse(self.panel.canvas.find_withtag('nav_fitted'))
+
     def test_right_to_left_edges_put_the_arrow_at_the_target_endpoint(self):
         network = parse_road_network("waypoints:\n"
             "  - id: 0\n    pose: [2.4, 3.15]\n    to: [1]\n"

@@ -80,7 +80,7 @@ class NavigationSession:
                 return False
             if operation in ("plan", "initial_pose", "navigate", "follow_path") and self._state["motion_active"]:
                 return False
-            if operation in ("navigate", "follow_path"):
+            if operation in ("navigate", "follow_path", "joint_avoid"):
                 # Bind acceptance to the adapter epoch before starting a
                 # worker; cancellation can otherwise overtake method entry.
                 capture = getattr(self.remote, "capture_intent", None)

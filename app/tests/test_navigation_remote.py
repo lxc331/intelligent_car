@@ -192,7 +192,8 @@ class NavigationRemoteTests(unittest.TestCase):
         self.assertTrue(all(len(base64.b64decode(value['chunk'])) <= 32768 for value in uploads))
         start = next(value for operation,value in remote.operations if operation=='start')
         self.assertEqual(set(start['files']),{'map.yaml','map.pgm','runtime.py','road_runtime.py',
-                                              'joint_avoidance.py','config_builder.py',
+                                              'joint_avoidance.py','joint_curve.py','joint_runtime.py',
+                                              'path_rules.py','config_builder.py',
                                               'navigation.launch.py'})
         self.assertTrue(all(len(value['sha256'])==64 for value in start['files'].values()))
         with self.assertRaises(NavigationRemoteError):
@@ -220,7 +221,9 @@ class NavigationRemoteTests(unittest.TestCase):
         remote = FakeRemote()
         remote._lease_exists = True
         remote._motion_allowed = True
+        ticket = remote.capture_intent()
         result = remote.joint_avoid(speed=.06, angular_speed=.35)
+        self.assertEqual(remote.capture_intent(), ticket)
         self.assertEqual(result['goal_state'], 'navigating')
         operations = [name for name, _values in remote.operations]
         self.assertEqual(operations[-2:], ['heartbeat', 'joint_avoid'])
@@ -566,7 +569,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertEqual(runtime.detail, '控制心跳中断约 2.4 秒')
         self.assertEqual(runtime.revoke_reason, '控制心跳中断约 2.4 秒')
 
-    def test_joint_avoid_can_recover_a_canceled_goal_from_retained_path(self):
+    def test_joint_avoid_cannot_revive_a_canceled_goal_from_a_stale_path(self):
         runtime = self.runtime()
         runtime._joint = None
         runtime._resume_path = None
@@ -579,11 +582,11 @@ class RuntimeBoundaryTests(unittest.TestCase):
         runtime.cancel_future = None
         runtime._zero = Mock()
         runtime._reply = Mock()
-        runtime._start_joint_avoid(dict(
-            epoch=5, values=dict(speed=.06, angular_speed=.35)))
-        self.assertEqual(runtime.goal_state, 'joint_stopping')
-        self.assertIsNotNone(runtime._joint)
-        self.assertTrue(runtime._joint_cancel_done)
+        with self.assertRaisesRegex(RuntimeError, '原导航目标'):
+            runtime._start_joint_avoid(dict(
+                epoch=5, values=dict(speed=.06, angular_speed=.35)))
+        self.assertEqual(runtime.goal_state, 'canceled')
+        self.assertIsNone(runtime._joint)
 
     def test_joint_avoid_cannot_resurrect_an_explicitly_stopped_route(self):
         runtime = self.runtime()

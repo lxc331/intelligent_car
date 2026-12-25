@@ -168,6 +168,11 @@ class NavigationRemote(MappingRemote):
                         if not math.isfinite(limit) or not 0. < limit <= .15:
                             raise ValueError('交通场景速度限制无效')
                     result.update(traffic_enabled=enabled, traffic_speed_limit=limit)
+                    # Vision is a short-lived permission, not a motion request.
+                    # The owner's scan decides both distance thresholds locally.
+                    cone = interlock.get('joint_cone')
+                    if cone and self._motion_allowed and self._clock_offset is not None:
+                        result['joint_cone'] = dict(cone, until=cone['until'] + self._clock_offset)
                 except Exception:
                     # An enabled interlock must not fail open because its
                     # camera worker or state provider is temporarily unavailable.
@@ -269,14 +274,16 @@ class NavigationRemote(MappingRemote):
         files['runtime.py'] = (folder/'navigation_runtime.py').read_bytes()
         files['road_runtime.py'] = (folder/'sandbox_runtime.py').read_bytes()
         files['joint_avoidance.py'] = (folder/'joint_avoidance.py').read_bytes()
+        files['joint_curve.py'] = (folder/'joint_curve.py').read_bytes()
+        files['joint_runtime.py'] = (folder/'joint_runtime.py').read_bytes()
+        files['path_rules.py'] = (folder/'navigation_path.py').read_bytes()
         files['config_builder.py'] = (folder/'navigation_config.py').read_bytes()
         files['navigation.launch.py'] = LAUNCH_SOURCE.encode('utf8')
         if 'project_id' in map_bundle:
             files['keepout.yaml']=map_bundle['keepout_yaml'].encode('utf8')
             files['keepout.pgm']=map_bundle['keepout_bytes']
             files['project.json']=json.dumps({'id':map_bundle['project_id']}).encode()
-            for source,target in [('sandbox_navconfig.py','road_config.py'),('navigation_path.py','path_rules.py')]:
-                files[target]=(folder/source).read_bytes()
+            files['road_config.py'] = (folder/'sandbox_navconfig.py').read_bytes()
         with self._lock:
             if self._lease_exists:
                 raise NavigationRemoteError('导航服务已启动，请先结束再重新载入地图')
@@ -424,7 +431,7 @@ class NavigationRemote(MappingRemote):
                 self.request_cancel()
                 raise
 
-    def joint_avoid(self, *, speed=.06, angular_speed=.35):
+    def joint_avoid(self, *, speed=.10, angular_speed=.55, intent_epoch=None):
         """Ask the car runtime to take over the retained route and avoid once."""
         speed = float(speed)
         angular_speed = float(angular_speed)
@@ -436,15 +443,20 @@ class NavigationRemote(MappingRemote):
             if not self._lease_exists or self._clock_offset is None:
                 raise NavigationRemoteError("请先启动导航服务并确认定位")
             with self._intent_lock:
-                self._intent_epoch += 1
+                if not self._motion_allowed or (intent_epoch is not None and intent_epoch != self._intent_epoch):
+                    raise NavigationRemoteError('原路线已取消，不能重新授予避障运动许可')
                 epoch = self._intent_epoch
-                self._motion_allowed = True
             try:
                 self._remote("heartbeat", timeout=5, **self._intent())
-                return self._remote(
+                if self.capture_intent() != epoch:
+                    raise NavigationRemoteError('联合避障请求已取消')
+                result = self._remote(
                     "joint_avoid",
                     values=dict(speed=speed, angular_speed=angular_speed),
                     epoch=epoch, request_timeout=12, timeout=18)
+                if self.capture_intent() != epoch:
+                    raise NavigationRemoteError('联合避障请求已取消')
+                return result
             except Exception:
                 with self._intent_lock:
                     if self._intent_epoch == epoch:

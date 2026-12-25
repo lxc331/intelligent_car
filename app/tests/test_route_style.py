@@ -269,6 +269,60 @@ class RouteStyleTests(unittest.TestCase):
         self.assertTrue(any(point[1] > .3 for point in self.feature.fitted_path))
         self.assertEqual(self.feature.drawn_line, ((.1, .2), (.6, .2)))
 
+    def test_zero_corner_radius_keeps_dotted_junction_on_a_clear_road(self):
+        self.dots((.4, .6), (1., .6), (1., 1.4))
+        self.app.cfg['navigation']['corner_radius'] = 0.
+        grid = self.auto_bundle()
+        self.feature.sandbox.project = types.SimpleNamespace(
+            metadata={'id': 'project'}, keepout=types.SimpleNamespace(grid=grid))
+        with patch('carapp.features.navigation.valid_target', return_value=True), \
+                patch.object(self.feature, '_try_auto_initial_pose', return_value=False):
+            self.assertTrue(self.feature.finish_dots())
+        self.assertIn((1., .6), self.feature.map_panel.fitted)
+
+    def test_rounded_dots_match_loaded_plan_preview_and_submission(self):
+        self.dots((.4, .6), (1., .6), (1., 1.4))
+        grid = self.auto_bundle()
+        self.feature.network = RoadNetwork([
+            RoadNode(45, .4, .6, to=(46,)), RoadNode(46, 1., .6, to=(47,)),
+            RoadNode(47, 1., 1.4)])
+        self.feature.sandbox.project = types.SimpleNamespace(
+            metadata={'id': 'project'}, keepout=types.SimpleNamespace(grid=grid))
+        with patch('carapp.features.navigation.valid_target', return_value=True), \
+                patch.object(self.feature, '_try_auto_initial_pose', return_value=False):
+            self.assertTrue(self.feature.finish_dots())
+            path = self.feature.fitted_path
+            self.assertEqual(self.feature.map_panel.fitted, tuple(p[:2] for p in path))
+            self.assertNotIn((1., .6), self.feature.map_panel.fitted)
+            self.assertTrue(self.feature._apply_loaded_auto((45, 46, 47), 'astar'))
+        self.assertEqual(path, self.feature.fitted_path)
+        self.assertEqual(path, self.feature.auto_candidates['astar'])
+        with patch.object(self.feature, 'ready_blockers', return_value=[]), \
+                patch.object(self.feature, '_busy', return_value=False), \
+                patch.object(self.feature.model, 'snapshot', return_value={'pose': path[0]}), \
+                patch.object(self.feature._task(), 'begin_cruise'):
+            self.assertTrue(self.feature.launch_route())
+            self.assertEqual(self.session.calls[-1][0], ('follow_path', path))
+            self.session.calls.clear()
+            grid['data'] = [0] * 400
+            grid['data'][6 * 20 + 2] = 100
+            with patch.object(self.feature.model, 'snapshot', return_value={'pose': (.25, .6, 0.)}):
+                self.assertFalse(self.feature.launch_route())
+            self.assertIn('道路边界', self.feature._status_text)
+            self.assertFalse(self.session.calls)
+
+    def test_old_dot_labels_allow_missing_ids_but_reject_misaligned_checkpoints(self):
+        self.auto_bundle()
+        self.feature.network = RoadNetwork([RoadNode(45, .4, .6),
+                                            RoadNode(47, 1., 1.4, traffic_light=True)])
+        points = ((.4, .6), (1., .6), (1., 1.4))
+        with patch('carapp.features.navigation.valid_target', return_value=True), \
+                patch.object(self.feature, '_try_auto_initial_pose', return_value=False):
+            self.assertTrue(self.feature._apply_dotted(points, labels=(45, None, 47)))
+            self.assertEqual(self.feature.route_checkpoints, (TrafficCheckpoint(47, 1., 1.4),))
+            self.assertFalse(self.feature._apply_dotted(points, labels=(45, 47)))
+            self.assertEqual(self.feature.route_labels, (45, None, 47))
+
     def test_checkpoint_initialization_failure_cancels_before_follow_path(self):
         self.feature.route_kind = "dots"
         self.feature.fitted_path = ((.1, .2, 0.), (.6, .2, 0.))

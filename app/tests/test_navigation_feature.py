@@ -907,6 +907,19 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertEqual(self.feature.ctx.cfg["navigation"]["startup"]["project_path"],
                          "savedMap/sandbox_nav_ready_20261101/sandbox.json")
 
+    def test_save_uses_portable_paths_only_for_bundled_maps(self):
+        from carapp.config import APP_DIR
+        project = Path(APP_DIR) / "savedMap" / "sandbox_track_20261102" / "sandbox.json"
+        external_map = Path(APP_DIR).parent / "other" / "map.yaml"
+        self.feature.project_path.set(str(project))
+        self.feature.map_path.set(str(external_map))
+        with patch("carapp.features.navigation.save_preferences"), \
+                patch.object(self.feature, "_restart_auto_start"):
+            saved = self.feature._save_startup_config(silent=True)
+        self.assertEqual(saved["project_path"], "savedMap/sandbox_track_20261102/sandbox.json")
+        self.assertEqual(Path(self.feature._resolve_path(saved["project_path"])), project)
+        self.assertEqual(saved["map_path"], str(external_map))
+
     def test_saving_keeps_both_paths_and_reports_the_load_order(self):
         """两项都能配、都能生效：先地图后工程，不再清空或拒绝。"""
         import os

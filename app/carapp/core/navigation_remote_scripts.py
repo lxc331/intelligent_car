@@ -33,7 +33,7 @@ with (root/"intent.lock").open("a") as lock:
    if not math.isfinite(ns) or not .02<=ns<=.15:raise ValueError("Invalid navigation speed")
   atomic(root/"lease.json",dict(epoch=epoch,allow=allow,at=now,expires=min(now+2.,expires),
          paused=bool(p.get("paused")) and traffic,pause_reason=str(p.get("pause_reason",""))[:200],
-         traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns))
+         traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns,joint_cone=p.get("joint_cone") if allow else None))
 print(json.dumps(dict(connected=True,renewed=True,server_monotonic=time.monotonic())))
 '''
 
@@ -80,7 +80,8 @@ def lease(allow=False):
     if not math.isfinite(ns) or not .02<=ns<=.15:raise ValueError('Invalid navigation speed')
    atomic(root/'lease.json',dict(epoch=epoch,allow=bool(allow),at=now,expires=min(now+2.,expires),
           paused=bool(p.get('paused')) and traffic,pause_reason=str(p.get('pause_reason',''))[:200],
-          traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns))
+          traffic_enabled=traffic,traffic_speed_limit=speed_limit,navigation_speed=ns,
+          joint_cone=p.get('joint_cone') if allow else None))
 
 def source_env():
  found=False
@@ -239,7 +240,8 @@ elif op=='prepare':
  output(dict(root=str(root),server_monotonic=time.monotonic(),temporary_paths=[str(root)]))
 elif op=='upload':
  if p['name'] not in ('map.yaml','map.pgm','runtime.py','config_builder.py','navigation.launch.py',
-                      'road_runtime.py','joint_avoidance.py','keepout.yaml','keepout.pgm',
+                      'road_runtime.py','joint_avoidance.py','joint_curve.py','joint_runtime.py',
+                      'keepout.yaml','keepout.pgm',
                       'project.json','road_config.py','path_rules.py') and not re.fullmatch(r'route_[a-f0-9]{32}\.json',p['name']):
   raise ValueError('Unexpected session filename')
  path=root/p['name']; data=base64.b64decode(p['chunk'],validate=True)

@@ -45,6 +45,7 @@ class NavigationMapPanel(MapPanel):
         self._drawing = ()
         # 打点法：单链表的点列（由 NavigationFeature 维护），这里只负责显示。
         self.dots = ()
+        self._dots_final = False
         # 自主规划：三条候选线同时保留，selected 只控制线宽和颜色。
         self.auto_candidates = {}
         self.auto_selected = None
@@ -96,6 +97,7 @@ class NavigationMapPanel(MapPanel):
         self.drawn = self.fitted = self.snapped = ()
         self._drawing = ()
         self.dots = ()
+        self._dots_final = False
         self.auto_candidates = {}
         self.auto_selected = None
         self.set_localization(False, "请启动导航定位，并标定实际位置与朝向")
@@ -181,7 +183,7 @@ class NavigationMapPanel(MapPanel):
         self.snapped = self._xy(points)
         self._render_key = None
 
-    def set_dots(self, points):
+    def set_dots(self, points, *, final=False):
         """打点链表的点列（可带路网节点号和红绿灯标记）。"""
         result = []
         for point in points or ():
@@ -199,6 +201,7 @@ class NavigationMapPanel(MapPanel):
             else:
                 result.append((x, y, node_id))
         self.dots = tuple(result)
+        self._dots_final = bool(final and result)
         self._render_key = None
 
     def set_auto_candidates(self, candidates, selected=None):
@@ -342,6 +345,8 @@ class NavigationMapPanel(MapPanel):
         self.drawn = self.fitted = self.snapped = ()
         self._drawing = ()
         self.plan = ()
+        self.dots = ()
+        self._dots_final = False
         self.auto_candidates = {}
         self.auto_selected = None
         self.route = ()
@@ -392,7 +397,10 @@ class NavigationMapPanel(MapPanel):
                                     fill="#3d6b73", width=1,
                                     arrow="last", arrowshape=(8, 10, 4),
                                     tags="nav_network")
-        for source, target in route:
+        # A final route has its own validated geometry. Do not superimpose
+        # sharp graph edges on the rounded preview, even after switching cars.
+        show_edges = not (self.auto_selected or (self._dots_final and self.fitted))
+        for source, target in (route if show_edges else ()):
             if source in points and target in points:
                 samples = network.edge_points(source, target, step=.03)
                 flat = [value for x, y, _yaw in samples for value in self._point(x, y, geometry)]
@@ -439,7 +447,7 @@ class NavigationMapPanel(MapPanel):
         # 打点链：虚线逐段连接，节点带序号；绿色是起始点，红色是最新点。
         if self.dots:
             pixels = [self._point(point[0], point[1], geometry) for point in self.dots]
-            if len(pixels) > 1:
+            if len(pixels) > 1 and not self._dots_final:
                 path = dotted_path_on_network(
                     [(point[0], point[1]) for point in self.dots],
                     [point[2] for point in self.dots], self.network)
@@ -464,7 +472,7 @@ class NavigationMapPanel(MapPanel):
             "bfs": "#a98bff",
             "astar": "#5ad1a5",
         }
-        for key in PLANNER_KEYS:
+        for key in sorted(PLANNER_KEYS, key=lambda name: name == self.auto_selected):
             path = self.auto_candidates.get(key, ())
             if len(path) < 2:
                 continue

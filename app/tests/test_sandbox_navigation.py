@@ -103,6 +103,25 @@ class SandboxTests(unittest.TestCase):
         route = plan_route(project, (.5, .5, 0.), 1)
         self.assertTrue(any(point[1] > .65 for point in route.points))
 
+    def test_road_entry_smooths_only_unmarked_junctions_and_keeps_approach_heading(self):
+        from carapp.core.road_network import RoadNetwork, RoadNode
+
+        grid = dict(width=50, height=50, resolution=.05, origin=(0., 0., 0.), data=[0]*2500)
+        project = types.SimpleNamespace(
+            network=RoadNetwork([RoadNode(0, .5, .5, to=(1,)), RoadNode(1, 1., .5, to=(2,)),
+                                 RoadNode(2, 1., 1.2, to=(3,), traffic_light=True),
+                                 RoadNode(3, 1.6, 1.2)]),
+            keepout=types.SimpleNamespace(grid=grid), localization=types.SimpleNamespace(grid=grid),
+            metadata={'narrow_enabled': True, 'edge_widths': {'0:1': .5, '1:2': .5, '2:3': .5}})
+        route = plan_route(project, (.5, .6, 0.), 3)
+        self.assertEqual(route.nodes, (0, 1, 2, 3))
+        self.assertAlmostEqual(route.points[0][2], -math.pi / 2)
+        xy = [point[:2] for point in route.points]
+        self.assertGreater(min(math.dist(p, (1., .5)) for p in xy), .005)
+        self.assertLess(min(math.dist(p, (1., 1.2)) for p in xy), 1e-9)
+        on_node = plan_route(project, (1., .5, 0.), 3)
+        self.assertAlmostEqual(on_node.points[0][2], math.pi / 2)
+
     def _blocked_feature(self):
         import json
         from carapp.config import DEFAULTS

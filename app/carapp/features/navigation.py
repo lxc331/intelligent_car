@@ -15,7 +15,7 @@ from tkinter import filedialog, simpledialog, ttk
 from carapp.config import (APP_DIR, DEFAULTS, avoid_settings, joint_avoid_settings,
                            sandbox_footprint, save_preferences)
 from carapp.core.autonomous_planner import (PLANNER_KEYS, PLANNER_LABELS,
-                                            PlannedRoute, plan_network_candidates)
+                                            plan_network_candidates, route_from_nodes)
 from carapp.core.credentials import local_password
 from carapp.core.cruise_state import CruiseStateMachine
 from carapp.core.drawn_route import (clean_stroke, fit_stroke,
@@ -24,14 +24,14 @@ from carapp.core.laser_scan import LaserMonitor
 from carapp.core.joint_avoidance import (VisualRadarGate,
                                          joint_approach_speed_limit)
 from carapp.core.map_data import MapModel
-from carapp.core.navigation_path import (checked_path, interpolate, smooth_turns,
-                                         swept_clear)
+from carapp.core.navigation_path import checked_path, interpolate
 from carapp.core.network_editor import NetworkEditor
 from carapp.core.navigation_map import load_navigation_map, valid_target
 from carapp.core.navigation_record import NavigationRecord
 from carapp.core.navigation_remote import NavigationRemote
 from carapp.core.navigation_session import NavigationSession
 from carapp.core.road_network import find_road_network, load_road_network
+from carapp.core.road_smoothing import check_road_clear, fixed_junctions, smooth_road_path
 from carapp.core.route_chain import RouteChain, dotted_path_on_network
 from carapp.core.traffic_checkpoint import (TrafficCheckpointObserver,
                                             TrafficCheckpointSettings,
@@ -69,7 +69,7 @@ _NAV_FIELDS = frozenset((
     "start_traffic_checkpoint",
     "stop_traffic_checkpoint", "update_traffic_checkpoint",
     "cone_worker", "_cone_settings", "joint_gate", "_joint_requested",
-    "_joint_seen_active", "_joint_last_reason", "_joint_speed_limit", "update_joint_avoidance",
+    "_joint_seen_active", "_joint_last_reason", "_joint_speed_limit", "_joint_cone", "update_joint_avoidance",
     "motion_interlock",
     "_auto",
     "auto_start", "auto_goal", "auto_start_node", "auto_goal_node",
@@ -192,6 +192,7 @@ class NavigationTask(VehicleTask):
         self.cone_worker = None
         self._cone_settings = None
         self.joint_gate = VisualRadarGate(joint_avoid_settings(self.config()))
+        self._joint_cone = None
         self._joint_requested = False
         self._joint_seen_active = False
         self._joint_last_reason = ""
@@ -430,7 +431,7 @@ class NavigationTask(VehicleTask):
                   else base.get("reason") if base.get("blocked")
                   else checkpoint.get("reason") or base.get("reason")
                   or ("前方红色锥桶，联合避障减速" if joint_limit is not None else ""))
-        return dict(enabled=enabled, blocked=blocked,
+        return dict(enabled=enabled, blocked=blocked, joint_cone=getattr(self, '_joint_cone', None),
                     speed_limit=min(limits) if limits else None,
                     reason=reason, traffic_checkpoint=dict(checkpoint))
 
@@ -487,6 +488,7 @@ class NavigationTask(VehicleTask):
         self._joint_seen_active = False
         self._joint_last_reason = ""
         self._joint_speed_limit = None
+        self._joint_cone = None
         self.joint_gate.reset()
 
     def update_joint_avoidance(self):
@@ -494,6 +496,7 @@ class NavigationTask(VehicleTask):
         settings = joint_avoid_settings(self.config())
         if not settings.enabled or self.session is None:
             self._joint_speed_limit = None
+            self._joint_cone = None
             return {}
         remote = self.session.snapshot()
         phase = str(remote.get("goal_state") or "")
@@ -503,11 +506,18 @@ class NavigationTask(VehicleTask):
             and phase not in JOINT_INACTIVE_GOAL_STATES)
         if not self.engaged and not remote_active:
             self._joint_speed_limit = None
+            self._joint_cone = None
             return {}
         worker = self._ensure_cone_worker()
         if worker is None:
+            self._joint_cone = None
+            self._joint_speed_limit = None
             return {}
         now = time.monotonic()
+        if phase == 'joint_avoid' and not self._joint_requested:
+            self._joint_requested = True
+            self.sandbox.joint_avoid_started()
+            self._notice('视觉+雷达联合避障：正在向左沿四次曲线绕行。')
         if self._joint_requested:
             if phase in ("aborted", "error", "canceled"):
                 self._joint_requested = False
@@ -520,11 +530,7 @@ class NavigationTask(VehicleTask):
                     self._joint_seen_active = True
                 car_joint = remote.get("joint_avoid") or {}
                 sequence_done = bool(car_joint.get("done"))
-                # Submit returns before the car acknowledges joint_stopping, so
-                # the cached phase can still read "navigating". Only complete
-                # after the avoidance actually ran; otherwise the gate is
-                # re-armed mid-maneuver and a trigger then is dropped while
-                # latched, leaving every following cone unhandled.
+                # A stale navigation snapshot is not a completion acknowledgement.
                 seen_active = bool(getattr(self, "_joint_seen_active", False))
                 finished = (
                     phase == "joint_resuming"
@@ -542,8 +548,8 @@ class NavigationTask(VehicleTask):
                     else:
                         self._notice("视觉+雷达联合避障完成，继续剩余路线。")
         snapshot = worker.snapshot()
-        processed_at = (snapshot or {}).get("processed_at") or 0.
-        vision_fresh = bool(snapshot and now - processed_at <= .7)
+        frame_at = (snapshot or {}).get('received_at') or (snapshot or {}).get('processed_at') or 0.
+        vision_fresh = bool(snapshot and not snapshot.get('error') and 0. <= now - frame_at <= .7)
         objects = (snapshot or {}).get("objects") or ()
         cone_visible = any(getattr(item, "label", "") == "red_cone"
                            for item in objects)
@@ -552,67 +558,33 @@ class NavigationTask(VehicleTask):
         radar_fresh = bool(not laser.get("error") and received_at
                            and now - received_at <= .55)
         joint_front_distance = laser.get("joint_front_distance")
-        trigger = self.joint_gate.observe(
-            cone_visible=cone_visible,
-            front_distance=joint_front_distance,
-            now=now,
-            vision_fresh=vision_fresh,
-            radar_fresh=radar_fresh)
-        gate_state = self.joint_gate.snapshot()
+        # Desktop confirmation is carried on the existing heartbeat. Only the
+        # owner may latch the trigger, against its current, distinct laser scans.
+        self.joint_gate.observe(
+            cone_visible=cone_visible, front_distance=joint_front_distance,
+            now=now, vision_fresh=vision_fresh, frame_at=frame_at,
+            radar_fresh=radar_fresh, trigger_enabled=False)
+        state = self.joint_gate.snapshot()
+        armed = (state.get('cone_active') and not state.get('cooldown')
+                 and not self._joint_requested and phase in ('navigating', 'paused'))
+        self._joint_cone = (dict(
+            until=state['cone_at'] + settings.cone_hold,
+            slow_distance=settings.slow_distance, radar_distance=settings.radar_distance,
+            radar_confirm=settings.radar_confirm, linear_speed=settings.linear_speed,
+            angular_speed=settings.angular_speed, cooldown=settings.cooldown)
+            if armed else None)
         self._joint_speed_limit = None
-        if radar_fresh and gate_state.get("cone_active"):
-            try:
-                base_speed = float((self.config().get("navigation") or {}).get("speed", .1))
-            except (TypeError, ValueError, OverflowError):
-                base_speed = .1
+        if armed and radar_fresh:
+            base_speed = (self.config().get('navigation') or {}).get('speed', .1)
             self._joint_speed_limit = joint_approach_speed_limit(
-                joint_front_distance,
-                trigger_distance=settings.radar_distance,
-                slow_distance=settings.slow_distance,
-                base_speed=base_speed)
-        interlock = self.motion_interlock()
-        interlock_blocked = bool(interlock.get("enabled") and interlock.get("blocked"))
-        if (trigger and phase in ("navigating", "paused")
-                and not self._joint_requested and not interlock_blocked):
-            accepted = self.session.submit(
-                "joint_avoid",
-                speed=settings.linear_speed,
-                angular_speed=settings.angular_speed)
-            if accepted:
-                self._joint_requested = True
-                self._joint_seen_active = False
-                self.sandbox.joint_avoid_started()
-                self._notice("视觉+雷达联合避障：前方红色锥桶 %.2f m，开始避让。" %
-                             (joint_front_distance or 0.))
-            else:
-                self.joint_gate.cancel_trigger()
-                gate_state = self.joint_gate.snapshot()
-                self._notice("视觉+雷达联合避障请求未提交，继续等待。", True)
-        elif trigger:
-            # 当前阶段不能接单（联锁停车、接回路线途中或已有请求在途）：
-            # 必须松开触发锁，否则后续锥桶会一直看到「避障流程执行中」。
-            self.joint_gate.cancel_trigger()
-            gate_state = self.joint_gate.snapshot()
-            if interlock_blocked:
-                self._notice("视觉+雷达联合避障等待：红绿灯或其他运动联锁正在停车。")
-        state = gate_state
-        state.update(front_distance=joint_front_distance,
-                     radar_fresh=radar_fresh,
-                     vision_fresh=vision_fresh,
-                     car_phase=phase,
-                     requested=self._joint_requested,
+                joint_front_distance, trigger_distance=settings.radar_distance,
+                slow_distance=settings.slow_distance, base_speed=base_speed,
+                minimum_speed=settings.linear_speed)
+        if self._joint_requested:
+            state.update(triggered=True, reason=remote.get('detail') or '向左沿四次曲线绕行')
+        state.update(front_distance=joint_front_distance, radar_fresh=radar_fresh,
+                     vision_fresh=vision_fresh, car_phase=phase, requested=self._joint_requested,
                      slowdown_speed_limit=self._joint_speed_limit)
-        front = state.get("front_distance")
-        if (state.get("cone_active") and radar_fresh
-                and isinstance(front, (int, float))
-                and front <= settings.radar_distance
-                and phase in ("navigating", "paused")):
-            # Joint avoidance owns this stop. Do not let the older generic
-            # reroute policy replace the remaining route during the radar
-            # confirmation window.
-            sandbox = getattr(self, "sandbox", None)
-            if sandbox is not None:
-                sandbox.joint_avoid_started()
         self.task_state().update(joint_avoid=state)
         reason = state.get("reason", "")
         if reason and reason != self._joint_last_reason:
@@ -787,7 +759,7 @@ class NavigationFeature(Feature):
                 (point[0], point[1],
                  task.route_labels[index] if index < len(task.route_labels) else None)
                 for index, point in enumerate(task.drawn_line))
-        panel.set_dots(dots)
+        panel.set_dots(dots, final=not task.dot_chain and task.route_kind == "dots")
         panel.set_start(task.start_pose,
                         task.start_node.id if task.start_node is not None else None)
         panel.set_initial(task.initial_pose)
@@ -1003,6 +975,15 @@ class NavigationFeature(Feature):
         path = Path(value)
         return str(path if path.is_absolute() else Path(APP_DIR) / path)
 
+    @staticmethod
+    def _startup_path(value):
+        """Keep bundled maps portable without relocating a user's external files."""
+        value = value.strip()
+        path = Path(value)
+        if path.is_absolute() and path.is_relative_to(Path(APP_DIR) / "savedMap") and ".." not in path.parts:
+            return path.relative_to(APP_DIR).as_posix()
+        return value
+
     # 载入顺序固定：地图是底图，也是「配准 / 新建工程」的实测定位图来源；
     # 工程在它之上带路网与工程底图。两项都配置时按这个顺序依次执行。
     LOAD_LABELS = {"map": "地图 YAML", "project": "沙盘工程"}
@@ -1016,8 +997,8 @@ class NavigationFeature(Feature):
     def _save_startup_config(self, silent=False):
         cfg = self.ctx.cfg
         nav = cfg.setdefault("navigation", {})
-        project = self.project_path.get().strip()
-        map_file = self.map_path.get().strip()
+        project = self._startup_path(self.project_path.get())
+        map_file = self._startup_path(self.map_path.get())
         # 两项都保留、都生效：先地图（底图 + 配准的实测定位图来源），后工程
         # （路网 + 工程底图）。保存不再清空、也不再拒绝——那只会让用户为了
         # 切一次地图丢掉另一项配置。
@@ -2176,7 +2157,7 @@ class NavigationFeature(Feature):
             hint = ("最近节点 %.2f m，超出 %.2f m" % (distance, DOT_NODE_RADIUS)
                     if distance is not None else "没找到路网节点")
             return self._notice("请点在路网节点上（%s）。" % hint, True)
-        # 坐标用节点本身，保证车严格从一个标号点走到下一个标号点。
+        # 使用节点坐标保留选点顺序；完成打点后只在道路允许的接点做圆角。
         self.dot_chain.append(node.x, node.y, node_id=node.id)
         count = len(self.dot_chain)
         self._paint("set_dots", self.dot_chain.labelled_points())
@@ -2186,7 +2167,7 @@ class NavigationFeature(Feature):
         return True
 
     def finish_dots(self):
-        """按 1→2→… 的顺序把相邻标号点直接连成有向线段下发。"""
+        """保留选点顺序，生成受道路边界约束的打点路线。"""
         if self._dots_blocked():
             return False
         points = self.dot_chain.points()
@@ -2196,7 +2177,7 @@ class NavigationFeature(Feature):
         ok = self._apply_dotted(points, labels=labels)
         if ok:
             self.dot_chain.clear()
-            self._paint("set_dots", self._route_dot_display())
+            self._paint("set_dots", self._route_dot_display(), final=True)
             self._update_style_ui()
         return ok
 
@@ -2242,6 +2223,13 @@ class NavigationFeature(Feature):
         self._paint("set_dots", ())
         self._update_style_ui()
         return self._notice("已清空打点。") if notice else None
+
+    def _road_limits(self):
+        # Capture per-car settings and plain grids before starting a worker.
+        keepout = getattr(self.sandbox.project, 'keepout', None)
+        return dict(grid=getattr(self.bundle, 'grid', None),
+                    keepout=getattr(keepout, 'grid', None),
+                    footprint=sandbox_footprint(self.task_config()))
 
     def _auto_plan_blocked(self):
         if self._auto_in_progress():
@@ -2314,8 +2302,7 @@ class NavigationFeature(Feature):
             return self._notice("当前没有有向路网，无法自主规划。", True)
         start_node_id, goal_node_id = self.auto_start_node, self.auto_goal_node
         network = self.network
-        grid = dict(self.bundle.grid)
-        footprint = sandbox_footprint(self.task_config())
+        limits = self._road_limits()
         self._auto_plan_token += 1
         token = self._auto_plan_token
         self._auto_plan_pending = True
@@ -2333,9 +2320,7 @@ class NavigationFeature(Feature):
 
         def work():
             try:
-                results = plan_network_candidates(
-                    network, start_node_id, goal_node_id,
-                    grid=grid, footprint=footprint)
+                results = plan_network_candidates(network, start_node_id, goal_node_id, **limits)
                 events.put((token, start_node_id, goal_node_id, results, None))
             except Exception as exc:
                 events.put((token, start_node_id, goal_node_id, None, str(exc)))
@@ -2526,34 +2511,25 @@ class NavigationFeature(Feature):
         return self._apply_stroke(stroke)
 
     def _apply_dotted(self, points, label="已打点", labels=()):
-        """按标号顺序连接；直接路网边有曲线时沿曲线，否则走直线。"""
+        """按原标号和路网曲线连接，再在通过整车校验的接点做过渡。"""
         ok, reason = validate_stroke(points)
         if not ok:
             return self._notice(reason, True)
         if not self.bundle:
             return self._notice("请先导入地图，再打点规划路线。", True)
         try:
-            path = checked_path(dotted_path_on_network(points, labels, self.network))
-        except ValueError as exc:
-            return self._notice("打点线路无法下发：%s" % exc, True)
-        # 打点路线是节点直连，节点处航向整段突变：RPP 前视 0.14 m 会跨过
-        # 拐角切内线，或者停下原地转向，看起来就是"偏离路线"。只在拐角附近
-        # 做小半径圆滑；圆滑后任一点越出可行驶区就保留原折线。
-        # 离线测试的页面替身没有 config()/task_config()：取不到就按默认半径，
-        # 与页面行为一致的都是同一个默认值。
-        try:
+            labels = tuple(labels or ())
+            if labels and len(labels) != len(points):
+                raise ValueError("打点标号与坐标数量不一致")
+            checkpoints = (checkpoints_for_nodes(self.network, (i for i in labels if i is not None))
+                           if callable(getattr(self.network, "node", None)) else ())
             nav_cfg = (self.task_config() or {}).get("navigation") or {}
-        except (AttributeError, TypeError):
-            nav_cfg = {}
-        radius = float(nav_cfg.get("corner_radius", .05) or 0.)
-        if radius > 0:
-            try:
-                smoothed = checked_path(smooth_turns(path, radius=radius))
-            except (TypeError, ValueError):
-                smoothed = ()
-            if smoothed and (getattr(self.bundle, "grid", None) is None
-                             or all(valid_target(self.bundle, x, y) for x, y, _ in smoothed)):
-                path = smoothed
+            path = smooth_road_path(dotted_path_on_network(points, labels, self.network),
+                                    points, fixed=fixed_junctions(self.network, labels),
+                                    corner_radius=nav_cfg.get("corner_radius", .05),
+                                    **self._road_limits())
+        except (ValueError, TypeError) as exc:
+            return self._notice("打点线路无法下发：%s" % exc, True)
         # 线段中段也要逐点校验，不能只看标号点本身。
         if getattr(self.bundle, "grid", None) is not None:
             for x, y, _ in path:
@@ -2562,11 +2538,8 @@ class NavigationFeature(Feature):
         self._clear_route()
         self._clear_error()
         self.route_kind = "dots"
-        self.route_labels = tuple(labels or ())
-        node_lookup = getattr(self.network, "node", None)
-        self.route_checkpoints = (
-            checkpoints_for_nodes(self.network, self.route_labels)
-            if callable(node_lookup) else ())
+        self.route_labels = labels
+        self.route_checkpoints = checkpoints
         self.drawn_line = tuple((float(x), float(y)) for x, y in points)
         self.fitted_path = path
         self.snapped_path = ()
@@ -2583,7 +2556,7 @@ class NavigationFeature(Feature):
         self._paint("set_start", self.start_pose)
         self._paint("set_goal", self.goal)
         self._paint("set_initial", self.start_pose)
-        self._paint("set_dots", self._route_dot_display())
+        self._paint("set_dots", self._route_dot_display(), final=True)
         auto_initial = self._try_auto_initial_pose(notice=False)
         chain = " → ".join(
             "%d·%s" % (index + 1, "#%s" % node if node is not None else "?")
@@ -2805,7 +2778,7 @@ class NavigationFeature(Feature):
             menu.grab_release()
 
     def load_route(self, path):
-        """加载一条存档：打点存档按标号直连还原，手绘存档走曲线平滑。"""
+        """加载存档；打点与自主路线按当前工程重新构建、校验圆角。"""
         if self._auto_in_progress():
             return self._notice("正在启用导航，等流程完成后再加载路线。", True)
         if self._busy():
@@ -2828,7 +2801,7 @@ class NavigationFeature(Feature):
             return self._notice("路线文件格式不正确。", True)
         self.ctx.log("加载路线：%s" % path)
         if str(data.get("kind") or "stroke") == "dots":
-            # 打点存档存的是标号点序列，必须按原顺序直连重建，不能被曲线拟合改形。
+            # 从标号点重新构建，不对上一次的圆角重复平滑。
             labels = tuple(data.get("labels") or ())
             return self._apply_dotted(stroke, label="已加载", labels=labels)
         if str(data.get("kind") or "stroke") == "auto":
@@ -2849,16 +2822,7 @@ class NavigationFeature(Feature):
             return self._notice("自主路线存档缺少起终点节点。", True)
         algorithm = algorithm if algorithm in PLANNER_LABELS else "hybrid"
         try:
-            for source, target in zip(labels, labels[1:]):
-                if target not in self.network.node(source).to:
-                    raise ValueError("节点 %d→%d 的方向边不存在" % (source, target))
-            route_length = self.network.path_length(labels)
-            step = max(.05, min(.15, route_length / 5_000.))
-            path = checked_path(self.network.dense_path(labels, step=step))
-            grid = getattr(self.bundle, "grid", None) if self.bundle else None
-            if grid is not None and not swept_clear(
-                    grid, path, sandbox_footprint(self.task_config()), 65):
-                raise ValueError("路线无法通过车体扫掠校验")
+            route = route_from_nodes(self.network, labels, algorithm, **self._road_limits())
         except (ValueError, TypeError) as exc:
             return self._notice("自主路线无法还原：%s" % exc, True)
         self._clear_route()
@@ -2867,10 +2831,9 @@ class NavigationFeature(Feature):
         self.auto_goal = (goal_node.x, goal_node.y)
         self.auto_start_node = start_node.id
         self.auto_goal_node = goal_node.id
-        route = PlannedRoute(algorithm, path, route_length, 0, labels)
-        self.auto_candidates = {algorithm: path}
+        self.auto_candidates = {algorithm: route.path}
         self.auto_routes = {algorithm: route}
-        self.auto_lengths = {algorithm: route_length}
+        self.auto_lengths = {algorithm: route.length}
         self.auto_failures = {}
         return self._select_auto_candidate(algorithm, planning_finished=True)
 
@@ -2959,7 +2922,7 @@ class NavigationFeature(Feature):
             return points, "接入段校验失败，按原规划线"
 
     def launch_route(self):
-        """「▶ 开始导航」：直接下发已生成的路线（标号直连或曲线平滑）。"""
+        """「▶ 开始导航」：复核当前定位接入段，直接下发预览的路线。"""
         points = self.fitted_path
         if not points:
             return self._notice("请先在地图上绘制一条路线，再点开始导航。", True)
@@ -2980,6 +2943,14 @@ class NavigationFeature(Feature):
                         blockers, connect_note))
         if project is None:
             return self._notice("请先导入沙盘工程，才能沿绘制路线行驶。", True)
+        if self.route_kind in ("dots", "auto"):
+            # Include the live pose connector; it did not exist during preview.
+            limits = self._road_limits()
+            if limits['keepout'] is not None and limits['grid'] is not None:
+                try:
+                    check_road_clear(points, **limits)
+                except ValueError as exc:
+                    return self._notice("发车前检查失败：%s" % exc, True)
         nav_cfg = self.task_config().get("navigation", {})
         cost = max(253, min(254, int(nav_cfg.get("sandbox_pass_cost", 254))))
         verify = bool(nav_cfg.get("sandbox_verify_path", False))
