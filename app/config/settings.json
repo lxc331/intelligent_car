@@ -279,8 +279,8 @@
       "slow_distance": 0.9,
       "radar_confirm": 0.2,
       "cooldown": 3.0,
-      "linear_speed": 0.1,
-      "angular_speed": 0.55,
+      "linear_speed": 0.12,
+      "angular_speed": 0.65,
       "model": "models/vision/red_cone_yolov8n_320_int8_openvino_model",
       "confidence": 0.25,
       "imgsz": 320

@@ -231,16 +231,16 @@ class RemoteWidgetTests(unittest.TestCase):
     def test_fast_presets_reach_the_chassis_and_release_still_stops(self):
         picker = self.feature.speed_picker
         buttons = {b['text']: b for b in picker.winfo_children() if isinstance(b, tk.Button)}
-        self.assertEqual(list(buttons), ['0.06', '0.10', '0.15', '0.20', '0.25', '0.35'])
+        self.assertEqual(list(buttons), ['0.06', '0.10', '0.15', '0.20', '0.25', '0.30', '0.35'])
         with patch('carapp.features.remote.save_preferences') as save:
-            for value in (.20, .25, .35):
+            for value in (.20, .25, .30, .35):
                 buttons[f'{value:.2f}'].invoke()
                 self.assertEqual(self.app.cfg['base']['speed'], value)
                 self.feature.mouse_press('w')
                 self.assertEqual(self.app.state.get('base_cmd'), (value, 0.))
                 self.feature.mouse_release()
                 self.assertEqual(self.app.state.get('base_cmd'), (0., 0.))
-            self.assertEqual(save.call_count, 3)
+            self.assertEqual(save.call_count, 4)
             picker.set_value(.36)
             self.assertEqual(self.feature.controller.speed, .35)
             self.arm()

@@ -208,6 +208,7 @@ class NavigationRemoteTests(unittest.TestCase):
         start = next(value for operation,value in remote.operations if operation=='start')
         self.assertEqual(set(start['files']),{'map.yaml','map.pgm','runtime.py','road_runtime.py',
                                               'joint_avoidance.py','joint_curve.py','joint_runtime.py',
+                                              'loop_route.py','loop_runtime.py',
                                               'path_rules.py','config_builder.py','drive_speed.py','route_speed.py',
                                               'navigation.launch.py'})
         self.assertTrue(all(len(value['sha256'])==64 for value in start['files'].values()))

@@ -140,9 +140,9 @@ class JointAvoidSequenceTests(unittest.TestCase):
                 view = sequence.update(pose, tick * .05)
                 self.assertFalse(view['failed'])
                 v, lateral, w = view['command']
-                self.assertAlmostEqual(v, .10)
+                self.assertAlmostEqual(v, .12)
                 self.assertEqual(lateral, 0.)
-                self.assertLessEqual(abs(w), .55)
+                self.assertLessEqual(abs(w), .65)
                 x, y = local(origin, pose)
                 peak = max(peak, y)
                 self.assertAlmostEqual(y, quartic(x)[0], delta=.002)
@@ -169,7 +169,7 @@ class JointApproachSlowdownTests(unittest.TestCase):
                         distance, trigger_distance=settings.radar_distance,
                         slow_distance=settings.slow_distance, base_speed=cruise,
                         minimum_speed=settings.linear_speed)
-                target = min(.10, cruise)
+                target = min(.12, cruise)
                 self.assertIsNone(limit(.901))
                 self.assertAlmostEqual(limit(.90), cruise)
                 self.assertAlmostEqual(limit(.735), math.sqrt((cruise**2 + target**2) / 2))
@@ -182,19 +182,19 @@ class JointApproachSlowdownTests(unittest.TestCase):
                 base_speed=speed)
         self.assertIsNone(limit(.76))
         self.assertAlmostEqual(limit(.75), .15)
-        self.assertAlmostEqual(limit(.66), math.sqrt((.15**2 + .10**2) / 2))
-        self.assertAlmostEqual(limit(.57), .10)
+        self.assertAlmostEqual(limit(.66), math.sqrt((.15**2 + .12**2) / 2))
+        self.assertAlmostEqual(limit(.57), .12)
         self.assertAlmostEqual(limit(.57, speed=.06), .06)
-        for speed, start in ((.15, .75), (.20, .75), (.25, .75), (.35, .8475)):
+        for speed, start in ((.15, .75), (.20, .75), (.25, .75), (.35, .8387)):
             self.assertIsNone(limit(start + .001, speed))
             self.assertAlmostEqual(limit(start, speed), speed)
-            duration = 2 * (start - .57) / (speed + .10)
+            duration = 2 * (start - .57) / (speed + .12)
             for step in range(11):
                 t = step * duration / 10
-                expected = speed - (speed - .10) * step / 10
+                expected = speed - (speed - .12) * step / 10
                 distance = start - (speed + expected) * t / 2
                 self.assertAlmostEqual(limit(distance, speed), expected)
-            self.assertAlmostEqual(limit(.57, speed), .10)
+            self.assertAlmostEqual(limit(.57, speed), .12)
 
     def test_vehicle_motion_interlock_carries_the_joint_speed_limit(self):
         task = NavigationTask.__new__(NavigationTask)
@@ -223,7 +223,8 @@ class VehicleJointAvoidanceConfigTests(unittest.TestCase):
         self.assertTrue(policies[0].enabled)
         self.assertAlmostEqual(policies[0].radar_distance, .57)
         self.assertAlmostEqual(policies[0].slow_distance, .90)
-        self.assertAlmostEqual(policies[0].linear_speed, .10)
+        self.assertAlmostEqual(policies[0].linear_speed, .12)
+        self.assertAlmostEqual(policies[0].angular_speed, .65)
 
 
 class RedConeDetectorTests(unittest.TestCase):
@@ -324,14 +325,15 @@ class NavigationJointRequestTests(unittest.TestCase):
                 if index < 2:
                     self.assertIsNone(task._joint_cone)
                 elif index == 2:
-                    self.assertAlmostEqual(task._joint_speed_limit, math.sqrt(.01 + .1125 * .18 / .33))
+                    self.assertAlmostEqual(task._joint_speed_limit, math.sqrt(.12**2 + (.35**2 - .12**2) * .18 / .33))
         task.session.submit.assert_not_called()
         self.assertFalse(task._joint_requested)
         self.assertEqual(task._joint_cone['until'], times[-1] + 1.5)
         self.assertEqual(task._joint_cone['radar_distance'], .57)
         self.assertEqual(task._joint_cone['slow_distance'], .90)
-        self.assertEqual(task._joint_cone['angular_speed'], .55)
-        self.assertAlmostEqual(task._joint_speed_limit, .10)
+        self.assertEqual(task._joint_cone['angular_speed'], .65)
+        self.assertEqual(task._joint_cone['linear_speed'], .12)
+        self.assertAlmostEqual(task._joint_speed_limit, .12)
 
     def _requested_task(self, remote):
         task = NavigationTask.__new__(NavigationTask)

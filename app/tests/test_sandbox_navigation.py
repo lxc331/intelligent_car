@@ -617,7 +617,7 @@ class SandboxTests(unittest.TestCase):
         self.assertGreaterEqual(follow['regulated_linear_scaling_min_radius'],.20)
         self.assertGreaterEqual(
             params['controller_server']['ros__parameters']['controller_frequency'],15.)
-        self.assertAlmostEqual(follow['rotate_to_heading_min_angle'], math.radians(30.))
+        self.assertAlmostEqual(follow['rotate_to_heading_min_angle'], math.radians(45.))
         self.assertGreaterEqual(follow['rotate_to_heading_angular_vel'],.4)
         # RPP's costmap collision check cannot pass in a 25–27 cm corridor: the
         # footprint half-width is 0.105 m, inscribed inflation starts 0.115 m

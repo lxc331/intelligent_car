@@ -274,6 +274,8 @@ class NavigationRemote(MappingRemote):
         files['runtime.py'] = (folder/'navigation_runtime.py').read_bytes()
         files['drive_speed.py'] = (folder/'drive_speed.py').read_bytes()
         files['route_speed.py'] = (folder/'route_speed.py').read_bytes()
+        files['loop_route.py'] = (folder/'loop_route.py').read_bytes()
+        files['loop_runtime.py'] = (folder/'loop_runtime.py').read_bytes()
         files['road_runtime.py'] = (folder/'sandbox_runtime.py').read_bytes()
         files['joint_avoidance.py'] = (folder/'joint_avoidance.py').read_bytes()
         files['joint_curve.py'] = (folder/'joint_curve.py').read_bytes()
@@ -288,6 +290,7 @@ class NavigationRemote(MappingRemote):
             files['road_config.py'] = (folder/'sandbox_navconfig.py').read_bytes()
             files['road_steering.py'] = (folder/'road_steering.py').read_bytes()
             files['road_tracking.py'] = (folder/'road_tracking.py').read_bytes()
+            files['road_trace.py'] = (folder/'road_trace.py').read_bytes()
         with self._lock:
             if self._lease_exists:
                 raise NavigationRemoteError('导航服务已启动，请先结束再重新载入地图')
@@ -386,7 +389,7 @@ class NavigationRemote(MappingRemote):
                                 request_timeout=25,timeout=30)
 
     def follow_path(self, points, *, project_id, intent_epoch=None, pass_cost=253,
-                    verify_path=False, turn_profile=None):
+                    verify_path=False, turn_profile=None, laps=None, loop_start=0):
         from carapp.core.navigation_path import checked_path
         from carapp.core.route_speed import checked_turn_profile
         points=checked_path(points)
@@ -394,6 +397,10 @@ class NavigationRemote(MappingRemote):
         payload = dict(points=points, project_id=project_id, pass_cost=pass_cost, verify_path=bool(verify_path))
         if turn_profile is not None:
             payload['turn_profile'] = checked_turn_profile(turn_profile, points)
+        if laps is not None:
+            from carapp.core.loop_route import LoopRoute
+            LoopRoute(points, turn_profile, laps, loop_start)
+            payload.update(laps=laps, loop_start=loop_start)
         raw=json.dumps(payload, allow_nan=False).encode()
         with self._lock:
             ticket=self.capture_intent() if intent_epoch is None else intent_epoch

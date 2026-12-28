@@ -235,11 +235,13 @@ class ActiveSandboxDirectionTests(unittest.TestCase):
         edges = {(source, target) for source, target, _metres in self.network.edges()}
         self.assertEqual(len(edges), 76)
         for edge in ((1, 123), (94, 1), (171, 297), (297, 170),
-                     (290, 175), (295, 213), (296, 175)):
+                     (290, 175), (295, 213), (296, 295), (295, 175)):
             self.assertIn(edge, edges)
         for reverse in ((123, 1), (1, 94), (297, 171), (170, 297),
-                        (175, 290), (213, 295), (175, 296)):
+                        (175, 290), (213, 295), (295, 296), (175, 295), (175, 296)):
             self.assertNotIn(reverse, edges)
+        self.assertNotIn((296, 175), edges)
+        self.assertEqual(self.network.shortest_path(296, 175), (296, 295, 175))
         self.assertEqual(self.network.node(1).to, (123,))
         self.assertEqual(self.network.node(297).to, (170,))
 

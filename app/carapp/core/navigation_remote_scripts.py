@@ -249,9 +249,11 @@ elif op=='prepare':
  output(dict(root=str(root),server_monotonic=time.monotonic(),temporary_paths=[str(root)]))
 elif op=='upload':
  if p['name'] not in ('map.yaml','map.pgm','runtime.py','config_builder.py','navigation.launch.py',
-                      'drive_speed.py','route_speed.py','road_runtime.py','joint_avoidance.py','joint_curve.py','joint_runtime.py',
+                      'drive_speed.py','route_speed.py','loop_route.py','loop_runtime.py',
+                      'road_runtime.py','joint_avoidance.py','joint_curve.py','joint_runtime.py',
                       'keepout.yaml','keepout.pgm',
-                      'project.json','road_config.py','road_steering.py','road_tracking.py','path_rules.py') and not re.fullmatch(r'route_[a-f0-9]{32}\.json',p['name']):
+                      'project.json','road_config.py','road_steering.py','road_tracking.py',
+                      'road_trace.py','path_rules.py') and not re.fullmatch(r'route_[a-f0-9]{32}\.json',p['name']):
   raise ValueError('Unexpected session filename')
  path=root/p['name']; data=base64.b64decode(p['chunk'],validate=True)
  if len(data)>32768 or path.is_symlink(): raise ValueError('Invalid upload chunk')

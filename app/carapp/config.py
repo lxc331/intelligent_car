@@ -12,12 +12,14 @@ import os
 import math
 
 from carapp.core.connection_profiles import normalize_profiles
+from carapp.core.route_speed import JOINT_SPEED
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.path.join(APP_DIR, "config")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "settings.json")
 
-# 2026-10-23 用户提供的物理范围；相机两端各缩进 150。
+# 通用范围：2026-10-23 提供的物理范围，相机两端各缩进 150。
+# 另有逐车俯仰限位的档案按本车范围校验，不能把它用作其他车的默认值。
 HARDWARE_LIMITS = {"pitch": [1000, 2400], "yaw": [500, 2500],
                    "arm": [1200, 2000], "gripper": [1500, 2000]}
 SAFE_LIMITS = {"pitch": [1150, 2250], "yaw": [650, 2350],
@@ -28,32 +30,28 @@ SAFE_LIMITS = {"pitch": [1150, 2250], "yaw": [650, 2350],
 # yaw +1 = 更左、-1 = 更右。标定值覆盖 settings.json 里的同名项（切车生效），
 # 之后仍会过一次 normalize_servo_config，越界值被夹回限位。
 CALIBRATIONS = {
-    # 1 号车：装配方向与内置默认一致（2026-10-23 用户实机核对）。
+    # 1 号车：数值增大为俯视。800–1900 是本车指定的指令范围，并非通用机械极限。
     "HW-10CCA58E": {
         "servo": {
-            "limits": {"pitch": [1150, 2250], "yaw": [650, 2350],
+            "limits": {"pitch": [800, 1900], "yaw": [650, 2350],
                        "arm": [1200, 2000], "gripper": [1500, 2000]},
-            # 用户实机确认：1200 抬起，1700 降下；1300 俯视夹取区，1500 前视。
             "actions": {"open": 2000, "close": 1500, "half_open": 1750,
                         "arm_up": 1200, "arm_down": 1700,
-                        "look_down": 1300, "look_forward": 1500},
+                        "look_down": 1750, "look_forward": 1550},
             "presets": {
-                "待机（张爪）": {"pitch": 1300, "yaw": 1500, "arm": 1700, "gripper": 2000},
-                "俯视观察": {"pitch": 1300, "yaw": 1500, "arm": 1700, "gripper": 2000},
-                "夹取准备": {"pitch": 1300, "yaw": 1500, "arm": 1700, "gripper": 2000},
-                "抬起持物": {"pitch": 1300, "yaw": 1500, "arm": 1200, "gripper": 1500},
+                "待机（张爪）": {"pitch": 1750, "yaw": 1500, "arm": 1700, "gripper": 2000},
+                "俯视观察": {"pitch": 1750, "yaw": 1500, "arm": 1700, "gripper": 2000},
+                "夹取准备": {"pitch": 1750, "yaw": 1500, "arm": 1700, "gripper": 2000},
+                "抬起持物": {"pitch": 1750, "yaw": 1500, "arm": 1200, "gripper": 1500},
             },
-            "signs": {"pitch": 1, "yaw": 1},
+            "signs": {"pitch": -1, "yaw": 1},
+            "teleop_pitch_origin": "look_forward",
         },
-        "traffic_light": {"dip_pitch": 1450, "confirm_pitch": 1720, "restore_pitch": 1500},
+        "traffic_light": {"dip_pitch": 1750, "confirm_pitch": 1400, "restore_pitch": 1550},
         # 2026-10-29 实测：指令 0.06 m/s 实际 0.112 m/s，比例 1.87（车头前路障 + 雷达当尺）
         "junction": {"speed_scale": 1.87},
     },
-    # 2 号车：2026-10-31 实车复核，装配方向与 1 号车一致——同一天用 1 号车
-    # 参数（1300 俯视 / 1700 降臂 / 俯仰 +1）在本车上完成视觉准备、两爪间标定
-    # 与夹取，故整套沿用 1 号车实机值。原 2026-10-28 记录（1600 / 1950 /
-    # 俯仰 -1、物理上限 1800）实测的是另一台样车，见
-    # docs/records/验证记录_20261028_逐车标定.md，保留备查。
+    # 2 号车：保留 2026-10-31 本车复核的 1300 俯视、1700 降臂及原限位。
     "HW-A0857935": {
         "servo": {
             "limits": {"pitch": [1150, 2250], "yaw": [650, 2350],
@@ -214,9 +212,9 @@ DEFAULTS = {
             "slow_distance": .90,
             "radar_confirm": .20,
             "cooldown": 3.,
-            "linear_speed": .10,
-            # 0.10 m/s 跟随四次曲线在两端需要 0.452 rad/s，另留纠偏余量。
-            "angular_speed": .55,
+            "linear_speed": JOINT_SPEED,
+            # 标定曲线的峰值曲率约 5.35/m，0.12 m/s 时需要约 0.642 rad/s。
+            "angular_speed": .65,
             "model": "models/vision/red_cone_yolov8n_320_int8_openvino_model",
             "confidence": .25,
             "imgsz": 320,
@@ -430,7 +428,10 @@ def load_config(path=None):
     # 逐车标定不再写进全局 cfg：每台车用 effective_config() 现场计算。
     # 否则「上次选中车」的限位/视角会变成所有车的基线（未知车辆直接继承，
     # 两车标定分化后可能顶到机械限位），并会被任意一次 save 落盘。
-    return normalize_connection_config(normalize_servo_config(cfg))
+    # 全局 car.profile_id 只是上次选择，不能用它放宽共享配置的限位。
+    cfg["servo"].pop("_calibration_profile", None)
+    normalize_servo_config({"servo": cfg["servo"]})
+    return normalize_connection_config(cfg)
 
 
 def calibration_overrides(profile_id):
@@ -468,6 +469,7 @@ def effective_calibration(cfg, profile_id):
         "junction": _deep_merge(DEFAULTS.get("junction") or {}, cfg.get("junction") or {}),
     }
     overrides = calibration_overrides(profile_id)
+    merged["servo"].pop("_calibration_profile", None)
     for section in ("servo", "traffic_light", "junction"):
         if isinstance(overrides.get(section), dict):
             merged[section] = _deep_merge(merged[section], overrides[section])
@@ -490,8 +492,7 @@ def effective_config(cfg, profile_id, *, profile=None, transport=None, host=None
     """
     out = copy.deepcopy(cfg)
     calibration = effective_calibration(cfg, profile_id)
-    servo = copy.deepcopy(calibration["servo"])
-    out["servo"] = normalize_servo_config({"servo": servo})["servo"]
+    out["servo"] = calibration["servo"]
     out["traffic_light"] = copy.deepcopy(calibration["traffic_light"])
     out["junction"] = copy.deepcopy(calibration["junction"])
     car = dict(out.get("car") or {})
@@ -509,7 +510,7 @@ def effective_config(cfg, profile_id, *, profile=None, transport=None, host=None
             if endpoints.get(key):
                 car[key] = endpoints[key]
     out["car"] = car
-    return out
+    return normalize_servo_config(out)
 
 
 def apply_calibration(cfg, profile_id=None):
@@ -525,14 +526,19 @@ def apply_calibration(cfg, profile_id=None):
     profile = profile_id if profile_id is not None else (
         (cfg.get("car") or {}).get("profile_id") or "")
     calibration = calibration_overrides(profile)
+    # 兼容旧调用显式指定另一台车：只绑定舵机校验，不改变连接身份。
+    servo = cfg.setdefault("servo", {})
+    servo.pop("_calibration_profile", None)
     if not calibration:
         return cfg
-    servo = cfg.setdefault("servo", {})
+    if profile != (cfg.get("car") or {}).get("profile_id"):
+        servo["_calibration_profile"] = profile
     values = calibration.get("servo") or {}
     for key in ("limits", "actions", "signs"):
         if isinstance(values.get(key), dict):
             servo.setdefault(key, {})
             servo[key].update(copy.deepcopy(values[key]))
+    servo["teleop_pitch_origin"] = values.get("teleop_pitch_origin", "look_down")
     if isinstance(values.get("presets"), dict):
         servo["presets"] = copy.deepcopy(values["presets"])
     light = cfg.setdefault("traffic_light", {})
@@ -585,10 +591,19 @@ def normalize_connection_config(cfg):
     return normalize_profiles(cfg)
 
 
+def _servo_bounds(cfg):
+    """俯仰按目标车标定表封顶，不能由 settings.json 或运行时请求自行放宽。"""
+    profile = cfg["servo"].get("_calibration_profile") or (cfg.get("car") or {}).get("profile_id")
+    limits = CALIBRATIONS.get(profile, {}).get("servo", {}).get("limits", {})
+    if "pitch" in limits:
+        return dict(SAFE_LIMITS, pitch=limits["pitch"])
+    return SAFE_LIMITS
+
+
 def normalize_servo_config(cfg):
     """旧配置迁移到当前安全包络，旧预设也必须经过同一限位。"""
     servo = cfg["servo"]
-    for key, (safe_lo, safe_hi) in SAFE_LIMITS.items():
+    for key, (safe_lo, safe_hi) in _servo_bounds(cfg).items():
         requested = servo["limits"].get(key, [safe_lo, safe_hi])
         lo, hi = max(safe_lo, int(requested[0])), min(safe_hi, int(requested[1]))
         servo["limits"][key] = [lo, hi] if lo <= hi else [safe_lo, safe_hi]
@@ -610,13 +625,14 @@ def validate_servo_targets(cfg, targets):
     """发送前原子校验；拒绝整个越界请求，不偷偷移动到另一个位置。"""
     if not targets:
         raise ValueError("没有舵机目标")
+    bounds = _servo_bounds(cfg)
     result = {}
     for key, value in targets.items():
-        if key not in SAFE_LIMITS or key not in cfg["servo"]["ids"]:
+        if key not in bounds or key not in cfg["servo"]["ids"]:
             raise ValueError("未知舵机：%s" % key)
         number = float(value)
         lo, hi = cfg["servo"]["limits"][key]
-        safe_lo, safe_hi = SAFE_LIMITS[key]
+        safe_lo, safe_hi = bounds[key]
         lo, hi = max(lo, safe_lo), min(hi, safe_hi)
         if not math.isfinite(number) or not number.is_integer() or not lo <= number <= hi:
             raise ValueError("%s=%s 超出允许范围 %d–%d" % (key, value, lo, hi))

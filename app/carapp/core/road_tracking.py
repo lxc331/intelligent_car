@@ -1,20 +1,23 @@
 """Sandbox FollowPath steering phases. Also uploaded without the desktop package."""
 import math
+import time
 
 if __package__:
+    from .route_speed import ACCEL
     from .road_steering import (BLEND_DISTANCE, LOOKAHEAD, MAX_LOOKAHEAD, lookahead_target,
                                 predict_return, straight_section)
 else:
+    from route_speed import ACCEL
     from road_steering import (BLEND_DISTANCE, LOOKAHEAD, MAX_LOOKAHEAD, lookahead_target,
                                predict_return, straight_section)
 
 
 CONTROL_HZ = 20.
-START_ANGLE = math.radians(30.)
+START_ANGLE = math.radians(45.)
 ALIGN_ANGLE = .15
-# An accepted 29–30° start must not switch back to rotation on the next tick.
+# Keep the start and moving thresholds in sync with the controller.
 TRACK_ANGLE = START_ANGLE
-ANGULAR_LIMIT = .35
+ANGULAR_LIMIT = .45
 PREVIEW_STEP = .01
 
 
@@ -24,8 +27,8 @@ def curve_radius(speed):
     return max(.20, speed / ANGULAR_LIMIT)
 
 
-def heading_error(path, index, pose, lookahead=LOOKAHEAD):
-    """Bearing of RPP's first forward lookahead-circle crossing, in base frame."""
+def _preview_point(path, index, pose, lookahead):
+    """Bearing and actual distance to RPP's first forward circle crossing."""
     x, y, yaw = pose
     a = complex(path[index][0] - x, path[index][1] - y)
     for i in range(index + 1, len(path)):
@@ -41,15 +44,21 @@ def heading_error(path, index, pose, lookahead=LOOKAHEAD):
             break
         a = b
     # Let the goal checker and RPP handle final yaw, including a goal behind us.
-    if abs(a) <= .06:
-        return None
-    return math.remainder(math.atan2(a.imag, a.real) - yaw, math.tau)
+    distance = abs(a)
+    if distance <= .06:
+        return None, distance
+    return math.remainder(math.atan2(a.imag, a.real) - yaw, math.tau), distance
+
+
+def heading_error(path, index, pose, lookahead=LOOKAHEAD):
+    return _preview_point(path, index, pose, lookahead)[0]
 
 
 class RoadTracking:
     """Use the same preview in RPP and the heading guard. Never create motion."""
     period = 1. / CONTROL_HZ
     curve_radius = staticmethod(curve_radius)
+    angular_limit = ANGULAR_LIMIT
 
     def __init__(self):
         self.begin()
@@ -66,6 +75,7 @@ class RoadTracking:
         self.starting = not moving
         self.target = LOOKAHEAD
         self.odometry = None
+        self.error = self.curve_limit = self._limited_at = None
 
     def observe(self, error):
         if error is not None:
@@ -73,23 +83,44 @@ class RoadTracking:
             if self.tracking:
                 self.starting = False
 
-    def filter_command(self, path, index, pose, command):
-        if pose is None:
+    def filter_command(self, path, index, pose, command, *, now=None):
+        previous, self.curve_limit = self.curve_limit, None
+        self.error = None
+        if pose is None or not all(map(math.isfinite, pose[:3])):
             return (0., 0., 0.)
-        error = heading_error(path, index, pose, self.lookahead)
-        # A longer carrot can hide a >30° error at the original 14 cm.
-        # Retain that alignment interlock, but use the live preview for
-        # normal corrections and let RPP handle final goal rotation.
+        error, distance = _preview_point(path, index, pose, self.lookahead)
+        # A longer straight preview must not hide a large near-field error.
         if self.lookahead > LOOKAHEAD and error is not None:
             near = heading_error(path, index, pose)
-            if near is not None and abs(near) > TRACK_ANGLE:
+            if near is not None and abs(near) > self.threshold:
                 error = near
+        self.error = error
         self.observe(error)
         # Never let an old parameter value drive a misaligned start forward.
         if error is not None and not self.tracking:
             self.target = LOOKAHEAD
             return (0., 0., command[2])
-        return command
+        if error is None or command[0] <= 0.:
+            return command
+        # A straight handoff can still have a small lateral offset. Leave its
+        # acceleration to the handoff ramp unless steering or a large correction
+        # is needed. Never bypass a limit that is already easing out.
+        if not command[2] and previous is None and abs(error) <= TRACK_ANGLE / 2.:
+            return command
+
+        # RPP already regulates speed, but the downstream smoother can still
+        # be carrying the old straight-line speed as the required yaw rises.
+        # Bound translation, not yaw: scaling both would keep cutting the bend.
+        curvature = 2. * abs(math.sin(error)) / distance
+        limit = ANGULAR_LIMIT / curvature if curvature > 0. else math.inf
+        now = time.monotonic() if now is None else now
+        if previous is not None:
+            dt = min(.20, max(0., now - self._limited_at))
+            limit = min(limit, previous + ACCEL * dt)
+        if limit >= command[0]:
+            return command
+        self.curve_limit, self._limited_at = limit, now
+        return limit, command[1], command[2]
 
     @property
     def threshold(self):

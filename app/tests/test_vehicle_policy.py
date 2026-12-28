@@ -109,7 +109,7 @@ class CalibrationTests(unittest.TestCase):
     def test_overrides_are_copies(self):
         first = calibration_overrides(KNOWN)
         first["servo"]["limits"]["pitch"] = [0, 1]
-        self.assertEqual(CALIBRATIONS[KNOWN]["servo"]["limits"]["pitch"], [1150, 2250])
+        self.assertEqual(CALIBRATIONS[KNOWN]["servo"]["limits"]["pitch"], [800, 1900])
 
     def test_unknown_profile_has_no_overrides(self):
         self.assertEqual(calibration_overrides("HW-00000000"), {})
@@ -119,7 +119,7 @@ class CalibrationTests(unittest.TestCase):
         cfg = base_cfg()
         cfg["servo"]["limits"]["pitch"] = [1000, 2000]
         effective = effective_calibration(cfg, KNOWN)
-        self.assertEqual(effective["servo"]["limits"]["pitch"], [1150, 2250])
+        self.assertEqual(effective["servo"]["limits"]["pitch"], [800, 1900])
 
     def test_effective_calibration_keeps_custom_for_unknown_profile(self):
         cfg = base_cfg()
@@ -151,7 +151,7 @@ class CalibrationTests(unittest.TestCase):
         cfg = base_cfg()
         cfg["servo"]["limits"]["pitch"] = [1000, 2000]
         apply_calibration(cfg)
-        self.assertEqual(cfg["servo"]["limits"]["pitch"], [1150, 2250])
+        self.assertEqual(cfg["servo"]["limits"]["pitch"], [800, 1900])
 
     def test_apply_calibration_accepts_explicit_profile(self):
         cfg = base_cfg()

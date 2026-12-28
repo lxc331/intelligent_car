@@ -501,7 +501,7 @@ class NavigationFeatureTests(unittest.TestCase):
     def test_fast_preset_buttons_start_and_update_the_same_session(self):
         buttons = {b['text']: b for b in self.feature.speed_picker.winfo_children()
                    if isinstance(b, tk.Button)}
-        self.assertEqual(list(buttons), ['0.03', '0.06', '0.10', '0.15', '0.20', '0.25', '0.35'])
+        self.assertEqual(list(buttons), ['0.03', '0.06', '0.10', '0.15', '0.20', '0.25', '0.30', '0.35'])
         self.session.state["running"] = False
         self.session.remote = Mock()
         with patch("carapp.features.navigation.save_preferences"), \
@@ -510,7 +510,7 @@ class NavigationFeatureTests(unittest.TestCase):
             self.assertTrue(self.feature.start())
             self.assertEqual(self.session.calls[-1][1]["speed"], .35)
             self.session.state["running"] = True
-            for speed in (.20, .25, .35, .10):
+            for speed in (.20, .25, .30, .35, .10):
                 buttons[f"{speed:.2f}"].invoke()
                 self.root.after_cancel(self.feature._speed_job)
                 self.feature._apply_speed_change()
@@ -1242,6 +1242,29 @@ class NavigationStartupTests(unittest.TestCase):
         self.assertFalse(self.feature.toggle_network_edit())
         self.assertEqual(self.feature.mode.get(), "draw")
         self.assertIn("先导入沙盘工程", self.feature._status_text)
+
+    def test_editor_stats_do_not_displace_network_commands(self):
+        self.root.attributes("-alpha", 0.)
+        self.root.geometry("1000x720")
+        self.root.deiconify()
+        self.feature.sandbox.project = types.SimpleNamespace(path=Path("fake.json"))
+        self.feature.toggle_network_edit()
+        self.feature.edit_label.config(text="路网节点统计和当前选中节点 " * 8)
+        self.root.update()
+        bar = self.feature.edit_bar
+        header = self.feature.edit_label.master
+        self.assertIn("删除选中节点", self._buttons(header))
+        self.assertIn("保存路网", self._buttons(header))
+        self.assertCountEqual(self._buttons(bar), [
+            "保存路网", "取消选中", "撤销上一条边", "删除选中节点", "清除两点连线",
+            "红绿灯检查点（设/取消）", "取货点（设/取消）", "放货点（设/取消）"])
+        self.assertTrue(self.feature.edit_curve_menu.winfo_ismapped())
+        for row in bar.winfo_children():
+            for button in row.winfo_children():
+                if isinstance(button, tk.Button):
+                    self.assertTrue(button.winfo_ismapped(), button.cget("text"))
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                    self.assertLessEqual(button.winfo_x() + button.winfo_width(), row.winfo_width())
 
     def test_temporary_modes_switch_left_button_and_return_to_draw(self):
         with patch.object(self.feature, "_close_config_dialog") as hide:

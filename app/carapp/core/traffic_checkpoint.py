@@ -89,6 +89,7 @@ class TrafficCheckpointPolicy:
 
     def __init__(self, settings=None):
         self.settings = settings or TrafficCheckpointSettings()
+        self._cycle = None
         self._checkpoints = ()
         self._index = 0
         self._observing_since = None
@@ -106,6 +107,7 @@ class TrafficCheckpointPolicy:
                     signal_axis=None, signal_color=None, signal_countdown=None)
 
     def start(self, checkpoints):
+        self._cycle = None
         parsed = tuple(checkpoints or ())
         if any(not isinstance(item, TrafficCheckpoint) for item in parsed):
             raise ValueError("红绿灯检查点数据无效")
@@ -119,6 +121,7 @@ class TrafficCheckpointPolicy:
         return self
 
     def clear(self):
+        self._cycle = None
         self._checkpoints = ()
         self._index = 0
         self._observing_since = None
@@ -127,8 +130,38 @@ class TrafficCheckpointPolicy:
         self._axis = None
         self._last = self._empty()
 
+    def cycle(self, stations, length, laps):
+        """Match each visit to the car's unwrapped route distance, not just XY."""
+        if not stations or len(stations) != len(self._checkpoints):
+            raise ValueError("检查点与单圈路程不匹配")
+        self._cycle = (stations, length, laps)
+        self._lap = 0
+        self._distance = 0.
+
+    def _next(self):
+        self._index += 1
+        if self._cycle and self._index == len(self._checkpoints):
+            self._lap += 1
+            self._index = 0
+
+    def sync_distance(self, distance):
+        if not self._cycle or self._engaged:
+            return
+        self._distance = max(self._distance, distance)
+        stations, length, laps = self._cycle
+        # A listener enabled mid-run must not wait for already passed signals.
+        lap = int(max(0., distance - .25) / length)
+        if lap > self._lap:
+            self._lap, self._index = lap, 0
+        while self._lap * length + stations[self._index] < distance - .25:
+            self._next()
+
     @property
     def active(self):
+        if self._cycle:
+            stations, length, laps = self._cycle
+            at = self._lap * length + stations[self._index]
+            return bool(self.settings.enabled and (not laps or at <= laps * length))
         return bool(self.settings.enabled and self._index < len(self._checkpoints))
 
     @property
@@ -181,6 +214,11 @@ class TrafficCheckpointPolicy:
         if not math.isfinite(x) or not math.isfinite(y):
             return self._hold_without_pose()
         checkpoint = self._checkpoints[self._index]
+        if self._cycle and not self._engaged:
+            stations, length, _ = self._cycle
+            if self._lap * length + stations[self._index] - self._distance > .8:
+                self._last = self._empty()
+                return self.snapshot()
         distance = math.hypot(checkpoint.x - x, checkpoint.y - y)
         if distance <= self.settings.approach_distance:
             if not self._engaged:
@@ -225,7 +263,7 @@ class TrafficCheckpointPolicy:
                     signal_axis=signal.get("axis"), signal_color=signal.get("color"),
                     signal_countdown=countdown)
                 return self.snapshot()
-            self._index += 1
+            self._next()
             self._observing_since = None
             self._engaged = False
             self._red_latched = False
@@ -256,7 +294,7 @@ class TrafficCheckpointPolicy:
                 self._red_latched = True
                 reason = "红绿灯检查点：广播红灯/黄灯，停车"
             elif clear:
-                self._index += 1
+                self._next()
                 self._observing_since = None
                 self._engaged = False
                 old_axis = self._axis
@@ -288,7 +326,7 @@ class TrafficCheckpointPolicy:
             # The pose may jump past the checkpoint after a short localization
             # delay. Keep the checkpoint engaged until a valid clear signal.
             if signal_ready and clear:
-                self._index += 1
+                self._next()
                 self._observing_since = None
                 self._engaged = False
                 old_axis = self._axis

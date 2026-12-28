@@ -25,7 +25,7 @@ def _junction_indices(path, vertices):
 
 
 def turn_profile(network, labels, vertices, path):
-    """One letter per segment: L/R, known unmarked S, or ? for geometry fallback.
+    """One letter per segment: L/R, straight S, bend approach A, or unknown ?.
 
     A graph with no turn annotations is a legacy graph, not an all-straight
     graph. Partial edges in a point-picked route can also be off the graph.
@@ -50,5 +50,14 @@ def turn_profile(network, labels, vertices, path):
                 direction = network.turn(source, target)
                 tag = {'left': 'L', 'right': 'R', None: 'S'}[direction]
         parts.append(tag * (last - first))
+    # Keep the last *road edge* distinct from earlier collinear edges, even
+    # after smoothing and resampling. A closed lap can turn across its gate.
+    for i, part in enumerate(parts):
+        if not part.startswith('S'):
+            continue
+        if i + 1 == len(parts) and labels[-1] != labels[0]:
+            continue
+        if parts[(i + 1) % len(parts)].startswith(('L', 'R')):
+            parts[i] = 'A' * len(part)
     profile = ''.join(parts)
     return profile if profile.strip('?') else None

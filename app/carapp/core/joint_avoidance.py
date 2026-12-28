@@ -3,11 +3,11 @@ from dataclasses import dataclass
 import math
 
 if __package__:
-    from .joint_curve import DEFAULT_CENTRE, LENGTH, local, quartic
-    from .route_speed import SLOW_SPEED, approach_limit, brake_span
+    from .joint_curve import DEFAULT_CENTRE, LATE_LENGTH, LENGTH, local, quartic
+    from .route_speed import JOINT_SPEED, approach_limit, brake_span
 else:  # standalone car-side session
-    from joint_curve import DEFAULT_CENTRE, LENGTH, local, quartic
-    from route_speed import SLOW_SPEED, approach_limit, brake_span
+    from joint_curve import DEFAULT_CENTRE, LATE_LENGTH, LENGTH, local, quartic
+    from route_speed import JOINT_SPEED, approach_limit, brake_span
 
 
 def wrap_angle(value):
@@ -15,7 +15,7 @@ def wrap_angle(value):
 
 
 def joint_approach(distance, *, trigger_distance, slow_distance,
-                   base_speed, minimum_speed=SLOW_SPEED):
+                   base_speed, minimum_speed=JOINT_SPEED):
     """Return (distance ceiling, deceleration) for a confirmed cone."""
     try:
         distance = float(distance)
@@ -30,7 +30,7 @@ def joint_approach(distance, *, trigger_distance, slow_distance,
         return None
     if distance <= 0. or min(base_speed, minimum_speed) <= 0.:
         return None
-    target = min(base_speed, minimum_speed, SLOW_SPEED)
+    target = min(base_speed, minimum_speed, JOINT_SPEED)
     # Keep the configured window at ordinary speeds. Only the approach can
     # start earlier; radar confirmation and the curve entry stay unchanged.
     span = max(slow_distance - trigger_distance, brake_span(base_speed, target))
@@ -41,7 +41,7 @@ def joint_approach(distance, *, trigger_distance, slow_distance,
 
 
 def joint_approach_speed_limit(distance, *, trigger_distance, slow_distance,
-                               base_speed, minimum_speed=SLOW_SPEED):
+                               base_speed, minimum_speed=JOINT_SPEED):
     """Desktop view of the same ceiling used by the live owner."""
     approach = joint_approach(distance, trigger_distance=trigger_distance,
                               slow_distance=slow_distance, base_speed=base_speed,
@@ -58,8 +58,8 @@ class JointAvoidSettings:
     slow_distance: float = .90
     radar_confirm: float = .20
     cooldown: float = 3.
-    linear_speed: float = .10
-    angular_speed: float = .55
+    linear_speed: float = JOINT_SPEED
+    angular_speed: float = .65
     model: str = ""
     confidence: float = .25
     imgsz: int = 320
@@ -222,12 +222,14 @@ JOINT_MOTION_STEPS = (JointMotionStep("quartic", LENGTH, "向左沿四次曲线�
 class JointAvoidSequence:
     """Pose feedback in the entry frame; no time-based segments or settle stops."""
 
-    def __init__(self, settings=None, steps=JOINT_MOTION_STEPS, *, centre=DEFAULT_CENTRE):
+    def __init__(self, settings=None, steps=JOINT_MOTION_STEPS, *, centre=DEFAULT_CENTRE, late=False):
         self.settings = settings or JointAvoidSettings()
         self.centre = centre
         if tuple(steps) != JOINT_MOTION_STEPS:
             raise ValueError('联合避障只支持左绕四次曲线')
-        self.steps = JOINT_MOTION_STEPS
+        self.late = late
+        self.length = LATE_LENGTH if late else LENGTH
+        self.steps = (JointMotionStep("quartic", self.length, JOINT_MOTION_STEPS[0].label),)
         self.reset()
 
     def reset(self):
@@ -254,7 +256,7 @@ class JointAvoidSequence:
         if not self._valid(pose):
             return self._fail('避障开始时没有有效定位')
         self.origin = tuple(pose)
-        self._deadline = now + 2. * LENGTH / self.settings.linear_speed + 3.
+        self._deadline = now + 2. * self.length / self.settings.linear_speed + 3.
         return self.update(pose, now)
 
     def extend_deadline(self, now):
@@ -270,12 +272,12 @@ class JointAvoidSequence:
         if now > self._deadline:
             return self._fail('避障曲线跟踪超时')
         x, y = local(self.origin, pose)
-        if x < -.04 or x > LENGTH + .05 or x < self.progress * LENGTH - .05:
+        if x < -.04 or x > self.length + .05 or x < self.progress * self.length - .05:
             return self._fail('避障纵向定位异常')
-        target_y, heading, _ = quartic(x, self.centre)
+        target_y, heading, _ = quartic(x, self.centre, late=self.late)
         error = target_y - y
         yaw_error = wrap_angle(self.origin[2] + heading - pose[2])
-        self.progress = min(1., max(self.progress, x / LENGTH))
+        self.progress = min(1., max(self.progress, x / self.length))
         speed = self.settings.linear_speed
         if speed_limit is not None:
             speed = min(speed, speed_limit)
@@ -284,13 +286,13 @@ class JointAvoidSequence:
         # The owner holds a command for 50 ms. Sample curvature halfway
         # through that interval instead of lagging a changing tangent.
         step = .05 * speed * math.cos(heading)
-        if step > 0. and x + step >= LENGTH:
+        if step > 0. and x + step >= self.length:
             # Only the part of the last command before the exit should turn.
             curvature = -heading / (.05 * speed)
         else:
-            curvature = quartic(x + .5 * step, self.centre)[2]
+            curvature = quartic(x + .5 * step, self.centre, late=self.late)[2]
         k = curvature + 18. * yaw_error + 80. * error * math.cos(heading)
-        if x >= LENGTH:
+        if x >= self.length:
             self.done = True
             k = 0.  # hand off at positive forward speed, tangent to the exit
         if abs(k) > 1e-8:

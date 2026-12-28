@@ -3,7 +3,8 @@ import math
 import unittest
 
 from carapp.core.joint_avoidance import JointAvoidSequence
-from carapp.core.joint_curve import LENGTH, curve_point, quartic, remaining_path, tracking_budget
+from carapp.core.joint_curve import (LATE_LENGTH, LENGTH, curve_point, entry_minimum,
+                                     quartic, remaining_path, tracking_budget)
 
 
 ORIGIN = (0., 0., 0.)
@@ -44,20 +45,44 @@ class JointGeometryTests(unittest.TestCase):
                                            tracking_budget(centre), (pose, distance))
 
     def test_20hz_steering_and_smooth_straight_recovery(self):
-        for centre in (0., .02, .04, .06, .068, .085, .105):
+        self._check_steering((0., .02, .04, .06, .068, .085, .105), late=False)
+
+    def test_late_curve_clears_square_and_road_at_each_installation_limit(self):
+        self.assertEqual(entry_minimum(0.), .53)
+        self.assertEqual(entry_minimum(.035), .50)
+        self.assertEqual(entry_minimum(.105), .50)
+        for mm in (*range(0, 106, 5), 31, 32, 34):
+            centre = mm / 1000.
             with self.subTest(centre=centre):
-                sequence = JointAvoidSequence(centre=centre)
+                count = math.ceil(LATE_LENGTH / .002)
+                for i in range(count + 1):
+                    x = LATE_LENGTH * i / count
+                    pose = curve_point(ORIGIN, x, centre, late=True)
+                    self.assertLessEqual(abs(quartic(x, centre, late=True)[2]), 5.35)
+                    for distance in (entry_minimum(centre), .53, .55):
+                        self.assertGreater(min(clearances(pose, centre, distance)),
+                                           tracking_budget(centre), (pose, distance))
+
+    def test_20hz_late_steering_and_smooth_straight_recovery(self):
+        self._check_steering((.01, .02, .032, .035, .04, .06, .068, .085, .105), late=True)
+
+    def _check_steering(self, centres, *, late):
+        for centre in centres:
+            with self.subTest(centre=centre):
+                sequence = JointAvoidSequence(centre=centre, late=late)
+                distances = ((entry_minimum(centre), .53, .55) if late else
+                             (.53, MEASURED_NEAR_EDGE, .59))
                 pose = ORIGIN
                 sequence.begin(pose, 0.)
                 for tick in range(320):
                     state = sequence.update(pose, tick * .05)
                     self.assertFalse(state['failed'])
-                    for distance in (.53, MEASURED_NEAR_EDGE, .59):
+                    for distance in distances:
                         self.assertGreater(min(clearances(pose, centre, distance)), 0.)
                     v, lateral, w = state['command']
-                    self.assertAlmostEqual(v, .10)
+                    self.assertAlmostEqual(v, .12)
                     self.assertEqual(lateral, 0.)
-                    self.assertLessEqual(abs(w), .55)
+                    self.assertLessEqual(abs(w), .65)
                     if state['done']:
                         break
                     x, y, a = pose
@@ -65,11 +90,14 @@ class JointGeometryTests(unittest.TestCase):
                     pose = (x + .05*v*math.cos(mid), y + .05*v*math.sin(mid), a + .05*w)
                 self.assertTrue(state['done'])
                 self.assertLess(abs(pose[2]), .001)
+                if late:
+                    # Allow two more 20 Hz ticks of forward travel for delayed pose updates.
+                    self.assertGreater(clearances(pose, centre, distances[0])[2], .12 * .10)
                 tail = remaining_path(STRAIGHT, ORIGIN, pose)
                 self.assertEqual(tail[0], pose)
                 self.assertEqual(tail[-1], STRAIGHT[-1])
                 for p in tail:
-                    self.assertGreater(min(clearances(p, centre, .59)[:2]), 0.)
+                    self.assertGreater(min(clearances(p, centre, distances[-1])[:2]), 0.)
 
     def test_invalid_installation_is_not_clamped_to_a_different_car(self):
         for centre in (-.002, .106, math.nan):

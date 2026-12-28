@@ -199,16 +199,22 @@ class RouteStyleTests(unittest.TestCase):
                          (TrafficCheckpoint(46, .6, .2),))
 
     def test_traffic_checkpoint_control_lives_in_network_editor(self):
-        texts = [widget.cget("text") for widget in self.feature.edit_bar.winfo_children()
-                 if widget.winfo_class() == "Button"]
-        self.assertIn("红绿灯检查点（设/取消）", texts)
+        def buttons(parent):
+            for widget in parent.winfo_children():
+                if widget.winfo_class() == "Button":
+                    yield widget
+                yield from buttons(widget)
+
+        matches = [b for b in buttons(self.feature.edit_bar)
+                   if b.cget("text") == "红绿灯检查点（设/取消）"]
+        self.assertEqual(len(matches), 1)
         self.assertFalse(hasattr(self.feature, "dot_traffic"))
         self.feature.editor = types.SimpleNamespace(
             toggle_traffic_light=lambda node_id: (True, ""),
             traffic_light=lambda node_id: True)
         self.feature._edit_selected = 46
         with patch.object(self.feature, "_refresh_edit_overlay") as refresh:
-            self.feature.toggle_edit_traffic_light()
+            matches[0].invoke()
         refresh.assert_called_once_with()
         self.assertIn("已设为红绿灯", self.feature._status_text)
 

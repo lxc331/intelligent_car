@@ -18,6 +18,7 @@ from carapp.core.network_editor import NetworkEditor
 from carapp.core.sandbox_project import load_project
 from carapp.ui import theme
 from carapp.ui.navigation_map import NavigationMapPanel
+from carapp.ui.network_toolbar import NetworkToolbar
 
 TICK_MS = 120
 HINT = ("左键点空处＝新增节点；点一个节点＝选中（黄圈），再点另一个＝按点击顺序连单向边，点自己＝取消。"
@@ -45,46 +46,38 @@ class RoadEditorWindow(tk.Toplevel):
         self.edge_delete_mode = False
         self.edge_delete_first = None
         self.model = MapModel()
-        bar = tk.Frame(self, bg=theme.PANEL)
-        bar.pack(fill="x")
-        self.path_label = tk.Label(bar, text="未打开工程", bg=theme.PANEL, fg=theme.TEXT_DIM,
-                                   anchor="w", font=theme.FONT_SMALL)
-        self.path_label.pack(side="left", fill="x", expand=True, padx=6)
-        self._button(bar, "打开工程…", self.ask_open)
-        tk.Label(bar, text="连边", bg=theme.PANEL, fg=theme.TEXT_DIM,
-                 font=theme.FONT_SMALL).pack(side="left", padx=(6, 2))
-        self.curve_mode = tk.StringVar(value="直线")
-        self.curve_menu = tk.OptionMenu(bar, self.curve_mode, "直线", "左弯", "右弯")
-        self.curve_menu.config(bg=theme.PANEL_2, fg=theme.TEXT, highlightthickness=0,
-                               font=theme.FONT_SMALL, anchor="w", width=6)
-        self.curve_menu.pack(side="left", padx=(0, 4))
-        self._button(bar, "清空网络", self.clear_network, theme.WARN)
-        self._button(bar, "保存路网", self.save, theme.OK)
-        self._button(bar, "红绿灯检查点（设/取消）", self.toggle_traffic_light)
-        self._button(bar, "取货点（设/取消）", self.toggle_pickup_point)
-        self._button(bar, "放货点（设/取消）", self.toggle_dropoff_point)
-        self._button(bar, "清除两点连线", self.begin_delete_edge)
-        self._button(bar, "删除选中节点", self.delete_node)
-        self._button(bar, "撤销上一条边", self.undo_edge)
-        self._button(bar, "取消选中", self.clear_selection)
-        self.info = tk.Label(self, text=HINT, bg=theme.PANEL, fg=theme.WARN, anchor="w",
+        self.minsize(560, 420)
+        self.edit_bar = NetworkToolbar(
+            self, open_project=self.ask_open, save=self.save, clear_network=self.clear_network,
+            undo_edge=self.undo_edge, remove_edge=self.begin_delete_edge,
+            delete_node=self.delete_node, clear_selection=self.clear_selection,
+            traffic_light=self.toggle_traffic_light, pickup=self.toggle_pickup_point,
+            dropoff=self.toggle_dropoff_point)
+        self.edit_bar.pack(fill="x")
+        self.path_label = self.edit_bar.summary
+        self.path_label.config(text="未打开工程")
+        self.curve_mode = self.edit_bar.curve_mode
+        self.curve_menu = self.edit_bar.curve_menu
+        status = tk.Frame(self, bg=theme.PANEL)
+        status.pack(fill="x", pady=(0, 2))
+        tk.Button(status, text="操作说明", command=self._show_help, relief="flat",
+                  bg=theme.PANEL_2, fg=theme.ACCENT, font=theme.FONT_SMALL,
+                  padx=6, pady=3).pack(side="right", padx=6)
+        self.info = tk.Label(status, text="请打开沙盘工程，点空白处新增节点，拖动已有节点调整位置。",
+                             bg=theme.PANEL, fg=theme.TEXT_DIM, anchor="w", width=1,
                              justify="left", wraplength=1100, font=theme.FONT_SMALL)
-        self.info.pack(fill="x")
+        self.info.pack(side="left", fill="x", expand=True, padx=6)
+        self.info.bind("<Configure>", lambda e: self.info.config(wraplength=max(1, e.width - 4)))
         self.map_panel = NavigationMapPanel(self, self.model, on_pose=self._click)
         self.map_panel.enable_node_drag(
             lambda: None if self.edge_delete_mode else self.editor, self._moved, self._status)
         self.map_panel.pack(fill="both", expand=True)
         self.map_panel.set_mode("network")
-        self.after(TICK_MS, self._tick)
+        self._tick_job = self.after(TICK_MS, self._tick)
 
     # -- helpers -----------------------------------------------------------------
-    @staticmethod
-    def _button(parent, text, command, color=None):
-        button = tk.Button(parent, text=text, command=command, bg=theme.PANEL_2,
-                           fg=color or theme.TEXT, relief="flat", activebackground=theme.BORDER,
-                           font=theme.FONT_SMALL, padx=7, pady=4)
-        button.pack(side="left", padx=3, pady=2)
-        return button
+    def _show_help(self):
+        messagebox.showinfo("路网标注操作说明", HINT, parent=self)
 
     def _status(self, text, error=False):
         self.info.config(text=str(text), fg=theme.ERR if error else theme.TEXT)
@@ -93,7 +86,13 @@ class RoadEditorWindow(tk.Toplevel):
         if not self.winfo_exists():
             return
         self.map_panel.on_tick()
-        self.after(TICK_MS, self._tick)
+        self._tick_job = self.after(TICK_MS, self._tick)
+
+    def destroy(self):
+        if getattr(self, "_tick_job", None) is not None:
+            self.after_cancel(self._tick_job)
+            self._tick_job = None
+        super().destroy()
 
     # -- loading -----------------------------------------------------------------
     def ask_open(self):
@@ -121,11 +120,11 @@ class RoadEditorWindow(tk.Toplevel):
         self.map_panel.set_plan([])
         self.map_panel.set_selection(None)
         self.path_label.config(text=str(project.path))
-        self._status("已载入 %s：%d 节点 / %d 边，红绿灯节点 %d 个，取货点 %s，放货点 %s。%s" % (
-            project.path.parent.name, len(editor.nodes), len(editor.edges),
+        self._status("已载入：%d 节点 / %d 边，红绿灯节点 %d 个，取货点 %s，放货点 %s。" % (
+            len(editor.nodes), len(editor.edges),
             len(editor.traffic_lights),
             next(iter(editor.pickup_points), "未设置"),
-            next(iter(editor.dropoff_points), "未设置"), HINT))
+            next(iter(editor.dropoff_points), "未设置")))
         return True
 
     # -- editing -----------------------------------------------------------------

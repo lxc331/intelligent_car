@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from carapp.core.joint_runtime import front_range, joint_base_grid
-from carapp.core.joint_curve import (DEFAULT_CENTRE, LENGTH, advance_route, curve_path,
-                                     quartic, remaining_path)
+from carapp.core.joint_curve import (DEFAULT_CENTRE, LATE_LENGTH, LENGTH, advance_route,
+                                     curve_path, entry_minimum, quartic, remaining_path)
 from carapp.core.navigation_remote import NavigationRemote, NavigationRemoteError
 from carapp.core.navigation_runtime import NavigationRuntime
 from carapp.core.road_tracking import RoadTracking, TRACK_ANGLE
@@ -94,10 +94,10 @@ class MovingHandoffTests(unittest.TestCase):
         self.r._step_joint_avoid(now)
         return scan
 
-    def begin(self):
+    def begin(self, distance=.57):
         self.scan(10., .75)
         self.scan(10.1, .66)
-        self.scan(10.2, .57)
+        self.scan(10.2, distance)
         self.assertEqual(self.r.goal_state, 'joint_avoid', self.r.detail)
         self.old_result.set_result(NS(status=5))
 
@@ -107,10 +107,44 @@ class MovingHandoffTests(unittest.TestCase):
             self.scan(10.2 + .105*i, 1.)
         self.assertEqual(self.r.goal_state, 'joint_resuming', self.r.detail)
 
+    def test_detour_across_lap_gate_keeps_template_and_counts_once(self):
+        self._detour_across_lap_gate(.57, late=False)
+
+    def test_late_detour_across_lap_gate_keeps_template_and_counts_once(self):
+        self._detour_across_lap_gate(.51, late=True)
+
+    def _detour_across_lap_gate(self, distance, *, late):
+        from carapp.core.loop_route import LoopRoute
+        from carapp.core.navigation_path import interpolate
+        path = interpolate(((.55,0.,0.), (4.,0.,0.), (4.,2.,0.), (-1.,2.,0.),
+                            (-1.,0.,0.), (.55,0.,0.)), step=.05)
+        r = self.r
+        loop = r._loop = LoopRoute(path, None, 0)
+        for p in path:
+            loop.advance(p)
+            if p[1] == 0. and p[0] <= 0. and abs(p[0]) < .051:
+                break
+        loop.advance(self.pose)
+        r._set_window(loop.prepare())
+        self.begin(distance)
+        for i, p in enumerate(curve_path(self.pose, r._joint_centre, late=late)[1:], 1):
+            self.pose = p
+            r._step_loop(10.2 + .105*i)
+            self.scan(10.2 + .105*i, 1.)
+        self.assertEqual(r.goal_state, "joint_resuming", r.detail)
+        self.accept.set_result(self.new)
+        self.now += .1
+        r._velocity(twist(.12))
+        r._step_joint_avoid(self.now)
+        self.assertEqual(r.goal_state, "navigating", r.detail)
+        self.assertIs(r._loop, loop)
+        self.assertEqual(loop.completed, 1)
+        self.assertTrue(all(v > 0. for v, _, _ in self.out))
+
     def test_live_radar_takeover_and_fresh_follow_path_never_emit_zero(self):
         r = self.r
         r._road_tracking = RoadTracking()
-        for now, distance, speed in ((10., .90, .15), (10.1, .735, math.sqrt(.01625))):
+        for now, distance, speed in ((10., .90, .15), (10.1, .735, math.sqrt((.15**2 + .12**2)/2))):
             self.scan(now, distance)
             r._velocity(twist(.15))
             r._drive()
@@ -118,8 +152,8 @@ class MovingHandoffTests(unittest.TestCase):
         self.scan(10.2, .57)
         self.old.cancel_goal_async.assert_called_once()
         self.assertEqual(r.goal_state, 'joint_avoid', r.detail)
-        self.assertAlmostEqual(self.out[-1][0], .10)
-        self.assertAlmostEqual(self.out[-1][2], .10 * quartic(.0025)[2])
+        self.assertAlmostEqual(self.out[-1][0], .12)
+        self.assertAlmostEqual(self.out[-1][2], .12 * quartic(.003)[2])
         r._velocity(twist())
         r._drive()
         self.old_result.set_result(NS(status=5))
@@ -141,7 +175,7 @@ class MovingHandoffTests(unittest.TestCase):
         self.assertEqual(r.goal_state, 'navigating', r.detail)
         self.assertTrue(r._joint_view['done'])
         self.assertTrue(all(v > 0. and y == 0. for v, y, _ in self.out))
-        self.assertAlmostEqual(self.out[-1][0], .12)
+        self.assertAlmostEqual(self.out[-1][0], .14)
         self.now += .2
         r._velocity(twist(.15))
         r._drive()
@@ -153,8 +187,9 @@ class MovingHandoffTests(unittest.TestCase):
         r.lease.update(traffic_enabled=True, navigation_speed=.35, traffic_speed_limit=.35)
         r._sync_navigation_speed(self.now)
         self.assertEqual(r.speed, .35)
-        for now, distance, expected in ((10., .90, .35), (10.3, .75, math.sqrt(.01 + .1125 * .18 / .33)),
-                                        (10.6, .66, math.sqrt(.01 + .1125 * .09 / .33))):
+        for now, distance, expected in ((10., .90, .35),
+                                        (10.3, .75, math.sqrt(.12**2 + (.35**2 - .12**2) * .18 / .33)),
+                                        (10.6, .66, math.sqrt(.12**2 + (.35**2 - .12**2) * .09 / .33))):
             self.scan(now, distance)
             r._velocity(twist(.35))
             r._drive()
@@ -162,7 +197,7 @@ class MovingHandoffTests(unittest.TestCase):
         r.lease['traffic_speed_limit'] = .225  # slow heartbeat, fresh local scan
         self.scan(10.9, .57)
         self.assertEqual(r.goal_state, 'joint_avoid', r.detail)
-        self.assertAlmostEqual(self.out[-1][0], .10)
+        self.assertAlmostEqual(self.out[-1][0], .12)
         r.lease['traffic_speed_limit'] = .05
         self.assertEqual(r._joint_speed(), .05)
         r.lease['traffic_speed_limit'] = .351
@@ -263,6 +298,32 @@ class MovingHandoffTests(unittest.TestCase):
         self.assertAlmostEqual(self.r._resume_path[profile.index('R')][0], 1.30)
         self.assertAlmostEqual(self.r._resume_path[profile.rindex('R')+1][0], 2.20)
 
+    def test_drive_reduces_speed_by_station_and_preserves_curvature(self):
+        r = self.r
+        r.speed = .2
+        r._route_bends = RouteBends(self.path, 'S'*4 + 'A'*8 + 'R'*68)
+        for x, expected in ((.1, .2), (.2, .2), (.3, .1875), (.4, .175),
+                            (.4, .175), (.5, .1625), (.56, .155), (.6, .15)):
+            self.pose = (x, 0., 0.)
+            self.now += .15
+            r._velocity(twist(.2, .1))
+            r._drive()
+            self.assertAlmostEqual(self.out[-1][0], expected)
+            self.assertAlmostEqual(self.out[-1][2], expected / 2)
+
+    def test_detour_into_approach_retains_original_edge_progress(self):
+        self.r._route_bends = RouteBends(self.path, 'S'*8 + 'A'*40 + 'L'*32)
+        self.begin()
+        self.exit_curve()
+        bends = self.r._route_bends
+        self.assertTrue(bends.profile.startswith('A'))
+        distance, fraction = bends.speed_preview(0.)
+        # The off-axis handoff connector is slightly longer than its chord.
+        tail = self.r._resume_path[:bends.profile.index('L') + 1]
+        remaining = sum(math.dist(a[:2], b[:2]) for a, b in zip(tail, tail[1:]))
+        self.assertAlmostEqual(distance, remaining)
+        self.assertAlmostEqual(fraction, remaining / (remaining + self.pose[0] - .4))
+
     def test_next_cone_needs_new_confirmation_after_cooldown(self):
         self.begin()
         self.exit_curve()
@@ -293,16 +354,16 @@ class MovingHandoffTests(unittest.TestCase):
         self.begin()
         self.assertEqual(self.r._joint.origin, (.01, 0., 0.))
         self.assertGreater(self.out[-1][0], 0.)
-        self.assertLess(self.out[-1][2], .10 * quartic(.0025)[2])
+        self.assertLess(self.out[-1][2], .12 * quartic(.003)[2])
 
     def test_entry_offset_is_corrected_without_stopping_or_shifting_the_curve(self):
         self.pose = (0., .0109, 0.)
         self.begin()
         self.assertEqual(self.r._joint.origin, (0., 0., 0.))
         v, lateral, w = self.out[-1]
-        self.assertAlmostEqual(v, .10)
+        self.assertAlmostEqual(v, .12)
         self.assertEqual(lateral, 0.)
-        self.assertLess(w, .10 * quartic(.0025)[2])
+        self.assertLess(w, .12 * quartic(.003)[2])
         self.exit_curve()
         self.assertTrue(all(v > 0. for v, _, _ in self.out))
 
@@ -329,7 +390,7 @@ class MovingHandoffTests(unittest.TestCase):
     def test_curve_and_tracker_use_the_same_installed_laser_offset(self):
         self.r._joint_centre = .068
         self.begin()
-        self.assertAlmostEqual(self.out[-1][2], .1 * quartic(.0025, .068)[2])
+        self.assertAlmostEqual(self.out[-1][2], .12 * quartic(.003, .068)[2])
         self.assertEqual(self.r._joint_arc, curve_path(self.pose, .068))
         self.exit_curve()
 
@@ -340,9 +401,40 @@ class MovingHandoffTests(unittest.TestCase):
         self.assertIn('剩余路线过短', self.r.detail)
         self.assertEqual(self.out, [(0., 0., 0.)])
 
+    def test_confirmation_at_50cm_uses_the_short_curve_until_handoff(self):
+        self.scan(10., .524)
+        self.scan(10.1, .512)
+        self.assertIsNone(self.r._joint)
+        self.scan(10.2, .50)
+        self.assertEqual(self.r.goal_state, 'joint_avoid', self.r.detail)
+        self.assertEqual(self.r._joint_arc, curve_path(self.pose, late=True))
+        self.assertAlmostEqual(self.out[-1][0], .12)
+        self.assertAlmostEqual(self.out[-1][2], .12 * quartic(.003, late=True)[2])
+        self.old_result.set_result(NS(status=5))
+        for i, point in enumerate(self.r._joint_arc[1:], 1):
+            self.pose = point
+            self.scan(10.2 + .105*i, 1.)
+        self.assertEqual(self.r.goal_state, 'joint_resuming', self.r.detail)
+        self.assertAlmostEqual(self.r._resume_path[0][0], LATE_LENGTH)
+        self.assertEqual(self.r._resume_path[-1], self.path[-1])
+        self.assertTrue(all(v > 0. for v, _, _ in self.out))
+
+    def test_53cm_keeps_original_curve(self):
+        self.begin(.53)
+        self.assertEqual(self.r._joint_arc, curve_path(self.pose))
+        self.assertAlmostEqual(self.r._joint.length, LENGTH)
+
+    def test_long_rear_overhang_still_observes_its_calibrated_minimum(self):
+        self.r._joint_centre = .02
+        self.assertGreater(entry_minimum(.02), .51)
+        self.scan(10., .54)
+        self.scan(10.25, .51)
+        self.assertIn('触发距离', self.r.detail)
+        self.assertEqual(self.out, [(0., 0., 0.)])
+
     def test_late_detection_cannot_start_a_curve_too_close_to_the_cone(self):
         self.scan(10., .61)
-        self.scan(10.25, .51)
+        self.scan(10.25, .499)
         self.assertIn('触发距离', self.r.detail)
         self.assertEqual(self.r.goal_state, 'canceling')
         self.old_result.set_result(NS(status=5))
@@ -356,7 +448,7 @@ class MovingHandoffTests(unittest.TestCase):
         self.old.cancel_goal_async.assert_not_called()
         self.scan(10.30, .57)
         self.assertEqual(self.r.goal_state, 'joint_avoid', self.r.detail)
-        self.assertAlmostEqual(self.out[-1][0], .10)
+        self.assertAlmostEqual(self.out[-1][0], .12)
 
     def test_heading_error_corrects_steering_without_canceling_avoidance(self):
         self.begin()

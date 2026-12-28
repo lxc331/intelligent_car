@@ -1,8 +1,4 @@
-"""Per-car servo calibration.
-
-The bench car (HW-A0857935) was confirmed on 2026-10-31 to use the same servo
-direction, limits and views as HW-10CCA58E, so both entries of CALIBRATIONS now
-carry the 1st car's measured values. No hardware required.
+"""Per-car servo calibration and opposing pitch directions. No hardware required.
 Run: python -m unittest tests.test_servo_calibration -v
 """
 import copy
@@ -27,8 +23,6 @@ def calibrated(profile):
 
 class ApplyCalibrationTests(unittest.TestCase):
     def test_second_car_gets_the_measured_envelope(self):
-        # 2026-10-31: this car runs the 1st car's measured servo set (see the
-        # comment on CALIBRATIONS["HW-A0857935"]).
         cfg = calibrated("HW-A0857935")
         servo = cfg["servo"]
         self.assertEqual(tuple(servo["limits"]["pitch"]), (1150, 2250))
@@ -42,14 +36,29 @@ class ApplyCalibrationTests(unittest.TestCase):
         self.assertEqual(cfg["traffic_light"]["dip_pitch"], 1450)
         self.assertEqual(cfg["traffic_light"]["restore_pitch"], 1500)
 
-    def test_first_car_keeps_the_original_envelope(self):
+    def test_first_car_uses_its_own_pitch_range_and_views(self):
         cfg = calibrated("HW-10CCA58E")
         servo = cfg["servo"]
-        self.assertEqual(tuple(servo["limits"]["pitch"]), (1150, 2250))
-        self.assertEqual(servo["actions"]["look_down"], 1300)
-        self.assertEqual(servo["signs"], {"pitch": 1, "yaw": 1})
-        self.assertEqual(cfg["traffic_light"]["confirm_pitch"], 1720)
-        self.assertEqual(cfg["traffic_light"]["dip_pitch"], 1450)
+        self.assertEqual(servo["limits"]["pitch"], [800, 1900])
+        self.assertEqual(servo["actions"]["look_down"], 1750)
+        self.assertEqual(servo["actions"]["look_forward"], 1550)
+        self.assertEqual(servo["signs"], {"pitch": -1, "yaw": 1})
+        self.assertEqual(cfg["traffic_light"]["confirm_pitch"], 1400)
+        self.assertEqual(cfg["traffic_light"]["dip_pitch"], 1750)
+        self.assertEqual(cfg["traffic_light"]["restore_pitch"], 1550)
+        self.assertEqual(len(servo["presets"]), 4)
+        for name, pose in servo["presets"].items():
+            self.assertEqual(pose["pitch"], 1750, name)
+
+    def test_explicit_calibration_keeps_the_requested_limits_without_rebinding_the_car(self):
+        cfg = copy.deepcopy(DEFAULTS)
+        cfg["car"]["profile_id"] = "HW-A0857935"
+        for profile, limits in (("HW-10CCA58E", [800, 1900]), ("HW-A0857935", [1150, 2250])):
+            normalize_servo_config(apply_calibration(cfg, profile))
+            self.assertEqual(cfg["servo"]["limits"]["pitch"], limits)
+            self.assertEqual(cfg["car"]["profile_id"], "HW-A0857935")
+            second = effective_config(cfg, "HW-A0857935")
+            self.assertEqual(second["servo"]["limits"]["pitch"], [1150, 2250])
 
     def test_unknown_profile_keeps_the_saved_values(self):
         cfg = copy.deepcopy(DEFAULTS)
@@ -123,6 +132,16 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(view["traffic_light"]["confirm_pitch"], 1720)
         self.assertEqual(view["traffic_light"]["dip_pitch"], 1450)
 
+    def test_first_car_pitch_range_is_not_the_shared_range(self):
+        cfg = load_config(self.write({"car": {"profile_id": "HW-10CCA58E"},
+                                      "servo": {"limits": {"pitch": [500, 2500]}}}))
+        self.assertEqual(cfg["servo"]["limits"]["pitch"], [1150, 2250])
+        for profile, expected in (("HW-10CCA58E", [800, 1900]),
+                                  ("HW-A0857935", [1150, 2250]),
+                                  ("HW-UNKNOWN", [1150, 2250])):
+            view = effective_config(cfg, profile)
+            self.assertEqual(view["servo"]["limits"]["pitch"], expected, profile)
+
     def test_calibration_table_only_lists_known_cars(self):
         self.assertEqual(set(CALIBRATIONS), {"HW-10CCA58E", "HW-A0857935"})
 
@@ -147,14 +166,30 @@ class TeleopDirectionTests(unittest.TestCase):
         app, controller = self.controller("HW-10CCA58E")
         app.state.update(servo_targets=dict(pitch=1500, yaw=1500))
         controller.press("i")
-        self.assertEqual(app.state.get("servo_targets")["pitch"], 1540)
+        self.assertEqual(app.state.get("servo_targets")["pitch"], 1460)
         controller.release("i")
         controller.press("k")
         self.assertEqual(app.state.get("servo_targets")["pitch"], 1500)
 
-    def test_pitch_key_moves_the_same_way_on_both_cars(self):
-        # 2026-10-31: the bench car uses the 1st car's direction, so "i" raises
-        # the numbers (looks up) on both profiles.
+    def test_first_pitch_step_uses_each_cars_own_origin(self):
+        for profile, up, down in (("HW-10CCA58E", 1510, 1590), ("HW-A0857935", 1340, 1260)):
+            for key, expected in (("i", up), ("k", down)):
+                with self.subTest(profile=profile, key=key):
+                    app, controller = self.controller(profile)
+                    controller.press(key)
+                    self.assertEqual(app.state.get("servo_targets")["pitch"], expected)
+                    controller.release(key)
+
+    def test_pitch_never_leaves_the_car_one_envelope(self):
+        app, controller = self.controller("HW-10CCA58E")
+        for key, bound in (("i", 800), ("k", 1900)):
+            app.state.update(servo_targets={"pitch": 1550})
+            for _ in range(21):
+                controller.press(key)
+                controller.release(key)
+            self.assertEqual(app.state.get("servo_targets")["pitch"], bound)
+
+    def test_pitch_key_keeps_original_direction_on_car_two(self):
         app, controller = self.controller("HW-A0857935")
         app.state.update(servo_targets=dict(pitch=1450, yaw=1500))
         controller.press("i")

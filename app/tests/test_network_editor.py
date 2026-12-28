@@ -336,6 +336,71 @@ class RoadEditorWindowTests(unittest.TestCase):
     def tearDown(self):
         self.root.destroy()
 
+    def test_long_path_and_resize_keep_every_tool_visible(self):
+        import tkinter as tk
+        from carapp.road_editor import RoadEditorWindow
+
+        window = RoadEditorWindow(self.root)
+        window.attributes("-alpha", 0.)
+        self.assertTrue(window.load(FIXTURE / "sandbox.json"))
+        window.path_label.config(text="很长的工程目录/" * 30 + "sandbox.json")
+        bar = window.edit_bar
+
+        def controls(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, (tk.Button, tk.OptionMenu)):
+                    yield child
+                yield from controls(child)
+
+        tools = list(controls(bar))
+        self.assertEqual(len(tools), 11)
+        self.assertIn(window.curve_menu, tools)
+        buttons = {tool.cget("text"): tool for tool in tools if isinstance(tool, tk.Button)}
+        delete = buttons["删除选中节点"]
+        self.assertIs(delete.master, buttons["保存路网"].master)
+        self.assertIsNot(delete.master, buttons["清空网络"].master)
+        for width in (1120, 560, 640, 1120):
+            window.geometry(f"{width}x620")
+            window.update()
+            for tool in tools:
+                with self.subTest(width=width, tool=tool.cget("text")):
+                    self.assertTrue(tool.winfo_ismapped())
+                    self.assertGreaterEqual(tool.winfo_width(), tool.winfo_reqwidth())
+                    self.assertGreaterEqual(tool.winfo_height(), tool.winfo_reqheight())
+                    x = tool.winfo_rootx() - bar.winfo_rootx()
+                    y = tool.winfo_rooty() - bar.winfo_rooty()
+                    self.assertTrue(0 <= x <= bar.winfo_width() - tool.winfo_width())
+                    self.assertTrue(0 <= y <= bar.winfo_height() - tool.winfo_height())
+
+    def test_header_delete_removes_only_selected_node_and_incident_edges_until_saved(self):
+        import tkinter as tk
+        from carapp.road_editor import RoadEditorWindow
+
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / FIXTURE.name
+            shutil.copytree(FIXTURE, copy)
+            window = RoadEditorWindow(self.root)
+            window.attributes("-alpha", 0.)
+            self.assertTrue(window.load(copy / "sandbox.json"))
+            delete = next(b for b in window.path_label.master.winfo_children()
+                          if isinstance(b, tk.Button) and b.cget("text") == "删除选中节点")
+            graph = copy / "road_network.yaml"
+            before = graph.read_bytes()
+            nodes, edges = set(window.editor.nodes), set(window.editor.edges)
+            delete.invoke()
+            self.assertIn("先点一个节点", window.info.cget("text"))
+            self.assertEqual(set(window.editor.nodes), nodes)
+            node, _ = min(edges)
+            window._click("network", *window.editor.nodes[node], 0.)
+            delete.invoke()
+            self.assertIsNone(window.selected)
+            self.assertEqual(set(window.editor.nodes), nodes - {node})
+            self.assertEqual(set(window.editor.edges), {edge for edge in edges if node not in edge})
+            self.assertEqual(graph.read_bytes(), before)
+            self.assertTrue(window.load(copy / "sandbox.json"))
+            self.assertEqual(set(window.editor.nodes), nodes)
+            self.assertEqual(set(window.editor.edges), edges)
+
     def test_drag_preview_cancel_release_undo_and_delete_mode(self):
         from carapp.road_editor import RoadEditorWindow
         from carapp.ui import theme

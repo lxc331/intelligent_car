@@ -129,9 +129,16 @@ class GripperFeature(Feature):
         active = getattr(self.ctx, "active_vehicle_id", "") or ""
         return active if active in ids else next(iter(ids))
 
+    @property
+    def task_vehicle_id(self):
+        # 当前按钮、视觉准备与标定只使用选中车；后台动作已独立锁定 target。
+        return getattr(self.ctx, "active_vehicle_id", "") or ""
+
     # ---------- 界面 ----------
     def build(self, parent):
         cfg = self.task_config()["servo"]
+        self._shown_servo = cfg
+        self._slider_widgets = {}
         self.ids = cfg["ids"]
         self.names = cfg["names"]
         self.limits = cfg["limits"]
@@ -276,7 +283,7 @@ class GripperFeature(Feature):
     # ---- 夹取动作 ----
     def _build_actions(self, parent):
         box = self._section(parent, "夹取动作（只动对应关节）")
-        self.actions = self.task_config()["servo"]["actions"]
+        self._action_buttons = {}
         rows = [tk.Frame(box, bg=theme.PANEL), tk.Frame(box, bg=theme.PANEL)]
         for row in rows:
             row.pack(fill="x")
@@ -289,9 +296,11 @@ class GripperFeature(Feature):
             ("云台俯视", "pitch", "look_down", 1.0),
             ("云台前视", "pitch", "look_forward", 1.0),
         )):
-            value = self.actions[action]
-            self._btn(rows[0 if index < 3 else 1], "%s %d" % (label, value),
-                      lambda k=key, v=value, d=duration: self.send({k: v}, d))
+            value = self._shown_servo["actions"][action]
+            button = self._btn(rows[0 if index < 3 else 1], "%s %d" % (label, value),
+                               lambda k=key, a=action, d=duration:
+                               self.send({k: self.task_config()["servo"]["actions"][a]}, d))
+            self._action_buttons[action] = (button, label)
 
     # ---- 预设 + 序列 ----
     def _build_presets(self, parent):
@@ -300,8 +309,8 @@ class GripperFeature(Feature):
 
         row1 = tk.Frame(box, bg=theme.PANEL)
         row1.pack(fill="x")
-        for name, pose in cfg.get("presets", {}).items():
-            self._btn(row1, name, lambda n=name, p=pose: self.apply_preset(n, p))
+        for name in cfg.get("presets", {}):
+            self._btn(row1, name, lambda n=name: self._current_preset(n))
 
         row = tk.Frame(box, bg=theme.PANEL)
         row.pack(fill="x", pady=(4, 0))
@@ -328,7 +337,7 @@ class GripperFeature(Feature):
     def _build_sliders(self, parent):
         cfg = self.task_config()["servo"]
         box = self._section(parent, "手动微调（拖动后点「应用」）")
-        tk.Label(box, text="相机两端各留 150；数值为目标指令，非位置回读",
+        tk.Label(box, text="按当前车辆限位；数值为目标指令，非位置回读",
                  bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.FONT_SMALL).pack(anchor="w")
         standby = cfg.get("presets", {}).get("待机（张爪）", {})
         for key in ("pitch", "yaw", "arm", "gripper"):
@@ -337,8 +346,7 @@ class GripperFeature(Feature):
         row = tk.Frame(box, bg=theme.PANEL)
         row.pack(anchor="w", pady=(6, 2))
         self._btn(row, "应用全部", self.apply_sliders, fg=theme.ACCENT)
-        self._btn(row, "恢复待机", lambda: self.apply_preset(
-            "待机", cfg["presets"].get("待机（张爪）", {})))
+        self._btn(row, "恢复待机", lambda: self._current_preset("待机（张爪）"))
 
         self.lbl_now = tk.Label(parent, text="当前目标：--", bg=theme.BG,
                                 fg=theme.TEXT_DIM, font=theme.FONT_SMALL,
@@ -366,9 +374,10 @@ class GripperFeature(Feature):
         line = tk.Frame(parent, bg=theme.PANEL)
         line.pack(fill="x", pady=1)
 
-        tk.Label(line, text="CH%d %s [%d–%d]" % (self.ids[key], self.names[key], lo, hi),
-                 width=29, anchor="w", bg=theme.PANEL,
-                 fg=theme.TEXT, font=theme.FONT_SMALL).pack(side="left")
+        title = tk.Label(line, text="CH%d %s [%d–%d]" % (self.ids[key], self.names[key], lo, hi),
+                         width=29, anchor="w", bg=theme.PANEL,
+                         fg=theme.TEXT, font=theme.FONT_SMALL)
+        title.pack(side="left")
 
         init = int(default) if default is not None else (lo + hi) // 2
         init = max(lo, min(hi, init))
@@ -385,6 +394,24 @@ class GripperFeature(Feature):
         sc.pack(side="left", fill="x", expand=True, padx=4)
         self.sliders[key] = var
         self.var_labels[key] = val
+        self._slider_widgets[key] = (title, sc)
+
+    def _refresh_servo_controls(self):
+        cfg = self.task_config()["servo"]
+        if cfg is self._shown_servo:
+            return
+        self.ids, self.names, self.limits = cfg["ids"], cfg["names"], cfg["limits"]
+        for action, (button, label) in self._action_buttons.items():
+            button.config(text="%s %d" % (label, cfg["actions"][action]))
+        standby = cfg.get("presets", {}).get("待机（张爪）", {})
+        for key, (title, scale) in self._slider_widgets.items():
+            lo, hi = self.limits[key]
+            title.config(text="CH%d %s [%d–%d]" % (self.ids[key], self.names[key], lo, hi))
+            scale.config(from_=lo, to=hi)
+            self.sliders[key].set(standby.get(key, (lo + hi) // 2))
+            self._on_slide(key, self.sliders[key].get())
+        self.lbl_now.config(text="当前目标：--")
+        self._shown_servo = cfg
 
     def _on_slide(self, key, value):
         self.var_labels[key].config(text=str(int(float(value))))
@@ -521,6 +548,9 @@ class GripperFeature(Feature):
             return
         self.ctx.publish_servo(targets, duration)
 
+    def _current_preset(self, name):
+        self.apply_preset(name, self.task_config()["servo"]["presets"].get(name))
+
     def apply_preset(self, name, pose):
         if self._busy:
             self.ctx.log("序列执行中，请先中止")
@@ -531,6 +561,9 @@ class GripperFeature(Feature):
         self.ctx.publish_servo(pose, 1.0)
 
     def apply_sliders(self):
+        if self.task_config()["servo"] is not self._shown_servo:
+            self.ctx.log("已切车，请核对新车滑杆数值后再应用")
+            return
         if self._busy:
             self.ctx.log("序列执行中，请先中止")
             return
@@ -574,20 +607,21 @@ class GripperFeature(Feature):
         # 注意：Tk 变量只能在主线程读，这里先取出，别丢进后台线程里 get()
         level_name = self.var_level.get()
         slow = self._speed()
+        actions = self.task_config()["servo"]["actions"]
         self.ctx.log("=== 一键夹取：前进 %.1fs / 后退 %.1fs（速度 %s）==="
                      % (fwd, back, level_name))
 
         def worker():
             steps = [
-                ("张爪", lambda: self.ctx.publish_servo({"gripper": self.actions["open"]}, 0.8,
+                ("张爪", lambda: self.ctx.publish_servo({"gripper": actions["open"]}, 0.8,
                                                         vehicle_id=target), 0.9),
-                ("降臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_down"]}, 0.8,
+                ("降臂", lambda: self.ctx.publish_servo({"arm": actions["arm_down"]}, 0.8,
                                                         vehicle_id=target), 1.1),
                 ("前进靠近", lambda: self._move_for(slow, 0, fwd, vehicle_id=target,
                                                    abort=lambda: task.abort), 0.2),
-                ("合爪", lambda: self.ctx.publish_servo({"gripper": self.actions["close"]}, 0.8,
+                ("合爪", lambda: self.ctx.publish_servo({"gripper": actions["close"]}, 0.8,
                                                         vehicle_id=target), 1.2),
-                ("抬臂", lambda: self.ctx.publish_servo({"arm": self.actions["arm_up"]}, 1.0,
+                ("抬臂", lambda: self.ctx.publish_servo({"arm": actions["arm_up"]}, 1.0,
                                                         vehicle_id=target), 1.4),
                 ("后退", lambda: self._move_for(-slow, 0, back, vehicle_id=target,
                                                 abort=lambda: task.abort), 0.2),
@@ -621,6 +655,7 @@ class GripperFeature(Feature):
             self.tracking.background_tick(st)
 
     def on_tick(self, st):
+        self._refresh_servo_controls()
         if self.tracking:
             self.tracking.tick(st, refresh=False)
         targets = st.get("servo_targets") or {}

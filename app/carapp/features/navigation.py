@@ -22,6 +22,8 @@ from carapp.core.drawn_route import (clean_stroke, fit_stroke,
 from carapp.core.drive_speed import (MAX_DRIVE_SPEED, MIN_DRIVE_SPEED,
                                      drive_presets, navigation_speed)
 from carapp.core.laser_scan import LaserMonitor
+from carapp.core.loop_route import LoopRoute, MAX_LAPS
+from carapp.core.route_closure import closure_path, loop_signals, preview_closure
 from carapp.core.joint_avoidance import (VisualRadarGate,
                                          joint_approach_speed_limit)
 from carapp.core.map_data import MapModel
@@ -43,9 +45,11 @@ from carapp.core.vehicle_tasks import VehicleTask
 from carapp.features.base import Feature
 from carapp.features.sandbox_navigation import SandboxNavigation
 from carapp.ui import theme
+from carapp.ui.loop_bar import LoopBar, confirm_closure
 from carapp.ui.mapping_camera import MappingCamera
 from carapp.ui.videoscreen import VehicleVideo
 from carapp.ui.navigation_map import NavigationMapPanel
+from carapp.ui.network_toolbar import NetworkToolbar
 from carapp.ui.speedpicker import SpeedPicker
 
 ROAD_SNAP = .5   # metres: click-to-node tolerance when picking road nodes
@@ -190,6 +194,11 @@ class NavigationTask(VehicleTask):
         self._loaded_stroke = False
         self.route_labels = ()
         self.route_checkpoints = ()
+        self.loop_mode = "once"
+        self.loop_count = "3"
+        self.loop_length = None
+        self.loop_progress = {}
+        self.loop_signals = None
         self._traffic_checkpoint = None
         self._traffic_checkpoint_snapshot = {}
         self._traffic_checkpoints = ()
@@ -362,6 +371,8 @@ class NavigationTask(VehicleTask):
         try:
             observer = self._checkpoint_observer()
             observer.start(checkpoints)
+            if getattr(self, "loop_signals", None):
+                observer.policy.cycle(*self.loop_signals)
             self._traffic_checkpoint_snapshot = observer.snapshot()
             return bool(observer.policy.active)
         except Exception:
@@ -387,6 +398,7 @@ class NavigationTask(VehicleTask):
             update(traffic_checkpoint={})
         if not keep_plan:
             self._traffic_checkpoints = ()
+            self.loop_signals = None
 
     def update_traffic_checkpoint(self):
         """Advance the route checkpoint state without touching the camera gimbal."""
@@ -401,6 +413,8 @@ class NavigationTask(VehicleTask):
             try:
                 observer = self._checkpoint_observer()
                 observer.start(self._traffic_checkpoints)
+                if getattr(self, "loop_signals", None):
+                    observer.policy.cycle(*self.loop_signals)
                 self._traffic_checkpoint_snapshot = observer.snapshot()
             except Exception as exc:
                 self.ctx.log("红绿灯检查点未启用：" + str(exc))
@@ -409,6 +423,8 @@ class NavigationTask(VehicleTask):
         pose = snapshot.get("pose")
         if pose is not None and snapshot.get("pose_stale"):
             pose = None
+        if getattr(self, "loop_signals", None):
+            observer.policy.sync_distance(self.loop_progress.get("distance", 0.))
         state = observer.update(pose, time.monotonic())
         self._traffic_checkpoint_snapshot = state
         # Always publish the current snapshot. When the final checkpoint
@@ -760,6 +776,8 @@ class NavigationFeature(Feature):
             finally:
                 self._speed_ready = True
         self.__dict__["_shown"] = task
+        if "loop_bar" in self.__dict__:
+            self.loop_bar.show(task)
         panel = self.__dict__.get("map_panel")
         if panel is None:
             return
@@ -864,6 +882,8 @@ class NavigationFeature(Feature):
             route_file_row, "选择已规划路线…", self.select_planned_route)
         self.btn_apply_route = self._button(
             route_file_row, "应用路线", self.apply_selected_route, theme.ACCENT)
+        self.loop_bar = LoopBar(panel, self.close_route)
+        self.loop_bar.pack(fill="x", pady=(2, 0))
         style_row = tk.Frame(panel, bg=theme.PANEL)
         style_row.pack(fill="x", pady=(2, 0))
         tk.Label(style_row, text="路线规划方式：", bg=theme.PANEL, fg=theme.TEXT_DIM,
@@ -924,30 +944,14 @@ class NavigationFeature(Feature):
         self._speed_ready = True
         self._build_config_dialog()
         # 人工路网的编辑工具条：进「人工路网编辑」时出现在地图上方（与最初版本一致）。
-        self.edit_bar = tk.Frame(parent, bg=theme.PANEL)
-        self.edit_label = tk.Label(self.edit_bar, text="", bg=theme.PANEL, fg=theme.TEXT_DIM,
-                                   anchor="w", font=theme.FONT_SMALL)
-        self.edit_label.pack(side="left", padx=4)
-        tk.Label(self.edit_bar, text="连边方式", bg=theme.PANEL, fg=theme.TEXT_DIM,
-                 font=theme.FONT_SMALL).pack(side="left", padx=(8, 2))
-        self.edit_curve = tk.StringVar(value="直线")
-        self.edit_curve_menu = tk.OptionMenu(
-            self.edit_bar, self.edit_curve, "直线", "左弯", "右弯")
-        self.edit_curve_menu.config(bg=theme.PANEL_2, fg=theme.TEXT,
-                                    highlightthickness=0, font=theme.FONT_SMALL,
-                                    anchor="w", width=6)
-        self.edit_curve_menu.pack(side="left", padx=(0, 5))
-        self._edit_button(self.edit_bar, "保存路网", self.save_edit_network, theme.OK)
-        self._edit_button(self.edit_bar, "红绿灯检查点（设/取消）",
-                          self.toggle_edit_traffic_light)
-        self._edit_button(self.edit_bar, "取货点（设/取消）",
-                          self.toggle_edit_pickup_point)
-        self._edit_button(self.edit_bar, "放货点（设/取消）",
-                          self.toggle_edit_dropoff_point)
-        self._edit_button(self.edit_bar, "清除两点连线", self.begin_delete_edit_edge)
-        self._edit_button(self.edit_bar, "删除选中节点", self.delete_edit_node)
-        self._edit_button(self.edit_bar, "撤销上一条边", self.undo_edit_edge)
-        self._edit_button(self.edit_bar, "取消选中", self.clear_edit_selection)
+        self.edit_bar = NetworkToolbar(
+            parent, save=self.save_edit_network, undo_edge=self.undo_edit_edge,
+            remove_edge=self.begin_delete_edit_edge, delete_node=self.delete_edit_node,
+            clear_selection=self.clear_edit_selection, traffic_light=self.toggle_edit_traffic_light,
+            pickup=self.toggle_edit_pickup_point, dropoff=self.toggle_edit_dropoff_point)
+        self.edit_label = self.edit_bar.summary
+        self.edit_curve = self.edit_bar.curve_mode
+        self.edit_curve_menu = self.edit_bar.curve_menu
         split = ttk.Panedwindow(parent, orient="horizontal")
         split.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self._map_split = split
@@ -1541,14 +1545,6 @@ class NavigationFeature(Feature):
                            fg=color or theme.TEXT, relief="flat", activebackground=theme.BORDER,
                            font=theme.FONT_SMALL, padx=7, pady=4)
         button.pack(side="left", padx=3, pady=2)
-        return button
-
-    @staticmethod
-    def _edit_button(parent, text, command, color=None):
-        button = tk.Button(parent, text=text, command=command, bg=theme.PANEL_2,
-                           fg=color or theme.TEXT, relief="flat", activebackground=theme.BORDER,
-                           font=theme.FONT_SMALL, padx=6, pady=3)
-        button.pack(side="left", padx=2, pady=2)
         return button
 
     # -- hand-built road graph ---------------------------------------------------
@@ -2664,6 +2660,8 @@ class NavigationFeature(Feature):
         self.route_checkpoints = checkpoints
         self.drawn_line = tuple((float(x), float(y)) for x, y in points)
         self.fitted_path = path
+        if labels and labels[0] is not None and labels[0] == labels[-1]:
+            self._task().loop_length = sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
         self.snapped_path = ()
         self.snapped_nodes = ()
         xg, yg = points[-1]
@@ -2738,6 +2736,29 @@ class NavigationFeature(Feature):
 
     # -- 路线存档 ---------------------------------------------------------------
     ROUTE_VERSION = 1
+
+    def close_route(self):
+        if self._busy() or self._auto_in_progress() or self._auto_plan_pending:
+            return self._notice("请在规划完成、停止导航后再闭合路线。", True)
+        task, network = self._task(), self.network
+        source = self.fitted_path
+        try:
+            closure = preview_closure(network, self.route_labels, self.drawn_line)
+            grid = self._route_grid()
+            radius = self.task_config().get("navigation", {}).get("corner_radius", .05)
+            preferred = closure.preferred_gate(network)
+            labels = confirm_closure(
+                self.ctx.root, closure, preferred,
+                lambda seq: closure_path(network, seq, grid, radius))
+            if not labels:
+                return False
+            if (self._task() is not task or network is not self.network
+                    or source is not self.fitted_path or self._busy() or self._auto_in_progress()):
+                raise ValueError("预览期间车辆或路线已变化，请重新预览")
+            points = tuple(network.node(i).pose[:2] for i in labels)
+            return self._apply_dotted(points, label="已闭合", labels=labels)
+        except ValueError as exc:
+            return self._notice("无法闭合路线：%s" % exc, True)
 
     def _routes_dir(self):
         return self.ctx.save_dir("导航路线")
@@ -2965,6 +2986,8 @@ class NavigationFeature(Feature):
         """短线条重画/换工程/重置共用：清掉本车全部线路与旧规划状态。"""
         # 作废沙盘那条可能还没回来的规划：迟到结果不得再把旧路线贴回地图。
         self.sandbox.invalidate_plan()
+        self._task().loop_length = None
+        self._task().loop_progress = {}
         self._loaded_stroke = False
         self.drawn_line = ()
         self.fitted_path = ()
@@ -3046,6 +3069,29 @@ class NavigationFeature(Feature):
         except ValueError:
             return points, "接入段校验失败，按原规划线"
 
+    def _loop_options(self, points):
+        task = self._task()
+        if task.loop_mode == "once" and not task.loop_length:
+            return {}, None
+        if task.route_kind not in ("dots", "auto") or not task.loop_length:
+            raise ValueError("请先对带编号的路线执行「闭合路线」")
+        laps = 1
+        if task.loop_mode == "forever":
+            laps = 0
+        elif task.loop_mode == "count":
+            raw = task.loop_count.strip()
+            if not raw.isdecimal() or len(raw) > 4 or not 1 <= int(raw) <= MAX_LAPS:
+                raise ValueError("指定圈数须为 1 到 %d 的整数" % MAX_LAPS)
+            laps = int(raw)
+        closure = preview_closure(self.network, self.route_labels, self.drawn_line)
+        if closure.changes or self.route_labels[0] not in closure.gates:
+            raise ValueError("请重新点「闭合路线」确认计圈节点和方向边")
+        if math.dist(points[0][:2], self.fitted_path[0][:2]) > .15:
+            raise ValueError("请将小车放在计圈节点附近，并确认定位与朝向")
+        loop = LoopRoute(self.fitted_path, None, laps)
+        signals = loop_signals(self.network, self.route_labels, self.drawn_line, self.fitted_path, loop)
+        return dict(laps=laps, loop_start=len(points)-len(self.fitted_path)), signals
+
     def launch_route(self):
         """「▶ 开始导航」：复核当前定位接入段，直接下发预览的路线。"""
         points = self.fitted_path
@@ -3059,6 +3105,10 @@ class NavigationFeature(Feature):
         if blockers or self._busy():
             return self._notice("导航尚未就绪：" + "；".join(blockers or ["请停止当前导航"]), True)
         points, connect_note = self._launch_points(points)
+        try:
+            options, cycle = self._loop_options(points)
+        except ValueError as exc:
+            return self._notice(str(exc), True)
         project = self.sandbox.project
         # 发车前把关键参数记进日志，现场「一闪而过」时仍可事后定位。
         self.ctx.log("沙盘导航：发车诊断 points=%d 首点=%s 末点=%s project=%r blockers=%r 接入=%s"
@@ -3088,6 +3138,11 @@ class NavigationFeature(Feature):
                 # _launch_points only prepends the live localization connector.
                 profile = "?" * (len(points) - len(self.fitted_path)) + profile
         checkpoint_active = False
+        task = self._task()
+        task.loop_progress = {}
+        task.loop_signals = cycle if cycle and cycle[0] else None
+        if options:
+            checkpoints = checkpoints_for_nodes(self.network, self.route_labels[:-1])
         if checkpoints:
             try:
                 checkpoint_active = self.start_traffic_checkpoint(checkpoints)
@@ -3095,11 +3150,11 @@ class NavigationFeature(Feature):
                 return self._notice("红绿灯检查点识别无法启动，已取消发车：%s" % exc, True)
         if not self.session.submit("follow_path", points, turn_profile=profile,
                                    project_id=project.metadata.get("id"),
-                                   pass_cost=cost, verify_path=verify):
+                                   pass_cost=cost, verify_path=verify, **options):
             if checkpoint_active:
                 self.stop_traffic_checkpoint()
             return self._notice("导航请求未提交，服务正忙；请重试。", True)
-        if not checkpoint_active:
+        if not checkpoint_active and not (options and checkpoints):
             self.stop_traffic_checkpoint()
         self.begin_cruise()
         self._clear_error()
@@ -3683,6 +3738,9 @@ class NavigationFeature(Feature):
             self._accept_navigation_pose(event)
         if op == "status":
             self.sandbox.on_status(result)
+            if (result.get("loop") and self._task().loop_length
+                    and self._planned_goal == self.goal and not self._stop_requested):
+                self._task().loop_progress = result["loop"]
         # goal/_planned_goal 同为 None 时原条件恒真，会把停止导航后的旧车端
         # 路径反复画回地图；只认「本轮确实发过车、目标未变」这一条，单看
         # _busy() 会在重画后把上一次执行的 path 贴到新路线旁边。
@@ -3765,6 +3823,8 @@ class NavigationFeature(Feature):
         config_busy = (self._loading or self._busy()
                        or remote.get("motion_active") or foreground_busy)
         self._set_button_state("btn_config", not config_busy)
+        if "loop_bar" in self.__dict__:
+            self.loop_bar.refresh(config_busy)
         self._set_button_state("btn_import",
                                not (self._loading or self.engaged or self._busy()))
         self._set_button_state("btn_navigate",

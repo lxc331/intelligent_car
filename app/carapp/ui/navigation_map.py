@@ -491,6 +491,8 @@ class NavigationMapPanel(MapPanel):
         self._draw_vehicle_and_selection(visible, snapshot, geometry)
 
     def _draw_routes(self, geometry):
+        loop = (self._dots_final and len(self.dots) > 3 and self.dots[0][2] is not None
+                and self.dots[0] == self.dots[-1])
         # 打点链：虚线逐段连接，节点带序号；绿色是起始点，红色是最新点。
         if self.dots:
             pixels = [self._point(point[0], point[1], geometry) for point in self.dots]
@@ -503,6 +505,8 @@ class NavigationMapPanel(MapPanel):
                 self.canvas.create_line(*flat, fill="#f0a52b", width=2,
                                         dash=(5, 3), tags="nav_dots")
             for index, (x, y) in enumerate(pixels):
+                if loop and index in (0, len(pixels)-1):
+                    continue
                 color = ("#5ad1a5" if index == 0 else
                          "#ed6670" if index == len(pixels) - 1 else "#ffd166")
                 self.canvas.create_oval(x - 6, y - 6, x + 6, y + 6,
@@ -536,10 +540,13 @@ class NavigationMapPanel(MapPanel):
             self.canvas.create_line(*points, fill="#f0a52b", width=3, tags="nav_path")
             if self.canvas.find_withtag("vehicle"):
                 self.canvas.tag_lower("nav_path", "vehicle")
-        self._marker(self.goal, "#ed6670", "目标", "nav_goal", geometry)
-        self._marker(self.initial, "#a98bff", "初始位姿", "nav_initial", geometry)
+        if not loop:
+            self._marker(self.goal, "#ed6670", "目标", "nav_goal", geometry)
+        if not loop or self.initial != self.start:
+            self._marker(self.initial, "#a98bff", "初始位姿", "nav_initial", geometry)
         if self.start is not None:
-            self._marker(self.start, "#5ad1a5", "起点", "nav_start", geometry)
+            label = "计圈 #%s" % self.dots[0][2] if loop else "起点"
+            self._marker(self.start, "#5ad1a5", label, "nav_start", geometry)
 
     def _draw_vehicle_and_selection(self, visible, snapshot, geometry):
         pose = visible.get("pose")

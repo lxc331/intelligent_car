@@ -1,13 +1,16 @@
 """Left-only red-cone detour geometry, independent of ROS and the desktop."""
+from bisect import bisect_right
 from functools import lru_cache
 import math
 
 
 LENGTH = 1.16
+LATE_LENGTH = 1.12
 HALF = LENGTH / 2
 OFFSET = .2358  # Approximate peak for the default profile, for legacy imports.
 EXIT_OFFSET = .050  # Default profile; see the last ordinate of each row.
-ENTRY_RANGE = (.53, .57)  # Radar readings, not physical distances to the base.
+ENTRY_RANGE = (.50, .57)  # Radar readings, not physical distances to the base.
+STANDARD_ENTRY = .53
 LASER_TO_CENTRE = (.26 - .09) / 2
 DEFAULT_CENTRE = .040  # Nominal geometry for offline callers; runtime uses the car's TF.
 
@@ -38,30 +41,69 @@ _SPANS = len(_PROFILES[0][1]) - 1
 _STEP = LENGTH / _SPANS
 _KNOTS = (0.,)*4 + tuple(i*_STEP for i in range(_SPANS+1)) + (LENGTH,)*4
 
+# Later confirmation leaves less distance for the nose to clear the base.
+# Denser entrance knots, same tangent constraints, 40 mm shorter main leg.
+# Fitted from the installation-specific lower limit through 550 mm to the
+# near edge (including the same 20 mm allowance as the standard profile).
+_LATE_KNOTS = (0.,)*5 + (
+    .02, .04, .075, .13, .18, .22, .25, .28, .32, .39, .50, .62, .75, .86,
+    .936, 1.013, 1.071,
+) + (LATE_LENGTH,)*5
+_LATE_PROFILES = (
+    (0, (315, 2475, 7186, 14403, 25539, 41327, 61349, 92325,
+         146194, 202667, 236393, 245751, 219822, 163578,
+         105635, 70838, 54564, 50470, 50000)),
+    (20, (336, 2470, 6884, 13888, 25229, 41749, 66685, 104110,
+          148586, 195124, 226548, 242840, 230095, 181770,
+          116352, 74888, 55477, 50565, 50000)),
+    (35, (352, 2385, 6516, 13391, 24780, 43296, 73125, 113792,
+          160322, 196475, 223434, 242636, 236550, 194079,
+          124116, 77708, 56106, 50630, 50000)),
+    (40, (353, 2383, 6417, 13367, 24647, 44382, 74905, 119889,
+          162978, 195462, 223260, 237851, 237531, 198563,
+          127825, 79098, 56427, 50663, 50000)),
+    (60, (349, 2337, 6531, 14069, 27806, 57141, 99171, 137491,
+          165877, 194350, 218286, 237171, 244167, 213368,
+          134968, 82810, 57899, 50817, 50000)),
+    (85, (319, 2458, 7576, 17800, 43374, 88566, 124403, 147027,
+          168821, 192599, 214500, 232193, 243434, 238433,
+          145980, 95438, 70677, 56667, 55000)),
+    (105, (174, 1414, 7517, 23624, 55933, 95597, 124983, 146665,
+           167691, 191307, 213932, 231990, 246101, 244609,
+           154068, 102612, 75877, 62064, 60000)),
+)
+
+
+def entry_minimum(centre):
+    """A longer rear overhang needs an earlier entry to keep the tail in lane."""
+    return max(ENTRY_RANGE[0], STANDARD_ENTRY - (STANDARD_ENTRY - ENTRY_RANGE[0]) * centre / .035)
+
 
 @lru_cache(maxsize=8)
-def _profile(centre):
+def _profile(centre, late=False):
+    profiles = _LATE_PROFILES if late else _PROFILES
     mm = centre * 1000.
-    if not -1e-8 <= mm <= _PROFILES[-1][0] + 1e-8:
+    if not -1e-8 <= mm <= profiles[-1][0] + 1e-8:
         raise ValueError('雷达安装位置超出当前左绕曲线的标定范围')
-    for (a, left), (b, right) in zip(_PROFILES, _PROFILES[1:]):
+    for (a, left), (b, right) in zip(profiles, profiles[1:]):
         if mm <= b + 1e-8:
             w = (mm-a)/(b-a)
             controls = tuple((u + w*(v-u))*1e-6 for u, v in zip(left, right))
             return (0., 0.) + controls + (controls[-1],)
 
 
-def quartic(x, centre=DEFAULT_CENTRE):
+def quartic(x, centre=DEFAULT_CENTRE, *, late=False):
     """de Boor interpolation with analytic first and second derivatives."""
-    x = max(0., min(LENGTH, x))
-    span = min(int(x / _STEP), _SPANS - 1)
-    y = list(_profile(centre)[span:span+5])
+    knots = _LATE_KNOTS if late else _KNOTS
+    x = max(0., min(knots[-1], x))
+    span = bisect_right(knots, x, 4, len(knots)-5) - 5
+    y = list(_profile(centre, late)[span:span+5])
     dy, ddy = [0.]*5, [0.]*5
     for level in range(1, 5):
         for j in range(4, level-1, -1):
             i = span + j
-            inv = 1. / (_KNOTS[i+5-level] - _KNOTS[i])
-            t = (x - _KNOTS[i]) * inv
+            inv = 1. / (knots[i+5-level] - knots[i])
+            t = (x - knots[i]) * inv
             ddy[j] = (1.-t)*ddy[j-1] + t*ddy[j] + 2.*inv*(dy[j]-dy[j-1])
             dy[j] = (1.-t)*dy[j-1] + t*dy[j] + inv*(y[j]-y[j-1])
             y[j] = (1.-t)*y[j-1] + t*y[j]
@@ -84,16 +126,18 @@ def local(origin, pose):
     return dx*c + dy*s, dy*c - dx*s
 
 
-def curve_point(origin, x, centre=DEFAULT_CENTRE):
-    y, heading, _ = quartic(x, centre)
+def curve_point(origin, x, centre=DEFAULT_CENTRE, *, late=False):
+    y, heading, _ = quartic(x, centre, late=late)
     c, s = math.cos(origin[2]), math.sin(origin[2])
     return (origin[0] + x*c - y*s, origin[1] + x*s + y*c,
             math.remainder(origin[2] + heading, math.tau))
 
 
-def curve_path(origin, centre=DEFAULT_CENTRE):
-    count = math.ceil(LENGTH / .01)
-    return tuple(curve_point(origin, i * LENGTH / count, centre) for i in range(count + 1))
+def curve_path(origin, centre=DEFAULT_CENTRE, *, late=False):
+    length = LATE_LENGTH if late else LENGTH
+    count = math.ceil(length / .01)
+    return tuple(curve_point(origin, i * length / count, centre, late=late)
+                 for i in range(count + 1))
 
 
 def entry_frame(path, pose):

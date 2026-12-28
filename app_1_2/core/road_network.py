@@ -8,6 +8,9 @@ The vendor ships the same on-disk shape in ``road_network/config/*.yaml``::
         to: [1, 2]                 # 有向邻接，双向需写两次
         name: 仓库                  # 可选地标名
         traffic_light: true        # 可选：经过此节点前检查红绿灯
+        turn_to: {1: left, 2: right}  # 可选：沿有向边行驶的转向，不改变线形
+        pickup_point: true         # 可选：取货点（当前路网最多一个）
+        dropoff_point: true        # 可选：放货点（当前路网最多一个）
 
 So vendor files load unchanged.  Planning differs on purpose: weighted
 Dijkstra over edge metres (shortest distance) instead of fewest hops, and the
@@ -45,10 +48,24 @@ class RoadNode:
     name: str = None
     traffic_light: bool = False
     curves: tuple = ()
+    turns: tuple = ()
+    pickup_point: bool = False
+    dropoff_point: bool = False
 
     def __post_init__(self):
         if not isinstance(self.traffic_light, bool):
             raise ValueError("路网节点红绿灯标记需要布尔值")
+        if not isinstance(self.pickup_point, bool):
+            raise ValueError("路网节点取货点标记需要布尔值")
+        if not isinstance(self.dropoff_point, bool):
+            raise ValueError("路网节点放货点标记需要布尔值")
+        seen = set()
+        for target, direction in self.turns:
+            if isinstance(target, bool) or not isinstance(target, int) or target not in self.to:
+                raise ValueError("节点 %d 的转向目标必须是 to 中的整数 id" % self.id)
+            if target in seen or direction not in ("left", "right"):
+                raise ValueError("节点 %d 到 %d 的转向只能指定一次 left 或 right" % (self.id, target))
+            seen.add(target)
 
     @property
     def pose(self):
@@ -58,6 +75,12 @@ class RoadNode:
         for node_id, x, y in self.curves:
             if node_id == target:
                 return float(x), float(y)
+        return None
+
+    def turn_to(self, target):
+        for node_id, direction in self.turns:
+            if node_id == target:
+                return direction
         return None
 
 
@@ -70,6 +93,12 @@ class RoadNetwork:
         self.source_path = Path(source_path) if source_path is not None else None
         if len(self.nodes) != len(ordered):
             raise ValueError("路网节点 id 重复")
+        pickup_nodes = [node.id for node in ordered if getattr(node, "pickup_point", False)]
+        if len(pickup_nodes) > 1:
+            raise ValueError("路网最多只能设置一个取货点：" + ", ".join(map(str, pickup_nodes)))
+        dropoff_nodes = [node.id for node in ordered if getattr(node, "dropoff_point", False)]
+        if len(dropoff_nodes) > 1:
+            raise ValueError("路网最多只能设置一个放货点：" + ", ".join(map(str, dropoff_nodes)))
 
     def __len__(self):
         return len(self.nodes)
@@ -106,6 +135,10 @@ class RoadNetwork:
     def curve(self, source, target):
         """Quadratic Bezier control point for a directed edge, or ``None``."""
         return self.node(source).curve_to(target)
+
+    def turn(self, source, target):
+        """Explicit travel direction (left/right), or None for an unmarked edge."""
+        return self.node(source).turn_to(target)
 
     def edge_points(self, source, target, step=DEFAULT_STEP):
         """Sampled ``(x, y, yaw)`` points for one directed edge."""
@@ -309,6 +342,15 @@ class RoadNetwork:
                 for target, cx, cy in node.curves:
                     lines.append("      %d: [%s, %s]" % (
                         target, _short(cx), _short(cy)))
+            turns = getattr(node, "turns", ())
+            if turns:
+                lines.append("    turn_to:")
+                for target, direction in turns:
+                    lines.append("      %d: %s" % (target, direction))
+            if getattr(node, "pickup_point", False):
+                lines.append("    pickup_point: true")
+            if getattr(node, "dropoff_point", False):
+                lines.append("    dropoff_point: true")
         return "\n".join(lines) + "\n"
 
     def save(self, path):
@@ -390,7 +432,8 @@ def parse_road_network(text, source_path=None):
 def _parse_node(entry, index):
     if not isinstance(entry, dict):
         raise ValueError("路网第 %d 个节点需要字段映射" % (index + 1))
-    unknown = set(entry) - {"id", "pose", "to", "name", "traffic_light", "curve_to"}
+    unknown = set(entry) - {"id", "pose", "to", "name", "traffic_light", "curve_to", "turn_to",
+                           "pickup_point", "dropoff_point"}
     if unknown:
         raise ValueError("路网节点含未知字段：" + ", ".join(sorted(unknown)))
     node_id = entry.get("id")
@@ -439,8 +482,17 @@ def _parse_node(entry, index):
             raise ValueError("节点 %d 的曲线控制点需要 [x, y]" % node_id)
         curves.append((raw_target, _finite(control[0], "curve x"),
                        _finite(control[1], "curve y")))
+    raw_turns = entry.get("turn_to", {})
+    if not isinstance(raw_turns, dict):
+        raise ValueError("节点 %d 的 turn_to 需要映射" % node_id)
+    pickup_point = entry.get("pickup_point", False)
+    if not isinstance(pickup_point, bool):
+        raise ValueError("节点 %d 的 pickup_point 需要 true 或 false" % node_id)
+    dropoff_point = entry.get("dropoff_point", False)
+    if not isinstance(dropoff_point, bool):
+        raise ValueError("节点 %d 的 dropoff_point 需要 true 或 false" % node_id)
     return RoadNode(node_id, x, y, yaw, tuple(ordered), name, traffic_light,
-                    tuple(sorted(curves)))
+                    tuple(sorted(curves)), tuple(raw_turns.items()), pickup_point, dropoff_point)
 
 
 def _finite(value, label):

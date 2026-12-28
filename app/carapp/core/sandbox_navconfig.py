@@ -1,9 +1,9 @@
 """Road-following profile: RPP + independent keepout, applied to a temporary copy."""
 if __package__:
-    from .road_tracking import CONTROL_HZ, LOOKAHEAD, START_ANGLE, curve_radius
+    from .road_tracking import ANGULAR_LIMIT, CONTROL_HZ, LOOKAHEAD, START_ANGLE, curve_radius
     from .road_steering import MAX_LOOKAHEAD, YAW_DECEL
 else:
-    from road_tracking import CONTROL_HZ, LOOKAHEAD, START_ANGLE, curve_radius
+    from road_tracking import ANGULAR_LIMIT, CONTROL_HZ, LOOKAHEAD, START_ANGLE, curve_radius
     from road_steering import MAX_LOOKAHEAD, YAW_DECEL
 
 
@@ -12,6 +12,7 @@ def road_parameters(params,root,speed):
     control['controller_frequency']=CONTROL_HZ
     smooth=params['velocity_smoother']['ros__parameters']
     smooth['smoothing_frequency']=CONTROL_HZ
+    smooth['max_velocity'][2], smooth['min_velocity'][2] = ANGULAR_LIMIT, -ANGULAR_LIMIT
     smooth['max_accel'][2], smooth['max_decel'][2] = YAW_DECEL, -YAW_DECEL
     # 20 Hz 下平滑器起转首步为 0.025 rad/s，不能被厂家的 0.05 死区清零。
     if 'deadband_velocity' in smooth:
@@ -32,7 +33,7 @@ def road_parameters(params,root,speed):
         use_collision_detection=False,max_allowed_time_to_collision_up_to_carrot=1.,
         use_regulated_linear_velocity_scaling=True,regulated_linear_scaling_min_radius=curve_radius(speed),
         regulated_linear_scaling_min_speed=min(.02,speed),use_cost_regulated_linear_velocity_scaling=False,
-        use_rotate_to_heading=True,rotate_to_heading_angular_vel=.45,rotate_to_heading_min_angle=START_ANGLE,
+        use_rotate_to_heading=True,rotate_to_heading_angular_vel=ANGULAR_LIMIT,rotate_to_heading_min_angle=START_ANGLE,
         max_angular_accel=.9,allow_reversing=False,transform_tolerance=.2)
     # The keepout mask only restricts planning. Keeping it in the local costmap
     # marks every cell off the 25-27 cm sandbox road lethal, so the controller

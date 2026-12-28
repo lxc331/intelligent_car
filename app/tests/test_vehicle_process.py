@@ -1,10 +1,12 @@
 """Offline tests for the color-tracking process controller."""
+import shlex
 import time
 import unittest
+from unittest.mock import patch
 
 from carapp.core.vehicle_process import (
     ColorTrackProcessService, RemoteProcessError, START_SCRIPT, STOP_SCRIPT,
-    parse_process_status)
+    STATUS_SCRIPT, _container_command, parse_process_status)
 
 
 def wait_until(check, timeout=3.0):
@@ -48,6 +50,16 @@ class ChannelDropsAfterStop(FakeConnection):
 
 
 class ProcessStatusTests(unittest.TestCase):
+    def test_status_uses_plain_shell_without_ros_initialization(self):
+        self.assertEqual(shlex.split(_container_command(STATUS_SCRIPT)), [
+            "sudo", "-n", "docker", "exec", "-u", "ubuntu", "ClawPi",
+            "sh", "-c", STATUS_SCRIPT,
+        ])
+        self.assertIn("pgrep -f", STATUS_SCRIPT)
+        self.assertNotIn("source ", STATUS_SCRIPT)
+        for action in (START_SCRIPT, STOP_SCRIPT):
+            self.assertIn("source /opt/ros/humble/setup.bash", _container_command(action))
+
     def test_status_parser_accepts_colored_process_output(self):
         self.assertEqual(parse_process_status("\x1b[32mRUNNING=17,23,\x1b[0m\n"),
                          (True, (17, 23)))
@@ -75,6 +87,15 @@ class ProcessToggleTests(unittest.TestCase):
 
     def tearDown(self):
         self.service.close()
+
+    def test_refresh_throttled_for_ten_seconds_but_explicit_refresh_is_immediate(self):
+        with patch("carapp.core.vehicle_process.time.monotonic", return_value=100.) as now:
+            self.assertTrue(self.service.request_refresh())
+            now.return_value = 109.99
+            self.assertFalse(self.service.request_refresh())
+            now.return_value = 110.
+            self.assertTrue(self.service.request_refresh())
+            self.assertTrue(self.service.request_refresh(interval=0))
 
     def test_toggle_starts_then_stops_and_verifies_real_process_state(self):
         self.assertTrue(self.service.request_refresh(interval=0))

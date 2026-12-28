@@ -66,21 +66,21 @@ class EffectiveConfigTests(unittest.TestCase):
 
 class ServoRoutingTests(unittest.TestCase):
     def test_publish_servo_validates_against_target_vehicle_limits(self):
-        """切到 B 后给 A 发舵机指令，必须用 A 的限位，不能被 B 的覆盖。"""
-        custom = copy.deepcopy(CALIBRATIONS)
-        custom[ID_B]["servo"]["limits"]["pitch"] = [1400, 2250]  # B 不接受 1300
-        cfg = copy.deepcopy(DEFAULTS)
-        with patch.dict(CALIBRATIONS, custom, clear=True):
-            app = two_cars_with_views(cfg)
+        """校验按目标车执行，低端和高端都不能串用另一辆车的限位。"""
+        app = two_cars_with_views()
         car_a, car_b = app.registry.get(ID_A), app.registry.get(ID_B)
-        app.registry.set_active(ID_B)
         before_a, before_b = list(car_a.bridge.published), list(car_b.bridge.published)
-        self.assertTrue(app.ctx.publish_servo({"pitch": 1300}, vehicle_id=ID_A))
-        self.assertEqual(len(car_a.bridge.published), len(before_a) + 1,
-                         "A 车应收到舵机指令")
-        self.assertEqual(car_b.bridge.published, before_b, "不能落到新车 B")
-        self.assertFalse(app.ctx.publish_servo({"pitch": 1300}, vehicle_id=ID_B),
-                         "同一位置超出 B 车限位，应被拒绝")
+        self.assertTrue(app.ctx.publish_servo({"pitch": 1901}, vehicle_id=ID_B))
+        self.assertEqual(len(car_b.bridge.published), len(before_b) + 1)
+        for value in (799, 1901):
+            self.assertFalse(app.ctx.publish_servo({"pitch": value, "yaw": 1500}, vehicle_id=ID_A))
+        self.assertEqual(car_a.bridge.published, before_a, "整组越界请求不得发出")
+        app.registry.set_active(ID_B)
+        for value in (800, 1900):
+            self.assertTrue(app.ctx.publish_servo({"pitch": value}, vehicle_id=ID_A))
+            self.assertEqual(car_a.bridge.published[-1][1]["state"][0]["position"], [value])
+        self.assertFalse(app.ctx.publish_servo({"pitch": 800}, vehicle_id=ID_B))
+        self.assertEqual(len(car_b.bridge.published), len(before_b) + 1)
 
     def test_change_host_does_not_rewrite_global_servo(self):
         custom = copy.deepcopy(CALIBRATIONS)
@@ -331,6 +331,41 @@ class GripperPerVehicleTests(unittest.TestCase):
         self.assertEqual(feature.motion_vehicle_ids, {ID_A})
         self.assertEqual(set(app._stream_targets()), {ID_A, ID_B},
                          "后台动作车的画面租约要保留")
+
+    def test_pitch_controls_follow_selection_even_with_another_car_busy(self):
+        import tkinter as tk
+        app = two_cars_with_views()
+        root = app.root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        feature = GripperFeature(app.ctx)
+        feature.build(root)
+        self.addCleanup(feature.on_close)
+        feature.cam.on_tick = Mock()
+        other = feature._task_for(ID_A)
+        for vid, down, limits in ((ID_A, 1750, (800, 1900)),
+                                  (ID_B, 1300, (1150, 2250)),
+                                  (ID_A, 1750, (800, 1900))):
+            other.busy = vid == ID_B
+            app.registry.set_active(vid)
+            car = app.registry.get(vid)
+            before = len(car.bridge.published)
+            if feature._shown_servo is not car.config["servo"]:
+                feature.apply_sliders()
+                self.assertEqual(len(car.bridge.published), before)
+            button = feature._action_buttons["look_down"][0]
+            button.invoke()  # 刷新之前点击也不能发上一辆车的目标
+            self.assertEqual(len(car.bridge.published), before + 1)
+            self.assertEqual(car.state.get("servo_targets")["pitch"], down)
+            feature.on_tick(car.state.snapshot())
+            self.assertEqual(button["text"], "云台俯视 %d" % down)
+            scale = feature._slider_widgets["pitch"][1]
+            self.assertEqual((scale["from"], scale["to"]), limits)
+            self.assertEqual(feature.sliders["pitch"].get(), down)
+            self.assertEqual(feature.tracking.pose()["pitch"], down)
+            feature._current_preset("夹取准备")
+            self.assertEqual(len(car.bridge.published), before + 2)
+            self.assertEqual(car.state.get("servo_targets")["pitch"], down)
 
     def test_stop_current_only_stops_selected_vehicle(self):
         app = two_cars_with_views()

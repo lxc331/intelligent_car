@@ -20,7 +20,7 @@ LAUNCHER_PATTERN = "/opt/ros/humble/bin/ros2 launch example [c]olor_track_pick.l
 RUNNER_PATTERN = "/opt/ros/humble/bin/ros2 run example [c]olor_track_pick"
 
 STATUS_SCRIPT = r"""
-pids=$(pgrep -f '%s' || true)
+pids=$(pgrep -f '%s') || [ "$?" -eq 1 ] || exit 2
 if [ -n "$pids" ]; then
   printf 'RUNNING=%%s\n' "$(printf '%%s' "$pids" | tr '\n' ',')"
 else
@@ -96,6 +96,12 @@ def parse_process_status(output):
 
 
 def _container_command(script):
+    # Status only needs procfs. Loading the ROS workspace on every poll is costly.
+    if script == STATUS_SCRIPT:
+        return shlex.join([
+            "sudo", "-n", "docker", "exec", "-u", "ubuntu", "ClawPi",
+            "sh", "-c", script,
+        ])
     inner = (
         "source /home/ubuntu/.zshrc >/dev/null 2>&1; "
         "source /opt/ros/humble/setup.bash >/dev/null 2>&1; "
@@ -196,7 +202,7 @@ class SSHProcessConnection:
 class ColorTrackProcessService:
     """Own the request/verification loop for one vehicle."""
 
-    REFRESH_INTERVAL = 4.0
+    REFRESH_INTERVAL = 10.0
     OPERATION_TIMEOUT = 40.0
 
     def __init__(self, host, username, password="", port=22, profile_id="",

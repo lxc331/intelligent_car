@@ -33,7 +33,8 @@ class SteeringGeometryTests(unittest.TestCase):
             road.begin(moving=True)
             road._preview.confirmed = road._preview.applied = .20
             command = (.25, 0., -side*.25)
-            pose = (.25, .06*side, side*math.radians(10.))
+            # 20 cm sees ~35°, but the original 14 cm sees ~47°.
+            pose = (.25, .08*side, side*math.radians(12.))
             self.assertEqual(road.filter_command(LINE, 5, pose, command), (0., 0., command[2]))
             self.assertEqual(road.target, .14)
 

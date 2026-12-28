@@ -4,15 +4,15 @@ waypoints:
     to: [123]
     name: 路口1
   - id: 36
-    pose: [0.3585, -3.071]
+    pose: [0.2363, -3.004]
     to: [225]
     name: 路口36
     curve_to:
-      225: [0.5246, -3.1616]
+      225: [0.5838, -3.144]
     turn_to:
       225: left
   - id: 51
-    pose: [0.1035, -2.875]
+    pose: [0.0011, -2.7788]
     to: [36]
     name: 路口51
   - id: 65
@@ -20,11 +20,11 @@ waypoints:
     to: [69]
     name: 路口65
   - id: 69
-    pose: [3.9789, 0.1383]
+    pose: [3.9479, 0.1042]
     to: [85]
     name: 路口69
     curve_to:
-      85: [4.019, 0.4216]
+      85: [4.013, 0.3958]
     turn_to:
       85: left
   - id: 85
@@ -154,7 +154,7 @@ waypoints:
     name: 路口224
     traffic_light: true
   - id: 225
-    pose: [0.6886, -3.0673]
+    pose: [0.8847, -2.9209]
     to: [101]
     name: 路口225
   - id: 227
@@ -338,7 +338,7 @@ waypoints:
       94: left
   - id: 295
     pose: [0.854, -0.9615]
-    to: [213]
+    to: [213, 175]
     name: 路口295
     curve_to:
       213: [0.9502, -0.508]
@@ -346,7 +346,7 @@ waypoints:
       213: left
   - id: 296
     pose: [0.4953, -1.3155]
-    to: [175, 292, 295]
+    to: [292, 295]
     name: 路口296
     traffic_light: true
     turn_to:

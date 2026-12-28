@@ -13,6 +13,12 @@ ACTION_KEYS = {"t": ("arm", "arm_up"), "g": ("arm", "arm_down"),
 CONTROL_KEYS = BASE_KEYS | CAMERA_KEYS | ACTION_KEYS.keys()
 
 
+def initial_pitch(servo):
+    """没有下发记录时的微调基准；未单独设置的车辆沿用俯视。"""
+    origin = servo.get("teleop_pitch_origin", "look_down")
+    return servo["actions"][origin]
+
+
 class TeleopController:
     def __init__(self, ctx, *, clock=time.monotonic, autostart=True):
         self.ctx = ctx
@@ -108,12 +114,12 @@ class TeleopController:
 
         if keys.intersection(CAMERA_KEYS) and now >= self.next_camera:
             current = self.ctx.state.get("servo_targets") or {}
-            limits = self._config()["servo"]["limits"]
-            actions = self._config()["servo"]["actions"]
-            signs = self._config()["servo"].get("signs") or {}
+            servo = self._config()["servo"]
+            limits = servo["limits"]
+            signs = servo.get("signs") or {}
             targets = {}
             for joint, delta, fallback in (
-                ("pitch", int("i" in keys) - int("k" in keys), actions["look_down"]),
+                ("pitch", int("i" in keys) - int("k" in keys), initial_pitch(servo)),
                 ("yaw", int("j" in keys) - int("l" in keys), 1500),
             ):
                 if not delta:

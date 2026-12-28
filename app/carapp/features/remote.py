@@ -2,7 +2,7 @@
 import tkinter as tk
 
 from carapp.core.drive_speed import MAX_DRIVE_SPEED, MIN_DRIVE_SPEED, drive_presets
-from carapp.core.teleop import CONTROL_KEYS, TeleopController
+from carapp.core.teleop import CONTROL_KEYS, TeleopController, initial_pitch
 from carapp.config import save_preferences
 from carapp.features.base import Feature
 from carapp.ui import theme
@@ -293,10 +293,11 @@ class RemoteFeature(Feature):
         self.status.config(text=text, fg=theme.OK if self._armed else theme.ACCENT)
         self._update_target_label()
         values = st.get("servo_targets") or {}
-        names = self.task_config()["servo"]["names"]
-        self.targets.config(text="舵机目标：%s（非位置回读；云台首次以俯视 %d / 水平 1500 为基准）" %
+        servo = self.task_config()["servo"]
+        names = servo["names"]
+        self.targets.config(text="舵机目标：%s（非位置回读；首次基准：俯仰 %d / 水平 1500）" %
                             ("  ".join("%s %s" % (names[k], v) for k, v in values.items() if k in names) or "--",
-                             self.task_config()["servo"]["actions"]["look_down"]))
+                             initial_pitch(servo)))
         self.cam.on_tick(st)
 
     def _update_target_label(self):

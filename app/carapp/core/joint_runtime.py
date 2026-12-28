@@ -5,14 +5,16 @@ import time
 if __package__:
     from .drive_speed import MAX_DRIVE_SPEED
     from .joint_avoidance import JointAvoidSequence, JointAvoidSettings, joint_approach
-    from .route_speed import SLOW_SPEED
-    from .joint_curve import ENTRY_RANGE, advance_route, curve_path, entry_frame, local, remaining_path
+    from .route_speed import JOINT_SPEED
+    from .joint_curve import (ENTRY_RANGE, STANDARD_ENTRY, advance_route, curve_path,
+                              entry_frame, entry_minimum, local, remaining_path)
     from .navigation_path import check_centerline, checked_path
 else:
     from drive_speed import MAX_DRIVE_SPEED
     from joint_avoidance import JointAvoidSequence, JointAvoidSettings, joint_approach
-    from route_speed import SLOW_SPEED
-    from joint_curve import ENTRY_RANGE, advance_route, curve_path, entry_frame, local, remaining_path
+    from route_speed import JOINT_SPEED
+    from joint_curve import (ENTRY_RANGE, STANDARD_ENTRY, advance_route, curve_path,
+                             entry_frame, entry_minimum, local, remaining_path)
     from path_rules import check_centerline, checked_path
 
 
@@ -73,6 +75,7 @@ class JointRuntime:
         self._joint_accepted_at = None
         self._joint_cooldown = 0.
         self._joint_old_handle = None
+        self._joint_preempted = False
         self._joint_route_index = 0
         self._joint_turn_profile = None
 
@@ -129,12 +132,16 @@ class JointRuntime:
                                   ('navigating', 'joint_avoid', 'joint_resuming')))
 
     def _enter_joint(self, settings, now):
-        if not ENTRY_RANGE[0] - 1e-6 <= self._joint_range <= ENTRY_RANGE[1] + 1e-6:
-            raise ValueError('雷达触发距离 %.3f m 不在左绕曲线标定范围 %.2f–%.2f m' %
-                             (self._joint_range, *ENTRY_RANGE))
+        distance = self._joint_range
+        minimum = entry_minimum(self._joint_centre)
+        if not minimum - 1e-6 <= distance <= ENTRY_RANGE[1] + 1e-6:
+            raise ValueError('雷达触发距离 %.3f m 不在本车左绕曲线标定范围 %.3f–%.3f m' %
+                             (distance, minimum, ENTRY_RANGE[1]))
+        late = distance < STANDARD_ENTRY - 1e-6
         pose = self._pose()
         if not pose or self._explicitly_stopped or not self.follower.server_is_ready():
             raise ValueError('定位、原路线或跟随控制器不可用')
+        refill = self._loop_for_detour(pose) if getattr(self, '_loop', None) else None
         path = self._resume_path or self.path
         if self._resume_path:
             start = advance_route(path, self._joint_route_index, pose)
@@ -144,14 +151,15 @@ class JointRuntime:
             raise ValueError('无法确认当前路线进度')
         path = checked_path(path[start:])
         origin = entry_frame(path, pose)
-        arc = curve_path(origin, self._joint_centre)
+        arc = curve_path(origin, self._joint_centre, late=late)
         tail = remaining_path(path, origin, arc[-1], start=0)
         # The offset fades over a variable number of points, not a fixed 23.
         self._clear_joint_path((pose,) + arc + tail[1:])
         profile = getattr(getattr(self, '_route_bends', None), 'profile', None)
         self._joint_turn_profile = profile[start:] if profile is not None else None
+        self._joint_profile_start = start
         self._resume_path = path
-        self._joint = JointAvoidSequence(settings, centre=self._joint_centre)
+        self._joint = JointAvoidSequence(settings, centre=self._joint_centre, late=late)
         # _track_joint checks the measured pose in this frame before publishing.
         self._joint_view = self._joint.begin(origin, now)
         self._joint_arc = arc
@@ -159,12 +167,17 @@ class JointRuntime:
         self._joint_exit_at = self._joint_accepted_at = self._joint_hold_at = None
         self._joint_cancel_deadline = now + 2.
         self._joint_old_handle = self.goal_handle
+        self._joint_preempted = bool(refill)
         self.goal_state = 'joint_avoid'
         self.command = None
         self._deviation_since = 0.
         # Nav2 publishes only to the owner's private topic. Its asynchronous
         # cancel must never interrupt the new owner's velocity stream.
-        self.cancel_future = self.goal_handle.cancel_goal_async()
+        if refill and refill.get('retired'):
+            self.goal_handle = self._joint_old_handle = None
+            self.cancel_future = None
+        else:
+            self.cancel_future = self.goal_handle.cancel_goal_async()
 
     def _step_joint_avoid(self, now):
         try:
@@ -179,7 +192,7 @@ class JointRuntime:
         limit = self.lease.get('traffic_speed_limit') if self.lease.get('traffic_enabled') else None
         if limit is not None and not 0. < float(limit) <= MAX_DRIVE_SPEED:
             raise ValueError('交通场景速度限制无效')
-        speed = min(self.speed, self._joint.settings.linear_speed, SLOW_SPEED)
+        speed = min(self.speed, self._joint.settings.linear_speed, JOINT_SPEED)
         return min(speed, float(limit)) if limit is not None else speed
 
     def _track_joint(self, now):
@@ -222,6 +235,9 @@ class JointRuntime:
             request = dict(epoch=self.goal_epoch, internal_resume=True, joint_resume=True)
             if profile is not None:
                 request['turn_profile'] = ''.join(profile[i] for i in segments)
+                if request['turn_profile'].startswith('A'):
+                    index = self._joint_profile_start + segments[0]
+                    request['approach_offset'] = self._route_bends.approach_offset(index, pose)
             self._navigate(request, tail[-1], tail)
             if self._joint is not None:
                 self._handoff_joint(now, pose, speed)

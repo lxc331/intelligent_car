@@ -3,6 +3,7 @@ import ast
 import base64
 from concurrent.futures import Future
 import math
+from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
@@ -47,8 +48,9 @@ class RoadTrackingTests(unittest.TestCase):
             self.assertFalse(follow['use_velocity_scaled_lookahead_dist'])
             self.assertTrue(follow['use_interpolation'])
             self.assertEqual(follow['rotate_to_heading_min_angle'], START_ANGLE)
-            self.assertAlmostEqual(follow['regulated_linear_scaling_min_radius'], max(.20, speed/.35))
-            self.assertEqual(smooth['max_velocity'], [speed, 0., .35])
+            self.assertAlmostEqual(follow['regulated_linear_scaling_min_radius'], max(.20, speed/.45))
+            self.assertEqual(smooth['max_velocity'], [speed, 0., .45])
+            self.assertEqual(smooth['min_velocity'], [0., 0., -.45])
 
     def test_local_carrot_interpolates_and_does_not_jump_to_later_lap(self):
         path = [(0.,0.,2.), (.1,0.,0.), (.1,.1,0.), (0.,0.,0.), (-.15,0.,0.)]
@@ -56,15 +58,17 @@ class RoadTrackingTests(unittest.TestCase):
         self.assertAlmostEqual(heading_error(path, 3, (0.,0.,-math.pi+.02)), -.02)
         self.assertIsNone(heading_error(PATH, 3, (.32,0.,0.)))
 
-    def test_thirty_degree_start_and_hysteresis_in_both_directions(self):
-        self.assertAlmostEqual(START_ANGLE, math.radians(30.))
+    def test_forty_five_degree_start_and_hysteresis_in_both_directions(self):
+        self.assertAlmostEqual(START_ANGLE, math.radians(45.))
+        self.assertEqual(START_ANGLE, TRACK_ANGLE)
         for side in (-1, 1):
             self.road.begin()
-            for degrees, moving in ((30.01, False), (30., True), (29.9, True),
-                                    (30.01, False), (29., False), (9., False), (8., True)):
+            for degrees, moving in ((45.01, False), (45., True), (44.9, True),
+                                    (45.01, False), (44., False), (9., False), (8., True)):
                 command = self.road.filter_command(PATH, 0, (0.,0.,side*math.radians(degrees)), DRIVE)
                 self.assertEqual(self.road.tracking, moving)
-                self.assertEqual(command[0], DRIVE[0] if moving else 0.)
+                self.assertEqual(command[0] > 0., moving)
+                self.assertLessEqual(command[0], DRIVE[0])
                 self.assertEqual(command[2], DRIVE[2])
 
     def test_moving_handoff_is_not_a_standing_start_and_zero_is_preserved(self):
@@ -77,19 +81,39 @@ class RoadTrackingTests(unittest.TestCase):
         self.assertEqual(self.road.filter_command(PATH, 0, (0.,0.,.31), DRIVE), DRIVE)
         self.assertEqual(self.road.filter_command(PATH, 3, (.32,0.,0.), (0.,0.,.2)), (0.,0.,.2))
 
+    def test_correction_limits_only_forward_and_recovers_without_a_jump(self):
+        for sign in (1, -1):
+            road = self.road
+            road.begin(moving=True)
+            cmd = (.15, 0., sign * .42)
+            limits = []
+            for i, degrees in enumerate((11., 20., 30., 35., 40., 45.)):
+                pose = (0., 0., -sign * math.radians(degrees))
+                v, y, w = road.filter_command(PATH, 0, pose, cmd, now=i*.05)
+                self.assertAlmostEqual(v, min(.15, .45 * .14 / (2 * math.sin(math.radians(degrees)))))
+                self.assertEqual((y, w), cmd[1:])
+                limits.append(v)
+            self.assertEqual(limits, sorted(limits, reverse=True))
+            self.assertAlmostEqual(road.filter_command(PATH, 0, PATH[0], cmd, now=.30)[0], v+.01)
+            self.assertEqual(road.filter_command(PATH, 0, pose, (0., 0., 0.)), (0., 0., 0.))
+            self.assertEqual(road.filter_command(PATH, 0, pose, (0., 0., .2)), (0., 0., .2))
+            self.assertEqual(road.filter_command(PATH, 0, pose, (.02, 0., .2)), (.02, 0., .2))
+            road.begin()
+            self.assertEqual(road.filter_command(PATH, 0, PATH[0], cmd), cmd)
+
     def test_old_parameter_reply_cannot_release_new_goal_or_flood_service(self):
         client = Mock()
         first, second = Future(), Future()
         client.call_async.side_effect = [first, second]
         self.road.observe(.04)
-        self.road.observe(.6)
+        self.road.observe(.8)
         self.road.sync(client, 1.)
         self.road.begin()
         self.road.sync(client, 1.1)
         self.assertEqual(client.call_async.call_count, 1)
         first.set_result(NS(results=[NS(successful=True)]))
         self.road.sync(client, 1.2)
-        self.assertEqual(self.road.filter_command(PATH, 0, (0.,0.,.55), DRIVE)[0], 0.)
+        self.assertEqual(self.road.filter_command(PATH, 0, (0.,0.,.79), DRIVE)[0], 0.)
         second.set_result(NS(results=[NS(successful=True)]))
         self.road.sync(client, 1.3)
         self.road.sync(client, 2.)
@@ -97,12 +121,32 @@ class RoadTrackingTests(unittest.TestCase):
         self.assertEqual([p.value.double_value for p in params], [ALIGN_ANGLE, START_ANGLE])
         self.assertTrue(all(p.name == 'FollowPath.rotate_to_heading_min_angle' for p in params))
 
+    def test_293_left_entry_with_outward_drift_keeps_turning_and_moving(self):
+        from carapp.core.navigation_map import load_navigation_map
+        from carapp.core.road_network import load_road_network
+        from carapp.core.route_closure import closure_path
+        folder = Path(__file__).resolve().parents[1] / 'savedMap/sandbox_track_20261102'
+        graph = load_road_network(folder / 'road_network.yaml')
+        path = closure_path(graph, (227, 276, 275, 207, 213, 293, 94, 1),
+                            load_navigation_map(folder / 'map.yaml').grid, .05)
+        node = graph.node(293).pose[:2]
+        index = min(range(len(path)), key=lambda i: math.dist(path[i][:2], node))
+        x, y, yaw = path[index]
+        cmd = (.15, 0., .42)
+        self.road.begin(moving=True)
+        self.assertEqual(self.road.filter_command(path, index, path[index], cmd), cmd)
+        pose = (x + .04*math.sin(yaw), y - .04*math.cos(yaw), yaw - math.radians(5))
+        result = self.road.filter_command(path, index, pose, cmd)
+        self.assertAlmostEqual(math.degrees(self.road.error), 31.6, delta=.25)
+        self.assertAlmostEqual(result[0], .060, delta=.002)
+        self.assertEqual(result[2], cmd[2])
+
     def test_timeout_and_rejection_retry_without_assuming_success(self):
         client = Mock()
         delayed, rejected, current = Future(), Future(), Future()
         client.call_async.side_effect = [delayed, rejected, current]
         self.road.observe(0.)
-        self.road.observe(.6)
+        self.road.observe(.8)
         self.road.sync(client, 1.)
         self.road.sync(client, 3.1)
         self.assertIsNone(self.road.applied)
@@ -173,7 +217,7 @@ class RoadTrackingTests(unittest.TestCase):
         self.road.target = .20
         self.road.sync(client, 1.)
         self.road.begin(moving=True)
-        self.road.observe(.6)
+        self.road.observe(.8)
         self.road.sync(client, 1.05)
         self.assertEqual(client.call_async.call_count, 2)
         angle.set_result(NS(results=[NS(successful=True)]))
@@ -202,8 +246,12 @@ class RoadTrackingTests(unittest.TestCase):
             values = {p.name: p.value.double_value for p in ctrl.parameters}
             self.assertEqual(values['FollowPath.regulated_linear_scaling_min_radius'], curve_radius(new))
             self.assertEqual(values['FollowPath.desired_linear_vel'], new)
-            self.assertEqual(smooth.parameters[0].value.double_array_value, [new, 0., .35])
+            self.assertEqual(smooth.parameters[0].value.double_array_value, [new, 0., .45])
+        owner.speed = .20
+        for side in (-1., 1.):
+            self.assertEqual(owner._cap_command(.15, side * .6), (.15, 0., side * .45))
         owner._road_tracking = None
+        self.assertEqual(owner._cap_command(.15, -.6), (.15, 0., -.35))
         ctrl, smooth = owner._speed_requests(.35)
         self.assertEqual({p.name: p.value.double_value for p in ctrl.parameters},
                          {'FollowPath.max_vel_x': .35, 'FollowPath.max_speed_xy': .35})
@@ -230,11 +278,11 @@ class RoadTrackingTests(unittest.TestCase):
         owner.lease['navigation_speed'] = .35
         owner._sync_navigation_speed(1.05)
         self.assertEqual(owner.speed, .35)
-        self.assertEqual(owner._parameter_speed, .10)
+        self.assertEqual(owner._parameter_speed, .15)
         self.assertEqual(ctrl.call_async.call_count, 1)
         self.assertEqual(smooth.call_async.call_count, 1)
         self.assertAlmostEqual(ctrl.call_async.call_args.args[0].parameters[1].value.double_value,
-                               .10 / .35)
+                               .15 / .45)
         owner._bend_distance = None
         owner._sync_navigation_speed(1.10)
         owner._sync_navigation_speed(1.15)
@@ -289,6 +337,7 @@ class RoadTrackingTests(unittest.TestCase):
             if op == 'upload':
                 files.setdefault(payload['name'], bytearray()).extend(base64.b64decode(payload['chunk']))
         self.assertIn("'road_tracking.py'", REMOTE_SCRIPT)
+        self.assertIn("'road_trace.py'", REMOTE_SCRIPT)
         self.assertIn("'road_steering.py'", REMOTE_SCRIPT)
         self.assertIn("'route_speed.py'", REMOTE_SCRIPT)
         for name, data in files.items():
@@ -297,7 +346,7 @@ class RoadTrackingTests(unittest.TestCase):
         with patch.dict('sys.modules', {'carapp': None}):
             import sys
             from types import ModuleType
-            for name in ('drive_speed', 'route_speed', 'config_builder', 'road_steering', 'road_tracking', 'road_config', 'road_runtime', 'path_rules',
+            for name in ('drive_speed', 'route_speed', 'config_builder', 'road_steering', 'road_tracking', 'road_trace', 'road_config', 'road_runtime', 'path_rules',
                          'joint_curve', 'joint_avoidance', 'joint_runtime', 'runtime'):
                 module = sys.modules[name] = ModuleType(name)
                 exec(compile(files[name+'.py'], name+'.py', 'exec'), vars(module))
