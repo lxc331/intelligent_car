@@ -1759,6 +1759,25 @@ class NavigationDrawnRouteTests(unittest.TestCase):
         self.assertIsNotNone(self.feature.start_pose)
         self.assertIn("已加载", self.feature._status_text)
 
+    def test_saved_route_uses_the_bundled_map_across_installations(self):
+        folder = Path(self.saved_dir())
+        relative = "savedMap/sandbox_track_20261102/map.yaml"
+        self.feature.bundle.source_path = Path(self.feature._resolve_path(relative))
+        self.assertTrue(self.draw())
+        self.assertTrue(self.feature.save_route("portable"))
+        route = folder / "portable.json"
+        self.assertEqual(json.loads(route.read_text(encoding="utf8"))["map"], relative)
+        self.feature._clear_route()
+        with patch("carapp.features.navigation.APP_DIR", str(folder / "other-app")):
+            self.feature.bundle.source_path = Path(self.feature._resolve_path(relative))
+            self.assertEqual([r["name"] for r in self.feature.saved_routes()], ["portable"])
+            with patch("carapp.features.navigation.valid_target", return_value=True):
+                self.assertTrue(self.feature.load_route(route))
+            self.feature.bundle.source_path = Path(self.feature._resolve_path("savedMap/other/map.yaml"))
+            self.assertEqual(self.feature.saved_routes(), [])
+            self.assertFalse(self.feature.load_route(route))
+            self.assertIn("另一张地图", self.feature._status_text)
+
     def test_old_snap_flag_is_ignored_and_never_resnapped(self):
         """路网吸附已移除：旧存档的 snap 标记不再触发任何重规划。"""
         folder = self.saved_dir()

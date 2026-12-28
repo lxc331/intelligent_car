@@ -2768,6 +2768,13 @@ class NavigationFeature(Feature):
         path = str(getattr(self.bundle, "source_path", "") or "")
         return os.path.abspath(path) if path else ""
 
+    def _route_map_matches(self, saved_map, current):
+        if not saved_map or not current:
+            return True
+        if not isinstance(saved_map, str):
+            return False
+        return Path(self._resolve_path(saved_map)) == Path(current)
+
     def _selected_route_path(self, vehicle_id=None):
         vid = vehicle_id or self._task().vehicle_id
         files = self.__dict__.get("_selected_route_files") or {}
@@ -2850,7 +2857,7 @@ class NavigationFeature(Feature):
         else:
             length = stroke_length(self.drawn_line)
         payload = dict(
-            version=self.ROUTE_VERSION, name=name, map=self._route_map_key(),
+            version=self.ROUTE_VERSION, name=name, map=self._startup_path(self._route_map_key()),
             vehicle=self.task_vehicle_id,
             created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             length=round(length, 3),
@@ -2893,7 +2900,7 @@ class NavigationFeature(Feature):
                 continue
             if not isinstance(data, dict) or len(data.get("stroke") or []) < 2:
                 continue
-            if current and data.get("map") and os.path.abspath(data["map"]) != current:
+            if not self._route_map_matches(data.get("map"), current):
                 continue
             routes.append(dict(path=path, name=str(data.get("name") or filename[:-5]),
                                when=str(data.get("created_at") or ""),
@@ -2937,7 +2944,7 @@ class NavigationFeature(Feature):
             return self._notice("这条路线没有有效的绘制点。", True)
         saved_map = str(data.get("map") or "")
         current = self._route_map_key()
-        if saved_map and current and os.path.abspath(saved_map) != current:
+        if not self._route_map_matches(saved_map, current):
             return self._notice("这条路线是在另一张地图上画的（%s），请先载入那张地图。"
                                 % os.path.basename(saved_map), True)
         try:
