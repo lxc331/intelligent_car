@@ -10,8 +10,9 @@ __pycache__/
 /.work/
 /.workbuddy/
 
-# Local captured frames, videos and maps
-/app/捕获/
+# Local captured frames, videos and maps (except saved navigation routes)
+/app/捕获/*
+!/app/捕获/导航路线/
 /app_1_2/data/
 /app_web/data/
 
