@@ -131,7 +131,16 @@
                 message.textContent = "1、2 号车后端未提供地图接口。";
                 return;
             }
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            if (!response.ok) {
+                let detail = `HTTP ${response.status}`;
+                try {
+                    const body = await response.json();
+                    if (body && body.error) detail = String(body.error);
+                } catch {
+                    // Keep the HTTP status when the response has no JSON body.
+                }
+                throw new Error(detail);
+            }
             const data = await response.json();
             const image = new Image();
             image.src = data.image;
@@ -151,7 +160,7 @@
             if (current !== requestId) return;
             meta.textContent = "地图读取失败";
             message.hidden = Boolean(map);
-            message.textContent = "无法加载沙盘地图，请尝试刷新。";
+            message.textContent = `无法加载沙盘地图：${error?.message || "请尝试刷新"}`;
             console.error("Could not load overview map", error);
         }
     }

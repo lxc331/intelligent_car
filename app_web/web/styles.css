@@ -88,7 +88,7 @@ a:focus-visible {
     min-height: var(--header-height);
     padding: 18px 24px 12px;
     align-items: center;
-    grid-template-columns: minmax(170px, 1fr) minmax(420px, 760px) minmax(430px, 1fr);
+    grid-template-columns: minmax(220px, 1fr) minmax(260px, 760px) auto;
     gap: 24px;
 }
 
@@ -1998,7 +1998,7 @@ body.fullscreen-mode .route-capability-panel {
     }
 
     .command-header {
-        grid-template-columns: 150px minmax(360px, 1fr) minmax(390px, 1fr);
+        grid-template-columns: 150px minmax(200px, 1fr) auto;
         gap: 14px;
     }
 

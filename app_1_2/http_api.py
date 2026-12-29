@@ -8,6 +8,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
+from app_1_2.core.credentials import local_password
 from app_1_2.core.dashboard_map import load_dashboard_map
 from app_1_2.core.fleet_cruise import start_fleet_cruise
 from app_1_2.local_data import OVERVIEW_PROJECT
@@ -53,6 +54,14 @@ class VehicleHandler(BaseHTTPRequestHandler):
                 return
             self._augment_control_state(payload)
             self._json(payload)
+            return
+        if parsed.path == "/api/fleet/cruise/state":
+            service = self.server.services.fleet_cruise
+            if service is None:
+                self._json({"ok": False, "reason": "巡航服务未启用", "state": "idle", "vehicles": []},
+                           status=503)
+                return
+            self._json(service.snapshot())
             return
         if parsed.path == "/api/control/state":
             if self.server.services.control_hub is None:
@@ -129,6 +138,22 @@ class VehicleHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/camera":
             self._camera_snapshot(requested)
             return
+        if parsed.path == "/api/logs":
+            run_log = getattr(self.server, "run_log", None)
+            if run_log is None:
+                self._json({"ok": False, "reason": "日志缓冲未启用", "latest": 0, "entries": []},
+                           status=503)
+                return
+            try:
+                since = int((query.get("since") or ["0"])[0])
+                limit = int((query.get("limit") or ["500"])[0])
+            except (TypeError, ValueError):
+                self._json({"ok": False, "reason": "since/limit 参数无效"}, status=400)
+                return
+            payload = run_log.query(since=since, limit=limit)
+            payload["ok"] = True
+            self._json(payload)
+            return
         if parsed.path == "/api/health":
             self._json({"ok": True, "service": "app_1_2", "offline": self.server.offline})
             return
@@ -142,14 +167,43 @@ class VehicleHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/fleet/cruise/start":
             try:
-                request_id = self._read_payload().get("request_id")
+                payload = self._read_payload()
+                request_id = payload.get("request_id")
                 if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 80:
                     raise ValueError("缺少有效的 request_id")
-            except ValueError as exc:
+                speed = payload.get("speed")
+                if speed is not None and (isinstance(speed, bool) or not isinstance(speed, (int, float))):
+                    raise ValueError("巡航速度无效")
+            except (ValueError, TypeError) as exc:
                 self._json({"ok": False, "reason": str(exc)}, status=400)
                 return
-            result = start_fleet_cruise(self.server.services.repository, request_id)
+            service = self.server.services.fleet_cruise
+            if service is None:
+                result = start_fleet_cruise(self.server.services.repository, request_id)
+            else:
+                try:
+                    result = service.start(request_id, speed)
+                except ValueError as exc:
+                    self._json({"ok": False, "reason": str(exc)}, status=400)
+                    return
             self._json(result, status=202 if result["ok"] else 409)
+            return
+        if parsed.path == "/api/fleet/cruise/stop":
+            # 停止不依赖请求体；有请求体时必须读完，否则连接关闭时的 RST 会让客户端读不到响应。
+            try:
+                if int(self.headers.get("Content-Length") or 0) > 0:
+                    self._read_payload()
+            except (ValueError, TypeError):
+                pass
+            service = self.server.services.fleet_cruise
+            if service is None:
+                self._json({"ok": False, "reason": "巡航服务未启用"}, status=503)
+                return
+            result = service.stop()
+            self._json(result, status=200 if result.get("ok") else 409)
+            return
+        if parsed.path == "/api/vehicle/shutdown":
+            self._vehicle_shutdown()
             return
         control_paths = (
             "/api/control/press",
@@ -302,6 +356,50 @@ class VehicleHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             raise ValueError("请求体必须是对象")
         return payload
+
+    def _vehicle_shutdown(self) -> None:
+        """关闭 1、2 号车：先停车端程序，再执行系统关机。"""
+        service = self.server.services.power
+        if service is None:
+            self._json({"ok": False, "reason": "关机服务未启用"}, status=503)
+            return
+        try:
+            payload = self._read_payload()
+        except (ValueError, TypeError) as exc:
+            self._json({"ok": False, "reason": str(exc)}, status=400)
+            return
+        vehicle_id = str(payload.get("vehicle_id") or "").strip()
+        if not vehicle_id:
+            self._json({"ok": False, "reason": "缺少 vehicle_id"}, status=400)
+            return
+        repository = self.server.services.repository
+        if vehicle_id not in repository.configured_ids():
+            self._json({"ok": False, "reason": "车辆未配置"}, status=404)
+            return
+        try:
+            target = repository.control_target(vehicle_id)
+        except ValueError as exc:
+            self._json({"ok": False, "reason": str(exc)}, status=400)
+            return
+        terminal = target.get("config", {}).get("terminal") or {}
+        try:
+            port = int(terminal.get("port") or 22)
+        except (TypeError, ValueError):
+            port = 22
+        host = str(target.get("host") or "")
+        name = str(target.get("name") or vehicle_id)
+        ok, detail = service.shutdown(
+            host,
+            str(terminal.get("username") or "pi"),
+            local_password(),
+            port,
+        )
+        if ok:
+            print(f"[关机] {name}（{host}）：{detail}", flush=True)
+            self._json({"ok": True, "vehicle_id": vehicle_id, "detail": detail})
+        else:
+            print(f"[关机失败] {name}（{host}）：{detail}", flush=True)
+            self._json({"ok": False, "vehicle_id": vehicle_id, "reason": detail}, status=409)
 
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")

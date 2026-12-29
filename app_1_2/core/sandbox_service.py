@@ -53,6 +53,15 @@ class SandboxService:
     def stop(self):
         self._receiver.stop()
 
+    @property
+    def signal_receiver(self):
+        """共享的 UDP 广播接收器实例（``snapshot`` / ``running`` / ``start``）。"""
+        return self._receiver
+
+    def signal_snapshot(self):
+        """原始广播接收器快照（含 ``state`` 原始报文），供路线红绿灯检查点读取。"""
+        return self._receiver.snapshot()
+
     def snapshot(self):
         signal = self._receiver.snapshot()
         message = corrected_lamp_message(signal.get("state") or {})

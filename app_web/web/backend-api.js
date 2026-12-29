@@ -141,16 +141,39 @@
         }));
     }
 
-    async function startFleetCruise(requestId) {
+    async function startFleetCruise(requestId, speed) {
         return fetch(endpoint(backends[0].origin, "/api/fleet/cruise/start"), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ request_id: requestId }),
+            body: JSON.stringify({ request_id: requestId, speed }),
             signal: AbortSignal.timeout(6000)
         });
     }
 
+    async function stopFleetCruise() {
+        return fetch(endpoint(backends[0].origin, "/api/fleet/cruise/stop"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+            signal: AbortSignal.timeout(6000)
+        });
+    }
+
+    async function getFleetCruiseState() {
+        return read(endpoint(backends[0].origin, "/api/fleet/cruise/state"), 2500);
+    }
+
+    async function shutdownVehicle(vehicleId) {
+        return fetch(endpoint(vehicleOrigin(vehicleId), "/api/vehicle/shutdown"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ vehicle_id: vehicleId }),
+            signal: AbortSignal.timeout(25000)
+        });
+    }
+
     window.AppWebApi = Object.freeze({
-        loadFleets, loadFleetPoses, vehicleUrl, getVehicle, postVehicle, getSandbox, startFleetCruise
+        loadFleets, loadFleetPoses, vehicleUrl, getVehicle, postVehicle, getSandbox,
+        startFleetCruise, stopFleetCruise, getFleetCruiseState, shutdownVehicle
     });
 })();

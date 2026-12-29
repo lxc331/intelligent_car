@@ -2,18 +2,333 @@
     grid-template-columns: minmax(0, 1fr) clamp(275px, 29vw, 440px);
 }
 
-.header-actions .fleet-cruise-button {
+/* 页头巡航速度挡位：滑块 1–7 挡（0.06–0.35 m/s），运行中锁定。 */
+.cruise-speed {
+    display: flex;
+    width: 176px;
+    height: 38px;
+    flex: 0 0 auto;
+    padding: 4px 10px 3px;
+    flex-direction: column;
+    justify-content: space-between;
+    border: 1px solid rgba(60, 166, 233, 0.42);
+    background: linear-gradient(180deg, rgba(8, 44, 82, 0.72), rgba(3, 20, 42, 0.86));
+    color: #a4d8f5;
+    transition: border-color 160ms ease, opacity 160ms ease;
+}
+
+.cruise-speed:hover,
+.cruise-speed:focus-within {
+    border-color: rgba(80, 201, 255, 0.68);
+}
+
+.cruise-speed.is-locked {
+    opacity: 0.72;
+}
+
+.cruise-speed-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+.cruise-speed-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--muted);
+    font-size: 10px;
+    letter-spacing: 0.03em;
+}
+
+.cruise-speed-title .icon {
+    width: 11px;
+    height: 11px;
+    color: var(--cyan-soft);
+}
+
+.cruise-speed-title em {
+    font-style: normal;
+}
+
+.cruise-speed-readout {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    font-family: "Bahnschrift", "Consolas", monospace;
+}
+
+.cruise-speed-readout strong {
+    color: #e9f8ff;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.cruise-speed-readout span {
+    color: var(--cyan-soft);
+    font-size: 10px;
+}
+
+.cruise-speed-track {
+    position: relative;
+    height: 16px;
+}
+
+.cruise-speed-ticks {
+    position: absolute;
+    right: 5px;
+    bottom: 0;
+    left: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    pointer-events: none;
+}
+
+.cruise-speed-ticks i {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: rgba(126, 169, 199, 0.5);
+}
+
+.cruise-speed-ticks i.is-on {
+    background: rgba(163, 232, 255, 0.92);
+}
+
+.cruise-speed-range {
+    -webkit-appearance: none;
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 16px;
+    margin: 0;
+    background: transparent;
+    cursor: pointer;
+    appearance: none;
+}
+
+.cruise-speed-range:focus {
+    outline: none;
+}
+
+.cruise-speed-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(90deg,
+        rgba(57, 200, 255, 0.9) 0,
+        rgba(57, 200, 255, 0.9) var(--fill, calc(6px + (100% - 12px) * 0.6667)),
+        rgba(70, 110, 140, 0.5) var(--fill, calc(6px + (100% - 12px) * 0.6667)));
+}
+
+.cruise-speed-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border: 1px solid #c9f2ff;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #f0fbff, #35b6f0 58%, #0b5d92);
+    box-shadow: 0 0 8px rgba(57, 200, 255, 0.85);
+}
+
+.cruise-speed-range:focus-visible::-webkit-slider-thumb {
+    box-shadow: 0 0 0 2px rgba(57, 200, 255, 0.4), 0 0 10px rgba(57, 200, 255, 0.9);
+}
+
+.cruise-speed-range::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: rgba(70, 110, 140, 0.5);
+}
+
+.cruise-speed-range::-moz-range-progress {
+    height: 4px;
+    border-radius: 2px;
+    background: rgba(57, 200, 255, 0.9);
+}
+
+.cruise-speed-range::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 1px solid #c9f2ff;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #f0fbff, #35b6f0 58%, #0b5d92);
+    box-shadow: 0 0 8px rgba(57, 200, 255, 0.85);
+}
+
+.cruise-speed-range:disabled {
+    cursor: not-allowed;
+}
+
+.cruise-speed-range:disabled::-webkit-slider-thumb {
+    box-shadow: none;
+    filter: saturate(0.55);
+}
+
+.cruise-speed-range:disabled::-moz-range-thumb {
+    box-shadow: none;
+    filter: saturate(0.55);
+}
+
+.header-actions .fleet-cruise-button,
+.header-actions .fleet-cruise-stop-button {
     width: auto;
     flex-shrink: 0;
 }
 
-.fleet-cruise-button[aria-busy="true"] {
+.fleet-cruise-button[aria-busy="true"],
+.fleet-cruise-stop-button[aria-busy="true"] {
     opacity: 0.65;
     cursor: wait;
 }
 
-body.route-mode .fleet-cruise-button {
+.fleet-cruise-stop-button {
+    border-color: rgba(233, 96, 76, 0.6);
+    color: #ffc4b6;
+    background: linear-gradient(180deg, rgba(122, 38, 29, 0.86), rgba(56, 14, 11, 0.94));
+}
+
+.fleet-cruise-stop-button:hover {
+    border-color: rgba(255, 150, 130, 0.92);
+    color: #fff;
+    background: linear-gradient(180deg, rgba(172, 54, 40, 0.94), rgba(84, 20, 15, 0.96));
+}
+
+.fleet-cruise-button:disabled,
+.fleet-cruise-stop-button:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    border-color: rgba(60, 166, 233, 0.34);
+    color: #7fa6c2;
+    background: linear-gradient(180deg, rgba(10, 44, 80, 0.7), rgba(4, 22, 46, 0.8));
+}
+
+.fleet-cruise-stop-button:disabled {
+    border-color: rgba(150, 84, 76, 0.34);
+    color: #a88d88;
+    background: linear-gradient(180deg, rgba(52, 26, 24, 0.62), rgba(26, 13, 12, 0.74));
+}
+
+body.route-mode .cruise-speed,
+body.route-mode .fleet-cruise-button,
+body.route-mode .fleet-cruise-stop-button {
     display: none;
+}
+
+/* 启停确认弹窗：沿用关机弹窗骨架，启动确认改为蓝色强调。 */
+.cruise-modal .cruise-dialog {
+    width: min(460px, 100%);
+}
+
+.cruise-dialog h3 .icon {
+    width: 18px;
+    height: 18px;
+}
+
+.cruise-dialog.is-start {
+    border-color: rgba(57, 200, 255, 0.48);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6), inset 0 0 36px rgba(57, 200, 255, 0.06);
+}
+
+.cruise-dialog.is-start h3 {
+    color: #d9f4ff;
+}
+
+.cruise-dialog.is-start h3 .icon {
+    color: var(--cyan);
+}
+
+.cruise-facts {
+    display: grid;
+    margin: 0 0 10px;
+    gap: 5px;
+}
+
+.cruise-facts p {
+    display: flex;
+    margin: 0;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 14px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.cruise-facts p span {
+    flex: 0 0 auto;
+}
+
+.cruise-facts p strong {
+    color: var(--text);
+    font-weight: 600;
+    text-align: right;
+}
+
+.cruise-dialog.is-start .power-warn {
+    border-left-color: rgba(57, 200, 255, 0.7);
+    background: rgba(57, 200, 255, 0.07);
+    color: #c9ecff;
+}
+
+.cruise-dialog.is-start .power-confirm {
+    border-color: rgba(57, 200, 255, 0.62);
+    background: rgba(57, 200, 255, 0.16);
+    color: #d6f4ff;
+}
+
+.cruise-dialog.is-start .power-confirm:hover,
+.cruise-dialog.is-start .power-confirm:focus-visible {
+    border-color: var(--cyan);
+    background: rgba(57, 200, 255, 0.3);
+    color: #fff;
+}
+
+.header-actions .square-action {
+    flex-shrink: 0;
+}
+
+@media (max-width: 1500px) {
+    .header-actions {
+        gap: 6px;
+    }
+
+    .cruise-speed {
+        width: 160px;
+        padding: 4px 8px 3px;
+    }
+
+    .header-actions .fleet-cruise-button,
+    .header-actions .fleet-cruise-stop-button {
+        gap: 6px;
+        padding: 0 8px;
+    }
+
+    .header-actions .header-clock {
+        min-width: 92px;
+        margin-left: 0;
+    }
+}
+
+@media (max-width: 1320px) {
+    .cruise-speed {
+        width: 148px;
+    }
+
+    .cruise-speed-title em {
+        display: none;
+    }
+}
+
+@media (max-width: 760px) {
+    .cruise-speed {
+        width: auto;
+        flex: 1 1 172px;
+    }
 }
 
 .dashboard-grid .profile-panel {
@@ -22,6 +337,231 @@ body.route-mode .fleet-cruise-button {
 
 .dashboard-grid .status-panel {
     flex: 0 0 auto;
+}
+
+.dashboard-grid .violation-panel {
+    display: flex;
+    flex: 1 1 170px;
+    min-height: 0;
+    flex-direction: column;
+}
+
+.violation-body {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px 10px;
+}
+
+.violation-stage {
+    position: relative;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    background:
+        radial-gradient(circle at 50% 42%, rgba(57, 200, 255, 0.12), transparent 62%),
+        #030c19;
+    flex: 1 1 auto;
+    min-height: 104px;
+}
+
+.violation-stage::before {
+    position: absolute;
+    z-index: 1;
+    inset: 6px;
+    border: 1px solid rgba(57, 200, 255, 0.14);
+    content: "";
+    pointer-events: none;
+}
+
+.violation-stage img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: #02070f;
+    object-fit: contain;
+}
+
+.violation-stage img[hidden],
+.violation-empty[hidden],
+.violation-tag[hidden] {
+    display: none;
+}
+
+.violation-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    padding: 12px;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 6px;
+    color: var(--muted);
+    text-align: center;
+}
+
+.violation-empty-icon {
+    width: 30px;
+    height: 30px;
+    color: var(--cyan);
+    opacity: 0.8;
+    filter: drop-shadow(0 0 8px rgba(57, 200, 255, 0.35));
+}
+
+.violation-empty strong {
+    color: var(--cyan-soft);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.violation-empty small {
+    max-width: 220px;
+    color: var(--muted-dim);
+    font-size: 10px;
+    line-height: 1.5;
+}
+
+.violation-tag {
+    position: absolute;
+    z-index: 2;
+    top: 8px;
+    left: 8px;
+    padding: 2px 7px;
+    border: 1px solid rgba(255, 103, 124, 0.62);
+    background: rgba(61, 12, 24, 0.82);
+    color: #ffb3bd;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+}
+
+.violation-stage.is-fresh {
+    animation: violation-flash 1.6s ease-out;
+}
+
+@keyframes violation-flash {
+    0% {
+        box-shadow: inset 0 0 0 2px rgba(255, 103, 124, 0.85), 0 0 18px rgba(255, 103, 124, 0.35);
+    }
+    100% {
+        box-shadow: inset 0 0 0 2px rgba(255, 103, 124, 0), 0 0 0 rgba(255, 103, 124, 0);
+    }
+}
+
+.violation-caption {
+    position: absolute;
+    z-index: 2;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    display: flex;
+    padding: 20px 9px 7px;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 8px;
+    background: linear-gradient(180deg, rgba(2, 8, 18, 0), rgba(2, 8, 18, 0.9) 58%);
+    pointer-events: none;
+}
+
+.violation-caption[hidden] {
+    display: none;
+}
+
+.violation-caption-main {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.violation-caption-main strong,
+.violation-caption-main small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.violation-caption-main strong {
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.violation-caption-main small {
+    color: var(--muted);
+    font-size: 10px;
+}
+
+.violation-caption time {
+    flex: 0 0 auto;
+    color: var(--cyan-soft);
+    font: 11px Consolas, "SFMono-Regular", monospace;
+}
+
+.violation-thumbs {
+    display: flex;
+    padding-bottom: 2px;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+
+.violation-thumbs:empty {
+    display: none;
+}
+
+.violation-thumb {
+    position: relative;
+    flex: 0 0 54px;
+    height: 36px;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    background: #030c19;
+    cursor: pointer;
+}
+
+.violation-thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    opacity: 0.78;
+    object-fit: cover;
+}
+
+.violation-thumb span {
+    position: absolute;
+    right: 2px;
+    bottom: 1px;
+    padding: 0 3px;
+    background: rgba(2, 9, 20, 0.78);
+    color: var(--cyan-soft);
+    font: 9px/1.4 Consolas, monospace;
+}
+
+.violation-thumb:hover img,
+.violation-thumb:focus-visible img,
+.violation-thumb.active img {
+    opacity: 1;
+}
+
+.violation-thumb.active {
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 1px rgba(57, 200, 255, 0.4), 0 0 10px rgba(57, 200, 255, 0.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .violation-stage.is-fresh {
+        animation: none;
+    }
+}
+
+@media (max-height: 980px) {
+    .violation-thumbs {
+        display: none;
+    }
 }
 
 .overview-map-panel,
@@ -198,6 +738,159 @@ body.route-mode .fleet-cruise-button {
 .camera-live-badge.online {
     border-color: var(--green);
     color: var(--green);
+}
+
+.camera-card-actions {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 7px;
+}
+
+.camera-power-button {
+    display: inline-flex;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--line);
+    background: rgba(8, 35, 66, 0.6);
+    color: var(--muted);
+    cursor: pointer;
+}
+
+.camera-power-button .icon {
+    width: 14px;
+    height: 14px;
+}
+
+.camera-power-button:hover,
+.camera-power-button:focus-visible {
+    border-color: var(--red);
+    background: rgba(255, 103, 124, 0.14);
+    color: #ffb3bd;
+}
+
+.camera-power-button:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.camera-power-button.is-pending {
+    border-color: rgba(68, 155, 219, 0.2);
+    background: transparent;
+    color: var(--muted-dim);
+    opacity: 0.75;
+}
+
+.camera-power-button.is-pending:hover,
+.camera-power-button.is-pending:focus-visible {
+    border-color: var(--line-strong);
+    background: var(--panel-soft);
+    color: var(--cyan-soft);
+    opacity: 1;
+}
+
+.power-modal {
+    position: fixed;
+    z-index: 100;
+    inset: 0;
+    display: grid;
+    padding: 20px;
+    place-items: center;
+    background: rgba(1, 6, 15, 0.72);
+    backdrop-filter: blur(3px);
+}
+
+.power-modal[hidden] {
+    display: none;
+}
+
+.power-dialog {
+    width: min(430px, 100%);
+    padding: 18px 20px 16px;
+    border: 1px solid rgba(255, 103, 124, 0.48);
+    background: linear-gradient(160deg, rgba(12, 38, 70, 0.98), rgba(2, 12, 28, 0.98));
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6), inset 0 0 36px rgba(255, 103, 124, 0.06);
+}
+
+.power-dialog h3 {
+    display: flex;
+    margin: 0 0 12px;
+    align-items: center;
+    gap: 8px;
+    color: #ffd9de;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+.power-dialog h3 .icon {
+    width: 18px;
+    height: 18px;
+    color: var(--red);
+}
+
+.power-dialog p {
+    margin: 0 0 6px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.7;
+}
+
+.power-dialog strong {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.power-dialog .power-warn {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border-left: 2px solid rgba(255, 103, 124, 0.7);
+    background: rgba(255, 103, 124, 0.07);
+    color: #ffc4cc;
+}
+
+.power-actions {
+    display: flex;
+    margin-top: 16px;
+    justify-content: flex-end;
+    gap: 10px;
+}
+
+.power-actions button {
+    min-width: 88px;
+    min-height: 34px;
+    padding: 6px 16px;
+    border: 1px solid var(--line);
+    background: var(--panel-soft);
+    color: var(--cyan-soft);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.power-actions button:hover,
+.power-actions button:focus-visible {
+    border-color: var(--cyan);
+    color: var(--text);
+}
+
+.power-actions .power-confirm {
+    border-color: rgba(255, 103, 124, 0.62);
+    background: rgba(255, 103, 124, 0.14);
+    color: #ffc9d0;
+}
+
+.power-actions .power-confirm:hover,
+.power-actions .power-confirm:focus-visible {
+    border-color: var(--red);
+    background: rgba(255, 103, 124, 0.28);
+    color: #fff;
+}
+
+.power-actions button:disabled {
+    opacity: 0.5;
+    cursor: default;
 }
 
 .overview-camera-frame {

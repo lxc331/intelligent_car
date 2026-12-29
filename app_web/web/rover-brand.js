@@ -1,226 +1,504 @@
+// 左上角两辆车的实时渲染：优先 WebGL2（逐像素深度、PBR 风格光照、环境反射与地面阴影），
+// 浏览器不支持 WebGL2 时退回 Canvas 2D 平面着色。模型数据来自 rover-brand-models.js。
 (function () {
     "use strict";
 
     const brand = document.querySelector(".rover-brand");
-    if (!brand) return;
+    const catalog = window.AppRoverModels;
+    if (!brand || !catalog) return;
 
-    const metal = [168, 186, 196];
-    const darkMetal = [67, 88, 103];
-    const graphite = [38, 52, 64];
-    const rubber = [74, 85, 91];
-    const lens = [32, 105, 137];
-    const green = [53, 177, 98];
-    const subtract = (a, b) => a.map((n, i) => n - b[i]);
+    const STRIDE = 12;
+    const TILT = 0.42;
+    const FOV = 0.22;
+
+    const VERTEX_SOURCE = `#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aColor;
+layout(location = 3) in vec3 aMat;
+uniform mat4 uModel;
+uniform mat4 uProj;
+out vec3 vPos;
+out vec3 vNormal;
+out vec3 vColor;
+out vec3 vMat;
+out float vHeight;
+void main() {
+    vec4 p = uModel * vec4(aPos, 1.0);
+    vPos = p.xyz;
+    vNormal = mat3(uModel) * aNormal;
+    vColor = aColor / 255.0;
+    vMat = aMat;
+    vHeight = aPos.y;
+    gl_Position = uProj * p;
+}`;
+
+    const FRAGMENT_SOURCE = `#version 300 es
+precision highp float;
+in vec3 vPos;
+in vec3 vNormal;
+in vec3 vColor;
+in vec3 vMat;
+in float vHeight;
+uniform vec3 uCamera;
+uniform vec3 uUp;
+out vec4 outColor;
+const float PI = 3.14159265;
+
+vec3 environment(vec3 dir, float rough) {
+    float up = dot(dir, uUp);
+    vec3 ground = vec3(0.06, 0.07, 0.09);
+    vec3 horizon = vec3(0.32, 0.40, 0.50);
+    vec3 sky = vec3(0.72, 0.82, 0.94);
+    vec3 c = mix(ground, horizon, smoothstep(-0.45, 0.12, up));
+    c = mix(c, sky, smoothstep(0.12, 0.95, up));
+    float width = mix(0.05, 0.55, rough);
+    float key = dot(dir, normalize(vec3(-0.45, 0.72, 0.52)));
+    c += vec3(1.0, 0.97, 0.92) * 1.5 * smoothstep(0.92 - width, 0.985, key) * (1.0 - 0.75 * rough);
+    float rim = dot(dir, normalize(vec3(0.62, 0.42, -0.66)));
+    c += vec3(0.40, 0.72, 1.0) * 0.8 * smoothstep(0.90 - width, 0.97, rim) * (1.0 - 0.75 * rough);
+    return c;
+}
+
+void main() {
+    vec3 N = normalize(vNormal);
+    vec3 V = normalize(uCamera - vPos);
+    if (dot(N, V) < 0.0) N = -N;
+
+    vec3 base = pow(vColor, vec3(2.2));
+    float metal = clamp(vMat.x, 0.0, 1.0);
+    float rough = clamp(vMat.y, 0.08, 1.0);
+    vec3 diffuse = base * (1.0 - metal);
+    vec3 f0 = mix(vec3(0.04), base, metal);
+    float alpha = rough * rough;
+    float alpha2 = alpha * alpha;
+    float ndv = max(dot(N, V), 1e-3);
+
+    // 靠近地面的部位与朝下的面按环境遮蔽压暗
+    float ao = mix(0.42, 1.0, smoothstep(0.0, 0.085, vHeight));
+    ao *= 1.0 - 0.3 * clamp(-dot(N, uUp), 0.0, 1.0);
+
+    vec3 lights[3] = vec3[3](
+        normalize(vec3(-0.45, 0.72, 0.52)),
+        normalize(vec3(0.72, 0.20, 0.66)),
+        normalize(vec3(0.30, 0.50, -0.81))
+    );
+    vec3 radiance[3] = vec3[3](
+        vec3(3.05, 2.95, 2.78),
+        vec3(0.50, 0.58, 0.72),
+        vec3(0.70, 0.90, 1.15)
+    );
+    vec3 color = vec3(0.0);
+    for (int i = 0; i < 3; i++) {
+        vec3 L = lights[i];
+        float ndl = max(dot(N, L), 0.0);
+        if (ndl <= 0.0) continue;
+        vec3 H = normalize(L + V);
+        float ndh = max(dot(N, H), 0.0);
+        float vdh = max(dot(V, H), 0.0);
+        float d = ndh * ndh * (alpha2 - 1.0) + 1.0;
+        float distribution = alpha2 / (PI * d * d);
+        float visibility = 0.5 / max(mix(2.0 * ndl * ndv, ndl + ndv, alpha), 1e-3);
+        vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+        color += (diffuse / PI + distribution * visibility * fresnel) * radiance[i] * ndl;
+    }
+
+    float hemi = dot(N, uUp) * 0.5 + 0.5;
+    vec3 irradiance = mix(vec3(0.10, 0.12, 0.16), vec3(0.44, 0.50, 0.60), hemi);
+    color += diffuse * irradiance * ao;
+
+    vec3 R = reflect(-V, N);
+    vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
+    color += environment(R, rough) * envF * ao * mix(1.0, 0.5, rough);
+
+    color += base * vMat.z;
+
+    color = color / (color + vec3(0.85)) * 1.85;
+    outColor = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+
+    const SHADOW_VERTEX_SOURCE = `#version 300 es
+layout(location = 0) in vec2 aXZ;
+uniform mat4 uSpin;
+uniform mat4 uView;
+uniform mat4 uProj;
+out vec2 vXZ;
+void main() {
+    vXZ = aXZ;
+    gl_Position = uProj * uView * (uSpin * vec4(aXZ.x, 0.0, aXZ.y, 1.0));
+}`;
+
+    const SHADOW_FRAGMENT_SOURCE = `#version 300 es
+precision highp float;
+in vec2 vXZ;
+uniform vec4 uBox;
+uniform float uRadius;
+uniform float uSoft;
+out vec4 outColor;
+void main() {
+    vec2 q = abs(vXZ - uBox.xy) - uBox.zw + uRadius;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;
+    float a = (1.0 - smoothstep(-uSoft * 0.35, uSoft, d)) * 0.5;
+    outColor = vec4(vec3(0.0, 0.012, 0.03) * a, a);
+}`;
+
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     const cross = (a, b) => [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0]
     ];
     const unit = (a) => {
-        const length = Math.hypot(...a);
-        return a.map((value) => value / length);
+        const length = Math.hypot(a[0], a[1], a[2]) || 1;
+        return [a[0] / length, a[1] / length, a[2] / length];
     };
 
-    function mesh(build) {
-        const faces = [];
-
-        function face(points, material) {
-            faces.push({ points, material, normal: unit(cross(subtract(points[1], points[0]), subtract(points[2], points[0]))) });
-        }
-
-        function box(x, y, z, width, height, length, material) {
-            const a = width / 2, b = height / 2, c = length / 2;
-            const corners = [
-                [-a, -b, -c], [a, -b, -c], [a, b, -c], [-a, b, -c],
-                [-a, -b, c], [a, -b, c], [a, b, c], [-a, b, c]
-            ].map(([dx, dy, dz]) => [x + dx, y + dy, z + dz]);
-            for (const side of [[3, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [7, 6, 2, 3], [1, 2, 6, 5], [4, 7, 3, 0]]) {
-                face(side.map((index) => corners[index]), material);
+    const multiply = (a, b) => {
+        const out = new Float32Array(16);
+        for (let column = 0; column < 4; column += 1) {
+            for (let row = 0; row < 4; row += 1) {
+                let sum = 0;
+                for (let k = 0; k < 4; k += 1) sum += a[k * 4 + row] * b[column * 4 + k];
+                out[column * 4 + row] = sum;
             }
         }
-
-        function cylinder(start, end, radius, material, segments = 12) {
-            const axis = unit(subtract(end, start));
-            const u = unit(cross(axis, Math.abs(axis[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
-            const v = cross(axis, u);
-            const rings = [start, end].map((center) => Array.from({ length: segments }, (_, index) => {
-                const angle = index * 2 * Math.PI / segments;
-                return center.map((value, i) => value + radius * (u[i] * Math.cos(angle) + v[i] * Math.sin(angle)));
-            }));
-            const [first, second] = rings;
-            face(first.slice().reverse(), material);
-            face(second, material);
-            for (let i = 0; i < segments; i++) {
-                const next = (i + 1) % segments;
-                face([first[i], first[next], second[next], second[i]], material);
-            }
-        }
-
-        build(box, cylinder);
-        return faces;
-    }
-
-    function buildClawpi(box, cylinder) {
-        // Two aluminum decks, four mecanum wheels, a raised lidar, camera and front gripper.
-        box(0, 0.34, 0, 2.04, 0.35, 1.10, metal);
-        box(0, 0.63, 0, 1.96, 0.08, 1.13, metal);
-        box(0.18, 0.56, 0, 0.80, 0.12, 0.86, graphite);
-        for (const x of [-0.78, 0.76]) {
-            for (const side of [-1, 1]) {
-                const z = side * 0.69;
-                cylinder([x, 0.30, z - 0.13], [x, 0.30, z + 0.13], 0.29, graphite);
-                cylinder([x, 0.30, z], [x, 0.30, z + side * 0.19], 0.20, metal);
-                cylinder([x, 0.30, z + side * 0.19], [x, 0.30, z + side * 0.205], 0.10, darkMetal);
-                for (let roller = 0; roller < 7; roller++) {
-                    const a = 2 * Math.PI * roller / 7;
-                    cylinder(
-                        [x + 0.26 * Math.cos(a - 0.30), 0.30 + 0.26 * Math.sin(a - 0.30), z - 0.15],
-                        [x + 0.26 * Math.cos(a + 0.30), 0.30 + 0.26 * Math.sin(a + 0.30), z + 0.15],
-                        0.065, rubber, 6
-                    );
-                }
-            }
-        }
-        box(-0.64, 0.82, 0, 0.63, 0.33, 0.69, graphite);
-        for (const x of [-0.95, -0.33]) {
-            for (const z of [-0.34, 0.34]) box(x, 0.82, z, 0.055, 0.34, 0.055, metal);
-        }
-        box(-0.64, 1.02, 0, 0.72, 0.07, 0.74, metal);
-        box(-0.64, 1.17, 0, 0.45, 0.24, 0.45, graphite);
-        cylinder([-0.64, 1.28, 0], [-0.64, 1.50, 0], 0.22, darkMetal, 18);
-        box(-0.875, 1.17, 0, 0.02, 0.11, 0.25, green);
-        box(0.48, 0.82, 0, 0.27, 0.30, 0.44, metal);
-        box(0.64, 0.83, 0, 0.10, 0.22, 0.31, graphite);
-        cylinder([0.68, 0.85, 0], [0.75, 0.85, 0], 0.082, lens);
-        box(1.02, 0.43, 0, 0.49, 0.15, 0.37, darkMetal);
-        box(1.26, 0.43, 0, 0.24, 0.22, 0.33, graphite);
-        for (const side of [-1, 1]) {
-            box(1.52, 0.40, side * 0.16, 0.36, 0.08, 0.12, metal);
-            box(1.69, 0.38, side * 0.12, 0.17, 0.08, 0.11, darkMetal);
-        }
-    }
-
-    function buildLegacy(box, cylinder) {
-        const body = [210, 212, 199];
-        const roof = [229, 226, 211];
-        const glass = [39, 56, 65];
-        const tire = [33, 36, 38];
-        const rim = [60, 66, 69];
-        const hardware = [147, 128, 84];
-
-        // The white shell clears the front and rear wheels and steps down at the hood.
-        box(0, 0.66, 0, 2.12, 0.55, 0.91, graphite);
-        box(-0.20, 1.03, 0, 1.81, 0.50, 1.14, body);
-        box(-0.20, 1.30, 0, 1.81, 0.05, 1.15, roof);
-        box(0.91, 0.60, 0, 0.47, 0.59, 1.13, body);
-        box(0.91, 0.91, 0, 0.47, 0.05, 1.14, roof);
-        box(-1.07, 0.60, 0, 0.08, 0.62, 1.13, body);
-        box(-0.08, 0.58, 0, 0.64, 0.51, 1.13, body);
-        for (const side of [-1, 1]) {
-            for (const x of [-0.78, -0.25, 0.30]) {
-                box(x, 1.08, side * 0.574, 0.39, 0.21, 0.017, glass);
-            }
-            for (const x of [-0.73, 0.60]) {
-                const inner = side * 0.46;
-                const outer = side * 0.68;
-                cylinder([x, 0.34, inner], [x, 0.34, outer], 0.33, tire, 20);
-                cylinder([x, 0.34, outer], [x, 0.34, outer + side * 0.013], 0.238, rim, 16);
-                cylinder([x, 0.34, outer], [x, 0.34, outer + side * 0.022], 0.193, tire, 16);
-                for (let spoke = 0; spoke < 8; spoke++) {
-                    const angle = Math.PI * spoke / 4;
-                    const start = [x + 0.039 * Math.cos(angle), 0.34 + 0.039 * Math.sin(angle), outer + side * 0.023];
-                    const end = [x + 0.20 * Math.cos(angle), 0.34 + 0.20 * Math.sin(angle), outer + side * 0.023];
-                    cylinder(start, end, 0.018, rim, 5);
-                }
-                cylinder([x, 0.34, outer], [x, 0.34, outer + side * 0.035], 0.05, hardware);
-            }
-            cylinder([1.143, 0.73, side * 0.40], [1.158, 0.73, side * 0.40], 0.098, glass);
-            cylinder([-0.98, 1.32, side * 0.26], [-0.99, 2.12, side * 0.29], 0.040, tire);
-        }
-        for (const y of [0.46, 0.54, 0.64, 0.73, 0.82]) {
-            box(1.15, y, 0, 0.018, 0.032, 0.53, graphite);
-        }
-        box(0.713, 1.15, 0, 0.016, 0.18, 0.56, [42, 104, 170]);
-        box(-1.111, 1.07, 0, 0.019, 0.26, 0.89, glass);
-        box(-1.119, 0.66, 0, 0.015, 0.24, 0.49, roof);
-
-        for (const x of [-0.93, -0.03]) {
-            for (const z of [-0.46, 0.46]) box(x, 1.40, z, 0.035, 0.16, 0.035, hardware);
-        }
-        box(-0.49, 1.49, 0, 1.02, 0.052, 1.02, glass);
-        cylinder([0.38, 1.32, 0], [0.38, 1.52, 0], 0.189, graphite, 18);
-        cylinder([0.38, 1.52, 0], [0.38, 1.64, 0], 0.148, tire, 18);
-        box(0.96, 0.99, 0, 0.23, 0.11, 0.31, graphite);
-        box(0.99, 1.17, 0, 0.23, 0.28, 0.39, graphite);
-        cylinder([1.106, 1.19, 0], [1.135, 1.19, 0], 0.102, tire, 16);
-        cylinder([1.135, 1.19, 0], [1.148, 1.19, 0], 0.063, lens, 16);
-    }
-
-    const models = {
-        clawpi: { build: buildClawpi, offsetX: 0.14, centerY: 0.70, span: 3.8, heightSpan: 2.55, phase: -0.75 },
-        legacy: { build: buildLegacy, offsetX: 0, centerY: 0.98, span: 3.18, heightSpan: 2.92, phase: -1.00 }
+        return out;
     };
-    const rovers = [];
-    for (const canvas of brand.querySelectorAll(".rover-brand-model")) {
+    const rotationX = (angle) => {
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        return new Float32Array([1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]);
+    };
+    const rotationY = (angle) => {
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]);
+    };
+    const translation = (x, y, z) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
+    const perspective = (fov, aspect, near, far) => {
+        const f = 1 / Math.tan(fov / 2);
+        const range = 1 / (near - far);
+        return new Float32Array([
+            f / aspect, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, (far + near) * range, -1,
+            0, 0, 2 * far * near * range, 0
+        ]);
+    };
+
+    // 统计模型旋转一周后在屏幕平面内的包围范围，用来把车充满画布。
+    function measure(model) {
+        const vertices = model.vertices;
+        const cosTilt = Math.cos(TILT);
+        const sinTilt = Math.sin(TILT);
+        let halfW = 0;
+        let yMin = Infinity;
+        let yMax = -Infinity;
+        const steps = 24;
+        for (let s = 0; s < steps; s += 1) {
+            const angle = s * Math.PI * 2 / steps;
+            const c = Math.cos(angle);
+            const s2 = Math.sin(angle);
+            for (let i = 0; i < vertices.length; i += STRIDE * 6) {
+                const x = vertices[i] - model.pivot[0];
+                const y = vertices[i + 1];
+                const z = vertices[i + 2] - model.pivot[1];
+                const ax = c * x + s2 * z;
+                const az = -s2 * x + c * z;
+                const sy = cosTilt * y - sinTilt * az;
+                if (Math.abs(ax) > halfW) halfW = Math.abs(ax);
+                if (sy < yMin) yMin = sy;
+                if (sy > yMax) yMax = sy;
+            }
+        }
+        return { halfW, yMin, yMax };
+    }
+
+    function compileShader(gl, type, source) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            console.error("车模着色器编译失败", gl.getShaderInfoLog(shader));
+            gl.deleteShader(shader);
+            return null;
+        }
+        return shader;
+    }
+
+    function linkProgram(gl, vertexSource, fragmentSource) {
+        const vertex = compileShader(gl, gl.VERTEX_SHADER, vertexSource);
+        const fragment = compileShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
+        if (!vertex || !fragment) return null;
+        const program = gl.createProgram();
+        gl.attachShader(program, vertex);
+        gl.attachShader(program, fragment);
+        gl.linkProgram(program);
+        gl.deleteShader(vertex);
+        gl.deleteShader(fragment);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            console.error("车模着色器链接失败", gl.getProgramInfoLog(program));
+            gl.deleteProgram(program);
+            return null;
+        }
+        return program;
+    }
+
+    function createGlRenderer(canvas, model, fit) {
+        const gl = canvas.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true });
+        if (!gl) return null;
+        const program = linkProgram(gl, VERTEX_SOURCE, FRAGMENT_SOURCE);
+        const shadowProgram = linkProgram(gl, SHADOW_VERTEX_SOURCE, SHADOW_FRAGMENT_SOURCE);
+        if (!program || !shadowProgram) return null;
+
+        const uniforms = {
+            model: gl.getUniformLocation(program, "uModel"),
+            proj: gl.getUniformLocation(program, "uProj"),
+            camera: gl.getUniformLocation(program, "uCamera"),
+            up: gl.getUniformLocation(program, "uUp")
+        };
+        const shadowUniforms = {
+            spin: gl.getUniformLocation(shadowProgram, "uSpin"),
+            view: gl.getUniformLocation(shadowProgram, "uView"),
+            proj: gl.getUniformLocation(shadowProgram, "uProj"),
+            box: gl.getUniformLocation(shadowProgram, "uBox"),
+            radius: gl.getUniformLocation(shadowProgram, "uRadius"),
+            soft: gl.getUniformLocation(shadowProgram, "uSoft")
+        };
+
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, model.vertices, gl.STATIC_DRAW);
+        [[0, 0], [1, 12], [2, 24], [3, 36]].forEach(([location, offset]) => {
+            gl.enableVertexAttribArray(location);
+            gl.vertexAttribPointer(location, 3, gl.FLOAT, false, STRIDE * 4, offset);
+        });
+        gl.bindVertexArray(null);
+
+        const [x0, x1, z0, z1] = model.shadow;
+        const margin = 0.16;
+        const shadowVao = gl.createVertexArray();
+        gl.bindVertexArray(shadowVao);
+        const shadowBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, shadowBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+            x0 - margin, z0 - margin, x1 + margin, z0 - margin, x1 + margin, z1 + margin,
+            x0 - margin, z0 - margin, x1 + margin, z1 + margin, x0 - margin, z1 + margin
+        ]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+
+        const up = [0, Math.cos(TILT), Math.sin(TILT)];
+        const shadowBox = [(x0 + x1) / 2, (z0 + z1) / 2, (x1 - x0) / 2, (z1 - z0) / 2];
+
+        const render = function (angle) {
+            const width = canvas.clientWidth;
+            const height = canvas.clientHeight;
+            if (!width || !height) return;
+            // 至少 2 倍超采样，配合 MSAA 让细线与高光边缘更干净
+            const ratio = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
+            const pixelWidth = Math.round(width * ratio);
+            const pixelHeight = Math.round(height * ratio);
+            if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+                canvas.width = pixelWidth;
+                canvas.height = pixelHeight;
+            }
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.depthMask(true);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clearDepth(1);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+            const aspect = canvas.width / canvas.height;
+            const halfH = (fit.yMax - fit.yMin) / 2;
+            const extent = Math.max(halfH, fit.halfW / aspect) / 0.94;
+            const distance = extent / Math.tan(FOV / 2);
+            const radius = Math.max(halfH, fit.halfW) * 1.6;
+            const centerY = (fit.yMax + fit.yMin) / 2;
+
+            const spin = multiply(rotationY(angle), translation(-model.pivot[0], 0, -model.pivot[1]));
+            const view = multiply(translation(0, -centerY, -distance), rotationX(TILT));
+            const proj = perspective(FOV, aspect, Math.max(0.05, distance - radius), distance + radius);
+
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LEQUAL);
+            gl.disable(gl.CULL_FACE);
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(false);
+            gl.useProgram(shadowProgram);
+            gl.uniformMatrix4fv(shadowUniforms.spin, false, spin);
+            gl.uniformMatrix4fv(shadowUniforms.view, false, view);
+            gl.uniformMatrix4fv(shadowUniforms.proj, false, proj);
+            gl.uniform4fv(shadowUniforms.box, shadowBox);
+            gl.uniform1f(shadowUniforms.radius, 0.03);
+            gl.uniform1f(shadowUniforms.soft, 0.05);
+            gl.bindVertexArray(shadowVao);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            gl.disable(gl.BLEND);
+            gl.depthMask(true);
+            gl.enable(gl.CULL_FACE);
+            gl.cullFace(gl.BACK);
+            gl.useProgram(program);
+            gl.uniformMatrix4fv(uniforms.model, false, multiply(view, spin));
+            gl.uniformMatrix4fv(uniforms.proj, false, proj);
+            gl.uniform3f(uniforms.camera, 0, 0, distance);
+            gl.uniform3fv(uniforms.up, up);
+            gl.bindVertexArray(vao);
+            gl.drawArrays(gl.TRIANGLES, 0, model.triangles * 3);
+            gl.bindVertexArray(null);
+        };
+        render.kind = "webgl2";
+        return render;
+    }
+
+    // 兜底方案：Canvas 2D 软件光栅化（逐像素深度缓冲 + 平面着色），帧率降到约 9 fps 以免拖慢页面。
+    function createCanvasRenderer(canvas, model, fit) {
         const context = canvas.getContext("2d");
-        const model = models[canvas.dataset.rover];
-        if (!context || !model) return;
-        rovers.push({ canvas, context, model, faces: mesh(model.build) });
+        if (!context) return null;
+        const source = model.vertices;
+        const faces = [];
+        for (let i = 0; i < source.length; i += STRIDE * 3) {
+            const a = [source[i], source[i + 1], source[i + 2]];
+            const b = [source[i + 12], source[i + 13], source[i + 14]];
+            const c = [source[i + 24], source[i + 25], source[i + 26]];
+            faces.push({
+                points: [a, b, c],
+                normal: unit(cross(sub(b, a), sub(c, a))),
+                material: [source[i + 6], source[i + 7], source[i + 8], (1 - source[i + 10]) * 0.5]
+            });
+        }
+        const keyLight = unit([-0.36, 0.62, 0.70]);
+        const fillLight = unit([0.58, 0.22, 0.78]);
+        const halfVector = unit([keyLight[0], keyLight[1], keyLight[2] + 1]);
+        const cosTilt = Math.cos(TILT);
+        const sinTilt = Math.sin(TILT);
+        const centerY = (fit.yMax + fit.yMin) / 2;
+        const screen = new Float64Array(9);
+        let image = null;
+        let depth = null;
+
+        const render = function (angle) {
+            const width = canvas.clientWidth;
+            const height = canvas.clientHeight;
+            if (!width || !height) return;
+            // 固定 2 倍超采样，由浏览器缩回显示尺寸以平滑边缘
+            const pixelWidth = Math.max(2, Math.round(width * 2));
+            const pixelHeight = Math.max(2, Math.round(height * 2));
+            if (canvas.width !== pixelWidth || canvas.height !== pixelHeight || !image) {
+                canvas.width = pixelWidth;
+                canvas.height = pixelHeight;
+                image = context.createImageData(pixelWidth, pixelHeight);
+                depth = new Float32Array(pixelWidth * pixelHeight);
+            }
+            const pixels = image.data;
+            pixels.fill(0);
+            depth.fill(-Infinity);
+            const cos = Math.cos(angle);
+            const sin = Math.sin(angle);
+            const scale = Math.min(pixelWidth / (2 * fit.halfW), pixelHeight / (fit.yMax - fit.yMin)) * 0.94;
+            const originX = pixelWidth / 2;
+            const originY = pixelHeight / 2;
+            for (const { points, normal, material } of faces) {
+                const nx = cos * normal[0] + sin * normal[2];
+                const nz = -sin * normal[0] + cos * normal[2];
+                const normalY = cosTilt * normal[1] - sinTilt * nz;
+                const normalZ = sinTilt * normal[1] + cosTilt * nz;
+                if (normalZ <= 0) continue;
+                let minX = Infinity;
+                let minY = Infinity;
+                let maxX = -Infinity;
+                let maxY = -Infinity;
+                for (let k = 0; k < 3; k += 1) {
+                    const [x, y, z] = points[k];
+                    const px = x - model.pivot[0];
+                    const pz = z - model.pivot[1];
+                    const ax = cos * px + sin * pz;
+                    const az = -sin * px + cos * pz;
+                    const sx = originX + ax * scale;
+                    const sy = originY - (cosTilt * y - sinTilt * az - centerY) * scale;
+                    screen[k * 3] = sx;
+                    screen[k * 3 + 1] = sy;
+                    screen[k * 3 + 2] = sinTilt * y + cosTilt * az;
+                    if (sx < minX) minX = sx;
+                    if (sx > maxX) maxX = sx;
+                    if (sy < minY) minY = sy;
+                    if (sy > maxY) maxY = sy;
+                }
+                const x0 = screen[0];
+                const y0 = screen[1];
+                const x1 = screen[3];
+                const y1 = screen[4];
+                const x2 = screen[6];
+                const y2 = screen[7];
+                const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                if (Math.abs(area) < 1e-9) continue;
+                const left = Math.max(0, Math.floor(minX));
+                const right = Math.min(pixelWidth - 1, Math.ceil(maxX));
+                const top = Math.max(0, Math.floor(minY));
+                const bottom = Math.min(pixelHeight - 1, Math.ceil(maxY));
+                if (left > right || top > bottom) continue;
+                const key = Math.max(0, nx * keyLight[0] + normalY * keyLight[1] + normalZ * keyLight[2]);
+                const fill = Math.max(0, nx * fillLight[0] + normalY * fillLight[1] + normalZ * fillLight[2]);
+                const light = 0.44 + 0.66 * key + 0.16 * fill;
+                const highlight = Math.max(0, nx * halfVector[0] + normalY * halfVector[1] + normalZ * halfVector[2]);
+                const specular = Math.pow(highlight, 28) * material[3] * 210;
+                const red = Math.min(255, material[0] * light + specular);
+                const green = Math.min(255, material[1] * light + specular);
+                const blue = Math.min(255, material[2] * light + specular);
+                const inverse = 1 / area;
+                const z0 = screen[2];
+                const z1 = screen[5];
+                const z2 = screen[8];
+                for (let y = top; y <= bottom; y += 1) {
+                    const py = y + 0.5;
+                    for (let x = left; x <= right; x += 1) {
+                        const px = x + 0.5;
+                        const w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inverse;
+                        const w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inverse;
+                        const w2 = 1 - w0 - w1;
+                        if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                        const z = w0 * z0 + w1 * z1 + w2 * z2;
+                        const index = y * pixelWidth + x;
+                        if (z <= depth[index]) continue;
+                        depth[index] = z;
+                        const offset = index * 4;
+                        pixels[offset] = red;
+                        pixels[offset + 1] = green;
+                        pixels[offset + 2] = blue;
+                        pixels[offset + 3] = 255;
+                    }
+                }
+            }
+            context.putImageData(image, 0, 0);
+        };
+        render.kind = "canvas2d";
+        return render;
     }
-    if (!rovers.length) return;
+
+    const slots = [];
+    for (const canvas of brand.querySelectorAll(".rover-brand-model")) {
+        const model = catalog[canvas.dataset.rover];
+        if (!model) continue;
+        const fit = measure(model);
+        const render = createGlRenderer(canvas, model, fit) || createCanvasRenderer(canvas, model, fit);
+        if (render) slots.push({ render, phase: model.phase || 0 });
+    }
+    if (!slots.length) return;
 
     const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-    const tilt = 0.44;
-    const tiltCos = Math.cos(tilt);
-    const tiltSin = Math.sin(tilt);
+    const interval = slots.some((slot) => slot.render.kind !== "webgl2") ? 110 : 33;
     let rotation = 0;
     let last = null;
-    let animationFrame = null;
+    let frame = null;
+    let paused = false;
 
-    function draw({ canvas, context, model, faces }) {
-        const { clientWidth: width, clientHeight: height } = canvas;
-        if (!width || !height) return;
-        const ratio = Math.min(devicePixelRatio || 1, 2);
-        const pixelWidth = Math.round(width * ratio);
-        const pixelHeight = Math.round(height * ratio);
-        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-            canvas.width = pixelWidth;
-            canvas.height = pixelHeight;
-        }
-        context.setTransform(ratio, 0, 0, ratio, 0, 0);
-        context.clearRect(0, 0, width, height);
-
-        const angle = rotation + model.phase;
-        const cos = Math.cos(angle);
-        const sin = Math.sin(angle);
-        const scale = Math.min(width / model.span, height / model.heightSpan);
-        const surfaces = faces.flatMap(({ points, material, normal }) => {
-            const nx = cos * normal[0] + sin * normal[2];
-            const nz = -sin * normal[0] + cos * normal[2];
-            const normalY = tiltCos * normal[1] - tiltSin * nz;
-            const normalZ = tiltSin * normal[1] + tiltCos * nz;
-            if (normalZ <= 0) return [];
-            const light = 0.55 + 0.52 * Math.max(0, -0.33 * nx + 0.77 * normalY + 0.54 * normalZ);
-            const projected = points.map(([x, y, z]) => {
-                x -= model.offsetX;
-                y -= model.centerY;
-                const ax = cos * x + sin * z;
-                const az = -sin * x + cos * z;
-                const depth = tiltSin * y + tiltCos * az;
-                const zoom = scale * 6 / (6 - depth);
-                return [width / 2 + ax * zoom, height * 0.49 - (tiltCos * y - tiltSin * az) * zoom, depth];
-            });
-            const depth = projected.reduce((sum, point) => sum + point[2], 0) / projected.length;
-            return [{ projected, depth, color: `rgb(${material.map((part) => Math.min(255, Math.round(part * light))).join(" ")})` }];
-        });
-        surfaces.sort((a, b) => a.depth - b.depth);
-        for (const { projected, color } of surfaces) {
-            context.beginPath();
-            projected.forEach(([x, y], index) => index ? context.lineTo(x, y) : context.moveTo(x, y));
-            context.closePath();
-            context.fillStyle = color;
-            context.fill();
-        }
+    function drawAll() {
+        for (const slot of slots) slot.render(rotation + slot.phase);
     }
 
     function visible() {
@@ -228,29 +506,45 @@
     }
 
     function animate(time) {
-        animationFrame = null;
-        if (!visible() || reducedMotion.matches) {
+        frame = null;
+        if (paused || !visible() || reducedMotion.matches) {
             last = null;
             return;
         }
-        if (last === null || time - last >= 30) {
-            if (last !== null) rotation += Math.min(time - last, 50) * 0.00064;
+        if (last === null || time - last >= interval) {
+            if (last !== null) rotation += Math.min(time - last, 120) * 0.00064;
             last = time;
-            rovers.forEach(draw);
+            drawAll();
         }
-        animationFrame = requestAnimationFrame(animate);
+        frame = requestAnimationFrame(animate);
     }
 
     function update() {
-        if (animationFrame !== null) cancelAnimationFrame(animationFrame);
-        animationFrame = null;
+        if (frame !== null) cancelAnimationFrame(frame);
+        frame = null;
         last = null;
         if (!visible()) return;
-        rovers.forEach(draw);
-        if (!reducedMotion.matches) animationFrame = requestAnimationFrame(animate);
+        drawAll();
+        if (!paused && !reducedMotion.matches) frame = requestAnimationFrame(animate);
     }
 
-    brand.closest(".brand-block").classList.add("has-rover");
+    // 供页面内其他脚本或调试截图固定角度使用：renderAt(角度) 会暂停自转并重绘。
+    window.AppRoverBrand = Object.freeze({
+        renderAt(angle) {
+            paused = true;
+            if (frame !== null) cancelAnimationFrame(frame);
+            frame = null;
+            rotation = angle;
+            drawAll();
+        },
+        play() {
+            paused = false;
+            update();
+        },
+        renderers: slots.map((slot) => slot.render.kind)
+    });
+
+    brand.closest(".brand-block")?.classList.add("has-rover");
     new ResizeObserver(update).observe(brand);
     reducedMotion.addEventListener("change", update);
     document.addEventListener("visibilitychange", update);

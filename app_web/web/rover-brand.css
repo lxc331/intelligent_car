@@ -1,7 +1,7 @@
 .rover-brand {
     display: none;
     width: 100%;
-    height: 76px;
+    height: 82px;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
 }

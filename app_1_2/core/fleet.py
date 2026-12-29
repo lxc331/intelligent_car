@@ -163,6 +163,14 @@ class FleetRepository:
     def sandbox_settings(self) -> dict:
         return {"signal": self._config.get("signal") or {}}
 
+    def cruise_settings(self) -> dict:
+        """巡航需要的配置段：导航速度/圆角、终端账号与可选的 fleet_cruise。"""
+        return {
+            "navigation": self._config.get("navigation") or {},
+            "terminal": self._config.get("terminal") or {},
+            "fleet_cruise": self._config.get("fleet_cruise") or {},
+        }
+
     def _selected_vehicle(self, vehicles: list[dict], requested: str | None) -> dict:
         if requested == "all":
             return {

@@ -6,9 +6,9 @@
     <meta name="theme-color" content="#020a18">
     <title>智慧交通运行中心</title>
     <link rel="icon" href="data:,">
-    <link rel="stylesheet" href="./rover-brand.css?v=2">
-    <link rel="stylesheet" href="./styles.css?v=20261218-sandbox-meta">
-    <link rel="stylesheet" href="./overview.css?v=fleet-pose-1">
+    <link rel="stylesheet" href="./rover-brand.css?v=3">
+    <link rel="stylesheet" href="./styles.css?v=cruise-speed-confirm-1">
+    <link rel="stylesheet" href="./overview.css?v=cruise-speed-confirm-1">
     <link rel="stylesheet" href="./pages/basic-control.css?v=20261218-sandbox-meta">
     <link rel="stylesheet" href="./vendor/xterm/xterm.css?v=20261218-sandbox-meta">
     <link rel="stylesheet" href="./pages/terminal.css?v=20261218-sandbox-meta">
@@ -41,9 +41,31 @@
             </div>
 
             <div class="header-actions">
+                <div class="cruise-speed" id="cruiseSpeedControl" role="group" aria-label="巡航速度挡位">
+                    <div class="cruise-speed-head">
+                        <span class="cruise-speed-title">
+                            <span class="icon" data-icon="gauge" aria-hidden="true"></span>
+                            <em>巡航速度</em>
+                        </span>
+                        <span class="cruise-speed-readout">
+                            <strong id="cruiseSpeedGear">5 挡</strong>
+                            <span id="cruiseSpeedValue">0.25 m/s</span>
+                        </span>
+                    </div>
+                    <div class="cruise-speed-track">
+                        <span class="cruise-speed-ticks" id="cruiseSpeedTicks" aria-hidden="true"></span>
+                        <input class="cruise-speed-range" id="cruiseSpeedRange" type="range"
+                               min="0" max="6" step="1" value="4"
+                               aria-label="巡航速度挡位" aria-valuetext="5 挡，0.25 米每秒">
+                    </div>
+                </div>
                 <button class="header-action-button fleet-cruise-button" id="fleetCruiseButton" type="button">
                     <span class="icon" data-icon="route" aria-hidden="true"></span>
                     <span id="fleetCruiseLabel">一键启动巡航</span>
+                </button>
+                <button class="header-action-button fleet-cruise-stop-button" id="fleetCruiseStopButton" type="button" disabled>
+                    <span class="icon" data-icon="stop" aria-hidden="true"></span>
+                    <span id="fleetCruiseStopLabel">停止所有巡航</span>
                 </button>
                 <button class="square-action" id="refreshButton" type="button" title="刷新本机数据" aria-label="刷新本机数据">
                     <span class="icon" data-icon="refresh" aria-hidden="true"></span>
@@ -117,46 +139,29 @@
                     </div>
                 </section>
 
-                <section class="command-panel status-panel">
+                <section class="command-panel violation-panel" aria-label="违章抓拍显示">
                     <div class="panel-heading">
-                        <h2>运行状态</h2>
-                        <span>实时链路</span>
+                        <h2>违章抓拍显示</h2>
+                        <span id="violationMeta">正在连接抓拍服务</span>
                     </div>
-                    <div class="panel-body">
-                        <div class="status-rail">
-                            <div class="rail-item">
-                                <span class="rail-icon cyan"><span class="icon" data-icon="activity" aria-hidden="true"></span></span>
-                                <div>
-                                    <span>控制台</span>
-                                    <strong>运行总览已就绪</strong>
-                                </div>
-                                <em>READY</em>
+                    <div class="panel-body violation-body">
+                        <div class="violation-stage" id="violationStage">
+                            <img id="violationImage" alt="违章抓拍画面" hidden>
+                            <div class="violation-empty" id="violationEmpty">
+                                <span class="icon violation-empty-icon" data-icon="camera" aria-hidden="true"></span>
+                                <strong id="violationEmptyTitle">等待违章抓拍</strong>
+                                <small id="violationEmptyDetail">沙盘控制主机上传后自动显示</small>
                             </div>
-                            <div class="rail-item">
-                                <span class="rail-icon green"><span class="icon" data-icon="wifi" aria-hidden="true"></span></span>
-                                <div>
-                                    <span>车辆链路</span>
-                                    <strong id="runVehicleStatus">等待连接</strong>
+                            <span class="violation-tag" id="violationTag" hidden>最新抓拍</span>
+                            <div class="violation-caption" id="violationCaption" hidden>
+                                <div class="violation-caption-main">
+                                    <strong id="violationTitle">暂无抓拍</strong>
+                                    <small id="violationDetail">--</small>
                                 </div>
-                                <em id="runVehicleCode">IDLE</em>
-                            </div>
-                            <div class="rail-item">
-                                <span class="rail-icon gold"><span class="icon" data-icon="shield" aria-hidden="true"></span></span>
-                                <div>
-                                    <span>运动许可</span>
-                                    <strong id="runSafetyStatus">本页不控制实车</strong>
-                                </div>
-                                <em>SAFE</em>
+                                <time id="violationTime">--:--:--</time>
                             </div>
                         </div>
-                        <div class="track-strip">
-                            <div class="track-line"></div>
-                            <span class="track-node node-a"></span>
-                            <span class="track-node node-b"></span>
-                            <span class="track-node node-c"></span>
-                            <span class="track-car"><span class="icon" data-icon="car-front" aria-hidden="true"></span></span>
-                            <span id="trackCaption">等待定位数据</span>
-                        </div>
+                        <div class="violation-thumbs" id="violationThumbs" aria-label="历史抓拍"></div>
                     </div>
                 </section>
 
@@ -272,17 +277,52 @@
         </footer>
     </div>
 
+    <div class="power-modal" id="powerModal" hidden>
+        <div class="power-dialog" role="alertdialog" aria-modal="true"
+             aria-labelledby="powerDialogTitle" aria-describedby="powerDialogText">
+            <h3 id="powerDialogTitle">
+                <span class="icon" data-icon="power" aria-hidden="true"></span>
+                确认关机
+            </h3>
+            <p class="power-target">车辆：<strong id="powerVehicleName">—</strong></p>
+            <p class="power-target">地址：<strong id="powerVehicleEndpoint">—</strong></p>
+            <p class="power-warn" id="powerDialogText">将先停止车端程序，再执行系统关机；关机后请等待指示灯熄灭，再断开电源。</p>
+            <div class="power-actions">
+                <button type="button" id="powerCancelButton">取消</button>
+                <button type="button" id="powerConfirmButton" class="power-confirm">确认关机</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="power-modal cruise-modal" id="cruiseModal" hidden>
+        <div class="power-dialog cruise-dialog" id="cruiseDialog" role="alertdialog" aria-modal="true"
+             aria-labelledby="cruiseDialogTitle" aria-describedby="cruiseDialogText">
+            <h3 id="cruiseDialogTitle">
+                <span class="icon" id="cruiseDialogIcon" aria-hidden="true"></span>
+                <span id="cruiseDialogTitleText">是否确认启动巡航？</span>
+            </h3>
+            <div class="cruise-facts" id="cruiseDialogFacts"></div>
+            <p class="power-warn" id="cruiseDialogText"></p>
+            <div class="power-actions">
+                <button type="button" id="cruiseCancelButton">取消</button>
+                <button type="button" id="cruiseConfirmButton" class="power-confirm">确认启动</button>
+            </div>
+        </div>
+    </div>
+
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="./vendor/xterm/xterm.js?v=20261218-sandbox-meta"></script>
     <script src="./vendor/xterm/addon-fit.js?v=20261218-sandbox-meta"></script>
-    <script src="./backend-config.js"></script>
-    <script src="./backend-api.js?v=fleet-pose-1"></script>
+    <script src="./backend-config.js?v=violation-panel-1"></script>
+    <script src="./backend-api.js?v=cruise-speed-confirm-1"></script>
     <script src="./dashboard-catalog.js"></script>
     <script src="./dashboard-data.js"></script>
     <script src="./overview-poses.js"></script>
-    <script src="./overview-map.js?v=fleet-pose-1"></script>
-    <script src="./app.js?v=fleet-cruise-1"></script>
-    <script src="./rover-brand.js?v=2" defer></script>
+    <script src="./overview-map.js?v=violation-panel-1"></script>
+    <script src="./app.js?v=cruise-speed-confirm-1"></script>
+    <script src="./overview-violations.js?v=violation-panel-4"></script>
+    <script src="./rover-brand-models.js?v=brand-detail-5" defer></script>
+    <script src="./rover-brand.js?v=brand-detail-5" defer></script>
     <script src="./pages/basic-control.js?v=static-client-1"></script>
     <script src="./pages/terminal.js?v=static-client-1"></script>
     <script src="./pages/sandbox.js?v=static-client-1"></script>

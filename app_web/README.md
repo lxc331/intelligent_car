@@ -23,9 +23,27 @@ python -m http.server 8765 --bind 127.0.0.1 --directory app_web/web
 
 两个后端都需要允许大屏的 HTTP 来源访问。若静态站点改用其他端口，启动 1、2 号车后端时可用 `--web-origin` 添加对应来源，例如 `--web-origin http://127.0.0.1:8780`。
 
+## 页头巡航控制
+
+总览页头从左到右为「巡航速度」滑块（1–7 挡，0.06–0.35 m/s）、「一键启动巡航」「停止所有巡航」。两个按钮都先弹确认框，默认焦点在「取消」；确认后同时面向四车，其中 3、4 号车由 `app_1_2` 服务端转发给旧车后端（`app_1_2/data/settings.json` 的 `fleet_cruise.legacy_origin`），未配置时显示「旧车巡航后端待接入」。挡位保存在浏览器本地存储，运行中锁定并显示实际速度。接口与旧车预留协议见 [大屏交互接口](../docs/大屏交互接口.md)「四车联合启动与停止」。
+
+## 违章抓拍接收
+
+`启动大屏.bat` 和 `python -m app_1_2.main` 会同时启动违章抓拍接收服务，监听 `0.0.0.0:8767`，供另一台沙盘控制主机上传抓拍图片。大屏通过 `backend-config.js` 的 `violationBaseUrl`（默认 `http://127.0.0.1:8767`）读取并显示在总览左下角的「违章抓拍显示」面板。上传字段与响应见 [大屏交互接口](../docs/大屏交互接口.md) 的「违章抓拍上传与显示」。
+
 ## 页面地址
 
 - `#/basic-control` 提供底盘、舵机与视觉夹取
 - `#/sandbox` 提供灯态与路侧摄像头
 - `#/integrated-terminal` 提供逐车 SSH 会话及只读文件浏览
 - `#/ai-assistant` 和 `#/real-navigation` 保留挂载位置
+
+## 左上角车模
+
+页头品牌区的两辆车模是纯显示元素，不请求任何接口，离线静态页也能渲染。
+
+- `web/rover-brand-models.js`：两辆车的程序化几何与材质（1、2 号车 HIWONDER ClawPi，3、4 号车 WHEELTEC），尺寸取自 `web/image/` 下的外形参数图与实拍照片，导出 `window.AppRoverModels`。
+- `web/rover-brand.js`：渲染器。优先 WebGL2（深度缓冲、GGX 高光、三盏方向光、环境反射与地面阴影）；浏览器不支持 WebGL2 时退回 Canvas 2D 软件光栅化，帧率降到约 9 fps。页面不可见、用户开启“减少动态效果”或画布尺寸变化时会自动停绘或重绘。
+- `web/rover-brand.css`：品牌区两个画布槽位的尺寸与底座光圈。
+
+调整车型外观只改 `rover-brand-models.js`，改完用无头浏览器固定角度截图核对；`window.AppRoverBrand.renderAt(弧度)` 可暂停自转并按指定角度重绘。
