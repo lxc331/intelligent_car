@@ -243,7 +243,7 @@
     "serialize": true
   },
   "navigation": {
-    "speed": 0.25,
+    "speed": 0.15,
     "sandbox_pass_cost": 254,
     "sandbox_footprint": {
       "front": 0.19,

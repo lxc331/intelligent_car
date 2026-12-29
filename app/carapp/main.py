@@ -128,6 +128,12 @@ class App:
         self.root.bind("<FocusIn>", self._window_focus_in, add="+")
         self.root.bind("<FocusOut>", self._window_focus_out, add="+")
         self._start_sessions()
+        self._ai_takeover_plugin = None
+        try:
+            from carapp.plugins.ai_takeover import start_plugin
+            self._ai_takeover_plugin = start_plugin(self)
+        except Exception as exc:
+            self.log("AI 接管插件加载失败：%s" % exc)
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._tick_timer = self.root.after(100, self._tick)
@@ -1047,6 +1053,12 @@ class App:
     # ---------------- 退出 ----------------
     def on_close(self):
         self._closing = True
+        takeover_plugin = getattr(self, "_ai_takeover_plugin", None)
+        if takeover_plugin is not None:
+            try:
+                takeover_plugin.close()
+            except Exception:
+                pass
         self._invalidate_ros_data()
         for timer in (self._nodes_timer, self._recover_timer, self._focus_timer, self._tick_timer):
             if timer:
