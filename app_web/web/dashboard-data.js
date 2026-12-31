@@ -6,6 +6,39 @@
         hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
     });
 
+    function splitHostPort(value) {
+        const target = String(value || "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0];
+        if (!target) return { host: "", port: "" };
+        if (target.startsWith("[")) {
+            const end = target.indexOf("]");
+            const host = end > 0 ? target.slice(0, end + 1) : target;
+            const rest = end > 0 ? target.slice(end + 1) : "";
+            return { host, port: rest.startsWith(":") ? rest.slice(1) : "" };
+        }
+        const index = target.lastIndexOf(":");
+        if (index > 0 && /^\d+$/.test(target.slice(index + 1))) {
+            return { host: target.slice(0, index), port: target.slice(index + 1) };
+        }
+        return { host: target, port: "" };
+    }
+
+    function isLoopbackHost(host) {
+        const value = String(host || "").toLowerCase();
+        return ["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"].includes(value);
+    }
+
+    // 3、4 号车后端（wheeltec）把车端控制端口转发在它本机的 127.0.0.1:1879x；
+    // 直接展示会让人误以为是浏览器本机，这里改用该车所属后端网关地址。
+    function displayEndpoint(vehicle, backendOrigin) {
+        const endpoint = typeof vehicle?.endpoint === "string" ? vehicle.endpoint : "";
+        if (!endpoint) return vehicle?.endpoint;
+        const endpointHost = splitHostPort(endpoint).host;
+        if (!isLoopbackHost(endpointHost)) return endpoint;
+        const gateway = splitHostPort(backendOrigin);
+        if (!gateway.host || isLoopbackHost(gateway.host)) return endpoint;
+        return gateway.port ? `${gateway.host}:${gateway.port}` : gateway.host;
+    }
+
     function selectVehicle(vehicles, byId, requestedId, defaultId, onlineCount) {
         if (requestedId === "all") {
             return {
@@ -33,7 +66,11 @@
         // 1、2 号车与 3、4 号车后端对等直连：取第一份在线快照作为默认选择与系统信息基准，
         // 任意一组离线时另一组仍可正常展示车辆档案。
         const primary = snapshots[0] || null;
-        const vehicles = snapshots.flatMap(({ vehicles }) => vehicles)
+        const vehicles = fleets
+            .flatMap(({ snapshot, origin }) => (snapshot?.vehicles || []).map((vehicle) => ({
+                ...vehicle,
+                endpoint: displayEndpoint(vehicle, origin)
+            })))
             .map((vehicle) => ({
                 ...vehicle,
                 name: typeof vehicle.name === "string" ? vehicle.name.replace(/（车贴[12]号）$/, "") : vehicle.name

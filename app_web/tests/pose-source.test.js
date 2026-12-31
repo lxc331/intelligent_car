@@ -378,4 +378,56 @@ test("dashboard-data：任一组车辆后端离线时仍用另一组快照展示
     assert.equal(data.backends.app, "unreachable");
     assert.equal(data.backends.wheeltec, "ready");
     assert.deepEqual(Array.from(data.fleet_slots, (slot) => slot.vehicle_id), [null, null, "wheeltec-01", null]);
+    // 后端源本身也是回环地址时不做替换，保留原始值
+    assert.equal(data.vehicle.endpoint, "127.0.0.1");
+});
+
+test("dashboard-data：3、4 号车回环 endpoint 显示为所属后端网关地址，1、2 号车保持车端地址", async () => {
+    const context = vm.createContext({
+        window: {
+            AppWebConfig: {},
+            AppWebCatalog: { features: [], pageRoutes: [] },
+            AppWebApi: {
+                loadFleets: async () => [
+                    {
+                        name: "app", origin: "http://192.168.167.158:8766",
+                        snapshot: {
+                            selected_vehicle_id: "HW-10CCA58E",
+                            vehicles: [{
+                                id: "HW-10CCA58E", number: 1, name: "1 号车", online: true,
+                                endpoint: "192.168.167.118", ros_reachable: true, camera_reachable: true
+                            }],
+                            system: { map_count: 1, config_ok: true }, control: {}, events: []
+                        }
+                    },
+                    {
+                        name: "wheeltec", origin: "http://192.168.167.236:8780",
+                        snapshot: {
+                            selected_vehicle_id: "wheeltec-01",
+                            vehicles: [
+                                {
+                                    id: "wheeltec-01", number: 3, name: "3号车（车贴1号）", online: true,
+                                    endpoint: "127.0.0.1:18792", ros_reachable: true, camera_reachable: true
+                                },
+                                {
+                                    id: "wheeltec-02", number: 4, name: "4号车（车贴2号）", online: true,
+                                    endpoint: "localhost:18791", ros_reachable: true, camera_reachable: true
+                                }
+                            ],
+                            system: { map_count: 1, config_ok: true }, control: {}, events: []
+                        }
+                    }
+                ]
+            }
+        },
+        console
+    });
+    vm.runInContext(fs.readFileSync(path.join(WEB_DIR, "dashboard-data.js"), "utf8"), context);
+    const data = await context.window.AppWebDashboard.load("");
+    const byNumber = new Map(data.vehicles.map((vehicle) => [vehicle.number, vehicle]));
+    assert.equal(byNumber.get(1).endpoint, "192.168.167.118");
+    assert.equal(byNumber.get(3).endpoint, "192.168.167.236:8780");
+    assert.equal(byNumber.get(4).endpoint, "192.168.167.236:8780");
+    assert.equal(byNumber.get(3).name, "3号车");
+    assert.equal(byNumber.get(4).name, "4号车");
 });
