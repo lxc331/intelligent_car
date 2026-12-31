@@ -21,10 +21,10 @@ python -m http.server 8765 --bind 127.0.0.1 --directory app_web/web
 
 | 配置项 | 默认地址 | 负责方 | 接口 |
 |---|---|---|---|
-| `clawpiBaseUrl` | `http://127.0.0.1:8766` | 1、2 号车后端（`app/`） | `GET /api/fleet`、`GET /api/fleet/poses`、`GET /api/camera/stream`、`/api/fleet/cruise/*` 等车辆接口 |
+| `clawpiBaseUrl` | `http://192.168.167.158:8766` | 1、2 号车后端（`app/`，后端同学局域网只读服务） | `GET /api/fleet`、`GET /api/fleet/poses`、`GET /api/camera/stream`、`/api/fleet/cruise/*` 等车辆接口 |
 | `legacyBaseUrl` | `http://192.168.167.236:8780` | 3、4 号车后端（`wheeltec/`） | 与 1、2 号车后端相同的车辆接口 |
 | `sandboxBaseUrl` | `http://127.0.0.1:8767` | 沙盘后端（`app_sandbox/`） | `GET /api/sandbox/map`、`GET /api/sandbox/state`、`/api/violations*` |
-| `clawpiPoseBaseUrl` | `http://192.168.167.158:8768` | 可选：1、2 号车独立只读位姿来源 | 仅 `GET /api/fleet/poses`；留空时回退 `clawpiBaseUrl` 的 `/api/fleet/poses` |
+| `clawpiPoseBaseUrl` | 空（回退 `clawpiBaseUrl`） | 可选：1、2 号车独立只读位姿来源 | 仅 `GET /api/fleet/poses`；当前 1、2 号车后端同端口已提供，留空即可 |
 
 - 兼容旧配置：`sandboxBaseUrl` 留空时，沙盘接口与违章面板回退使用旧的 `violationBaseUrl`（默认同为 `http://127.0.0.1:8767`）。
 

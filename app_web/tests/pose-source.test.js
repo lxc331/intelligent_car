@@ -79,8 +79,8 @@ test("backend-config.js 保留原配置项（含 1、2 号车位姿来源与违�
     const sandbox = vm.createContext({ window: {} });
     vm.runInContext(fs.readFileSync(path.join(WEB_DIR, "backend-config.js"), "utf8"), sandbox);
     const cfg = sandbox.window.AppWebConfig;
-    assert.equal(cfg.clawpiBaseUrl, "http://127.0.0.1:8766");
-    assert.equal(cfg.clawpiPoseBaseUrl, "http://192.168.167.158:8768");
+    assert.equal(cfg.clawpiBaseUrl, "http://192.168.167.158:8766");
+    assert.equal(cfg.clawpiPoseBaseUrl, "");
     assert.equal(cfg.legacyBaseUrl, "http://192.168.167.236:8780");
     assert.equal(cfg.sandboxBaseUrl, "http://127.0.0.1:8767");
     assert.equal(cfg.violationBaseUrl, "http://127.0.0.1:8767");

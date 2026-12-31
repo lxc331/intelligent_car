@@ -77,8 +77,8 @@ test("backend-config.js 保留原配置并新增独立沙盘后端地址", () =>
     const sandbox = vm.createContext({ window: {} });
     vm.runInContext(fs.readFileSync(path.join(WEB_DIR, "backend-config.js"), "utf8"), sandbox);
     const config = sandbox.window.AppWebConfig;
-    assert.equal(config.clawpiBaseUrl, "http://127.0.0.1:8766");
-    assert.equal(config.clawpiPoseBaseUrl, "http://192.168.167.158:8768");
+    assert.equal(config.clawpiBaseUrl, "http://192.168.167.158:8766");
+    assert.equal(config.clawpiPoseBaseUrl, "");
     assert.equal(config.legacyBaseUrl, "http://192.168.167.236:8780");
     assert.equal(config.sandboxBaseUrl, "http://127.0.0.1:8767");
     assert.equal(config.violationBaseUrl, "http://127.0.0.1:8767");
