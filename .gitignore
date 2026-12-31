@@ -13,13 +13,14 @@ __pycache__/
 # Local captured frames, videos and maps (except saved navigation routes)
 /app/捕获/*
 !/app/捕获/导航路线/
-/app_1_2/data/
+/app_sandbox/data/
 /app_web/data/
 
 # Local runtime artifacts (Sogou IME writes app/debug.log here)
 /app/debug.log
 
-# Local notes and artifacts under DSH_Home
+# Local-only development notes and protocol (never push)
+/docs/本地开发操作协议.md
 /DSH_Home/.work/
 
 # Test temp dirs created next to the app

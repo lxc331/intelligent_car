@@ -29,9 +29,16 @@
 
     async function load(requestedId) {
         const fleets = await window.AppWebApi.loadFleets();
-        const primary = fleets[0].snapshot;
         const snapshots = fleets.flatMap(({ snapshot }) => snapshot ? [snapshot] : []);
-        const vehicles = snapshots.flatMap(({ vehicles }) => vehicles).sort((a, b) => a.number - b.number);
+        // 1、2 号车与 3、4 号车后端对等直连：取第一份在线快照作为默认选择与系统信息基准，
+        // 任意一组离线时另一组仍可正常展示车辆档案。
+        const primary = snapshots[0] || null;
+        const vehicles = snapshots.flatMap(({ vehicles }) => vehicles)
+            .map((vehicle) => ({
+                ...vehicle,
+                name: typeof vehicle.name === "string" ? vehicle.name.replace(/（车贴[12]号）$/, "") : vehicle.name
+            }))
+            .sort((a, b) => a.number - b.number);
         const byId = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
         const byNumber = new Map(vehicles.map((vehicle) => [vehicle.number, vehicle]));
         const onlineCount = vehicles.filter((vehicle) => vehicle.online).length;

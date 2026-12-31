@@ -284,8 +284,11 @@
             elements.footerUpdated.textContent = `运行总览更新于 ${data.generated_at_label}`;
             return;
         }
-        if (data.backends?.app_1_2 === "unreachable") {
-            elements.footerState.textContent = "1、2 号车后端未连接";
+        const offlineLabels = [];
+        if (data.backends?.app === "unreachable") offlineLabels.push("1、2 号车");
+        if (data.backends?.wheeltec === "unreachable") offlineLabels.push("3、4 号车");
+        if (offlineLabels.length) {
+            elements.footerState.textContent = `${offlineLabels.join("、")}后端未连接`;
         } else {
             elements.footerState.textContent = data.system.config_ok
                 ? "本机配置已同步 · 只读模式"
@@ -942,8 +945,8 @@
         }
         if (elements.cruiseDialogText) {
             elements.cruiseDialogText.textContent = start
-                ? "确认后将向四车后端下发启动指令，车辆会按路线自动循环行驶；请确认车辆周围无人、无障碍，且车头朝向路线方向。"
-                : "确认后将立即向四车后端下发停止指令，车辆在 2 秒运动租约内停车并结束车端导航。";
+                ? "确认后将分别向 1、2 号车后端与 3、4 号车后端直连下发启动指令，车辆会按路线自动循环行驶；请确认车辆周围无人、无障碍，且车头朝向路线方向。"
+                : "确认后将分别向 1、2 号车后端与 3、4 号车后端直连下发停止指令，车辆在 2 秒运动租约内停车并结束车端导航。";
         }
         if (elements.cruiseConfirmButton) {
             elements.cruiseConfirmButton.disabled = false;

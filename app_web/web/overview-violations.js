@@ -33,7 +33,7 @@
     };
 
     function configuredBaseUrl() {
-        const raw = window.AppWebConfig?.violationBaseUrl;
+        const raw = window.AppWebConfig?.sandboxBaseUrl || window.AppWebConfig?.violationBaseUrl;
         if (typeof raw !== "string" || !raw.trim()) return "";
         try {
             const url = new URL(raw.trim());
@@ -240,7 +240,7 @@
                 setMeta("连接中断 · 显示最近抓拍");
             } else {
                 setMeta("抓拍服务未连接");
-                showEmpty("抓拍服务未连接", "请确认大屏后端已启动（端口 8767）");
+                showEmpty("抓拍服务未连接", "请确认沙盘后端已启动（app_sandbox，端口 8767）");
             }
         } finally {
             state.loading = false;
@@ -270,7 +270,7 @@
         state.baseUrl = configuredBaseUrl();
         if (!state.baseUrl) {
             setMeta("未配置接收地址");
-            showEmpty("未配置抓拍接收服务", "请在 backend-config.js 设置 violationBaseUrl");
+            showEmpty("未配置抓拍接收服务", "请在 backend-config.js 设置 sandboxBaseUrl");
             return;
         }
         bind();

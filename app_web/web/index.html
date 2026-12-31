@@ -171,23 +171,20 @@
                 <div class="center-top">
                     <section class="command-panel overview-map-panel">
                         <div class="panel-heading">
-                            <h2>沙盘地图与路网</h2>
-                            <span id="overviewMapMeta">正在读取沙盘工程</span>
+                            <h2>沙盘地图</h2>
+                            <span id="overviewMapMeta">正在读取沙盘底图</span>
                         </div>
                         <div class="panel-body overview-map-body">
                             <div class="overview-map-stage">
-                                <canvas id="overviewMap" role="img" aria-label="沙盘地图及有向路网"></canvas>
+                                <canvas id="overviewMap" role="img" aria-label="沙盘地图底图"></canvas>
                                 <canvas id="overviewVehicleLayer" aria-hidden="true"></canvas>
                                 <div class="overview-map-message" id="overviewMapMessage" role="status">正在加载沙盘地图…</div>
                             </div>
                             <div class="overview-map-tools">
                                 <div class="overview-map-legend">
-                                    <span><i class="map-key-road" aria-hidden="true"></i>行驶方向</span>
-                                    <span><i class="map-key-signal" aria-hidden="true"></i>红绿灯节点</span>
                                     <span id="overviewPoseCount" role="status">定位 0/4</span>
                                 </div>
                                 <div class="overview-map-actions">
-                                    <label><input type="checkbox" id="overviewMapLabels">节点编号</label>
                                     <button type="button" id="overviewMapExtent" aria-pressed="false">显示全图</button>
                                 </div>
                             </div>
@@ -313,14 +310,14 @@
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="./vendor/xterm/xterm.js?v=20261218-sandbox-meta"></script>
     <script src="./vendor/xterm/addon-fit.js?v=20261218-sandbox-meta"></script>
-    <script src="./backend-config.js?v=violation-panel-1"></script>
-    <script src="./backend-api.js?v=cruise-speed-confirm-1"></script>
+    <script src="./backend-config.js?v=arch-split-3-20261231"></script>
+    <script src="./backend-api.js?v=arch-split-2-20261231"></script>
     <script src="./dashboard-catalog.js"></script>
-    <script src="./dashboard-data.js"></script>
-    <script src="./overview-poses.js"></script>
-    <script src="./overview-map.js?v=violation-panel-1"></script>
-    <script src="./app.js?v=cruise-speed-confirm-1"></script>
-    <script src="./overview-violations.js?v=violation-panel-4"></script>
+    <script src="./dashboard-data.js?v=arch-split-20261231"></script>
+    <script src="./overview-poses.js?v=car-top-20261229"></script>
+    <script src="./overview-map.js?v=car-arrows-only-20261229"></script>
+    <script src="./app.js?v=arch-split-20261231"></script>
+    <script src="./overview-violations.js?v=arch-split-2-20261231"></script>
     <script src="./rover-brand-models.js?v=brand-detail-5" defer></script>
     <script src="./rover-brand.js?v=brand-detail-5" defer></script>
     <script src="./pages/basic-control.js?v=static-client-1"></script>
