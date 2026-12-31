@@ -1,0 +1,18 @@
+{
+  "kind":"extension","format":1,"frame":"map",
+  "network_id":"dc2be242c306c3f4",
+  "network_sha256":"dc2be242c306c3f40f78c33ba4e38ff97cb64149a00bce7af9fb8bc49c2643f1",
+  "map_version":"sandbox_track_20261102 (9610ae51 / dc2be242)",
+  "name":"模拟 · 双车位出库","simulated":true,
+  "nodes":[
+    {"id":"U1","name":"车位 A","xy":[1.1,3.22],"yaw":-1.57079633,"type":"parking"},
+    {"id":"U2","name":"车位 B","xy":[1.74,3.22],"yaw":-1.57079633,"type":"parking"},
+    {"id":"U3","name":"出口道闸","xy":[1.42,1.94],"yaw":-1.57079633,"type":"gate"}
+  ],
+  "edges":[
+    {"u":"U1","v":"U3","width":0.38,"parts":[{"ctrl":[1.1,2.9],"via":[1.26,2.58]},{"ctrl":[1.42,2.26]}]},
+    {"u":"U2","v":"U3","width":0.38,"parts":[{"ctrl":[1.74,2.9],"via":[1.58,2.58]},{"ctrl":[1.42,2.26]}]},
+    {"u":"U3","v":246,"width":0.4,"parts":[{"ctrl":[1.42,1.343]}]}
+  ],
+  "start":"U1","end":1,"toward":123
+}

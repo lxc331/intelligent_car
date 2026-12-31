@@ -1,0 +1,2 @@
+*.pgm binary
+*.sh text eol=lf

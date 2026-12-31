@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "network_id": "dc2be242c306c3f4",
+  "default_observe_m": 0.45,
+  "default_stop_m": 0.27,
+  "checkpoints": [
+    {
+      "key": "271:250",
+      "source": 271,
+      "waypoint": 250,
+      "label": "南侧路口 250",
+      "axis": "h",
+      "stop_m": -0.23,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "left"
+      ],
+      "stop_xy": [
+        -0.7212,
+        -1.6688
+      ],
+      "stop_yaw": -0.76997
+    },
+    {
+      "key": "278:296",
+      "source": 278,
+      "waypoint": 296,
+      "label": "中心路口 296",
+      "axis": "v",
+      "stop_m": -0.06,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "left",
+        "right"
+      ]
+    },
+    {
+      "key": "175:281",
+      "source": 175,
+      "waypoint": 281,
+      "label": "东侧路口 281",
+      "axis": "v",
+      "stop_m": -0.15,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "left",
+        "right"
+      ],
+      "stop_xy": [
+        2.5667,
+        0.7268
+      ],
+      "stop_yaw": 0.77636
+    },
+    {
+      "key": "297:170",
+      "source": 297,
+      "waypoint": 170,
+      "label": "南中路口 170",
+      "axis": "h",
+      "stop_m": 0.27,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "global"
+      ],
+      "stop_xy": [
+        1.7511,
+        -1.3076
+      ],
+      "stop_yaw": 2.37562
+    },
+    {
+      "key": "299:224",
+      "source": 299,
+      "waypoint": 224,
+      "label": "西南路口 224",
+      "axis": "h",
+      "stop_m": 0.27,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "global"
+      ],
+      "stop_xy": [
+        -1.2685,
+        -1.4695
+      ],
+      "stop_yaw": -0.79746
+    },
+    {
+      "key": "119:249",
+      "source": 119,
+      "waypoint": 249,
+      "label": "中南路口 249",
+      "axis": "v",
+      "stop_m": 0.27,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "global"
+      ],
+      "stop_xy": [
+        0.1461,
+        -1.3661
+      ],
+      "stop_yaw": -2.33845
+    },
+    {
+      "key": "227:276",
+      "source": 227,
+      "waypoint": 276,
+      "label": "东中路口 276",
+      "axis": "v",
+      "stop_m": 0.27,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "global"
+      ],
+      "stop_xy": [
+        1.6401,
+        0.1012
+      ],
+      "stop_yaw": -2.35893
+    },
+    {
+      "key": "283:282",
+      "source": 283,
+      "waypoint": 282,
+      "label": "西北路口 282",
+      "axis": "h",
+      "stop_m": 0.27,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "global"
+      ],
+      "stop_xy": [
+        0.2497,
+        -0.1607
+      ],
+      "stop_yaw": -0.84067
+    },
+    {
+      "key": "85:300",
+      "source": 85,
+      "waypoint": 300,
+      "label": "东北路口 300",
+      "axis": "h",
+      "stop_m": 0.27,
+      "observe_m": 0.45,
+      "enabled": true,
+      "calibrated": false,
+      "loops": [
+        "global"
+      ],
+      "stop_xy": [
+        3.7351,
+        0.6633
+      ],
+      "stop_yaw": 2.38711
+    }
+  ]
+}

@@ -1,0 +1,90 @@
+{
+  "repo": "lxc331/intelligent_car",
+  "ref": "9610ae51d8efadb96b15f26683a7201088f3299b",
+  "source_directory": "app/savedMap/sandbox_track_20261102",
+  "branch": "main",
+  "retrieved_utc": "2026-11-29 03:11:27 UTC",
+  "files": [
+    {
+      "name": "keepout.pgm",
+      "path": "app/savedMap/sandbox_track_20261102/keepout.pgm",
+      "type": "file",
+      "size": 71835,
+      "git_blob_sha1": "6f9c494bec1c2bd6334ab0f0f0a3afbcac83cad0",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/keepout.pgm",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/keepout.pgm",
+      "sha256": "cb395d6fe661a143801de3372982e4cd37f6bf5c846217fffb9768646308964b"
+    },
+    {
+      "name": "keepout.yaml",
+      "path": "app/savedMap/sandbox_track_20261102/keepout.yaml",
+      "type": "file",
+      "size": 125,
+      "git_blob_sha1": "e4f620f2f11e3f82ae657a2ee24e19c73547d774",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/keepout.yaml",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/keepout.yaml",
+      "sha256": "d438083cb53666c904e2df206f266d4837d11f2b26aa3c1c1d07d8cd798ba684"
+    },
+    {
+      "name": "map.pgm",
+      "path": "app/savedMap/sandbox_track_20261102/map.pgm",
+      "type": "file",
+      "size": 71835,
+      "git_blob_sha1": "9b1020988dd97a7311847dd32f142328279799e8",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/map.pgm",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/map.pgm",
+      "sha256": "c953891b31ff7d23898bc5986bf8b294119ee8fca2e732915fba08d22316f3ef"
+    },
+    {
+      "name": "map.yaml",
+      "path": "app/savedMap/sandbox_track_20261102/map.yaml",
+      "type": "file",
+      "size": 121,
+      "git_blob_sha1": "a113411e9f454eadb1ae1bc02561117ef88bb819",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/map.yaml",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/map.yaml",
+      "sha256": "f381b83bcae549f3415651f2c11233894397dcef4d58b3debf7653c62a7319e0"
+    },
+    {
+      "name": "road_network.yaml",
+      "path": "app/savedMap/sandbox_track_20261102/road_network.yaml",
+      "type": "file",
+      "size": 4775,
+      "git_blob_sha1": "26a5345d5685f7df3d45c390bab150a9388f0af7",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/road_network.yaml",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/road_network.yaml",
+      "sha256": "e5439b1b27621a0ec1f2bc1d697da4c48ff1f804effa9c39298ae89316d5adaf"
+    },
+    {
+      "name": "roads.pgm",
+      "path": "app/savedMap/sandbox_track_20261102/roads.pgm",
+      "type": "file",
+      "size": 71835,
+      "git_blob_sha1": "6f9c494bec1c2bd6334ab0f0f0a3afbcac83cad0",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/roads.pgm",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/roads.pgm",
+      "sha256": "cb395d6fe661a143801de3372982e4cd37f6bf5c846217fffb9768646308964b"
+    },
+    {
+      "name": "roads.yaml",
+      "path": "app/savedMap/sandbox_track_20261102/roads.yaml",
+      "type": "file",
+      "size": 123,
+      "git_blob_sha1": "c8f177197f38336357fc6aaef15f2bcd978ed658",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/roads.yaml",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/roads.yaml",
+      "sha256": "f66a2a6ce9fa715bd823634430d74f91c5a8b6304a2c4b083590730282d8fbdf"
+    },
+    {
+      "name": "sandbox.json",
+      "path": "app/savedMap/sandbox_track_20261102/sandbox.json",
+      "type": "file",
+      "size": 3865,
+      "git_blob_sha1": "f0e7e010c5f57a0e235d76ca24fb66f38e68e9ff",
+      "download_url": "https://raw.githubusercontent.com/lxc331/intelligent_car/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/sandbox.json",
+      "source_url": "https://github.com/lxc331/intelligent_car/blob/9610ae51d8efadb96b15f26683a7201088f3299b/app/savedMap/sandbox_track_20261102/sandbox.json",
+      "sha256": "96a612e5b898adf288ea8ad34f664206829249012f618140543d724b093c97c6"
+    }
+  ],
+  "transfer": "GitHub fetch_file encoding=base64; direct raw HTTPS failed SSL EOF; no TLS checks disabled"
+}

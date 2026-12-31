@@ -1,0 +1,84 @@
+{
+  "network_id": "dc2be242c306c3f4",
+  "revision": 11,
+  "sections": [
+    {
+      "via": [1, 123, 271, 250],
+      "anchor": 123, "normal": "outgoing", "preview": true,
+      "center_m": 0.20, "half_span_m": 0.34, "left_m": 0.026,
+      "vehicle_left_m": {"wheeltec-02": 0.026}
+    },
+    {
+      "via": [1, 123, 271, 250],
+      "anchor": 271, "normal": "local",
+      "center_m": 0.08, "half_span_m": 0.38, "left_m": 0.010,
+      "vehicle_left_m": {"wheeltec-02": 0.018}
+    },
+    {
+      "via": [123, 271, 250, 257],
+      "anchor": 250, "normal": "local",
+      "center_m": 0.02, "half_span_m": 0.28, "left_m": 0.008,
+      "vehicle_left_m": {"wheeltec-02": 0.012}
+    },
+    {
+      "via": [250, 257, 278, 296],
+      "anchor": 257, "normal": "local",
+      "center_m": 0.18, "half_span_m": 0.42, "left_m": -0.020,
+      "vehicle_left_m": {"wheeltec-02": -0.010}
+    },
+    {
+      "via": [250, 257, 278, 296],
+      "anchor": 278, "normal": "bisector",
+      "center_m": -0.10, "half_span_m": 0.56, "left_m": -0.032,
+      "vehicle_left_m": {"wheeltec-02": -0.018}
+    },
+    {
+      "via": [257, 278, 296, 295],
+      "anchor": 296, "normal": "local",
+      "center_m": 0.02, "half_span_m": 0.62, "left_m": -0.038,
+      "vehicle_left_m": {"wheeltec-02": -0.024}
+    },
+    {
+      "via": [257, 278, 296, 175],
+      "anchor": 296, "normal": "local",
+      "center_m": 0.02, "half_span_m": 0.62, "left_m": -0.038,
+      "vehicle_left_m": {"wheeltec-02": -0.024}
+    },
+    {
+      "via": [281, 230, 234, 238],
+      "anchor": 230, "normal": "outgoing",
+      "center_m": 0.14, "half_span_m": 0.38, "left_m": 0.022,
+      "vehicle_left_m": {"wheeltec-02": 0.038}
+    },
+    {
+      "via": [281, 230, 234, 238],
+      "anchor": 234, "normal": "local",
+      "center_m": -0.04, "half_span_m": 0.38, "left_m": 0.020,
+      "vehicle_left_m": {"wheeltec-02": 0.036}
+    },
+    {
+      "via": [234, 238, 247, 246],
+      "anchor": 238, "normal": "local",
+      "center_m": 0.16, "half_span_m": 0.36, "left_m": 0.014,
+      "vehicle_left_m": {"wheeltec-02": 0.024}
+    },
+    {
+      "via": [234, 238, 247, 246],
+      "anchor": 247, "normal": "local",
+      "center_m": -0.06, "half_span_m": 0.34, "left_m": 0.012,
+      "vehicle_left_m": {"wheeltec-02": 0.020}
+    },
+    {
+      "via": [213, 293, 94, 1],
+      "anchor": 293, "normal": "local",
+      "center_m": -0.04, "half_span_m": 0.34, "left_m": -0.024,
+      "vehicle_left_m": {"wheeltec-02": -0.014}
+    },
+    {
+      "via": [213, 293, 94, 1],
+      "anchor": 94, "normal": "local",
+      "center_m": 0.04, "half_span_m": 0.34, "left_m": 0.018,
+      "vehicle_left_m": {"wheeltec-02": 0.010}
+    }
+  ]
+}

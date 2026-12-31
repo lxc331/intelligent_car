@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>路网实验室 · WHEELTEC</title><link rel="stylesheet" href="/style.css"><link rel="icon" href="data:,"></head>
+<body>
+<link rel="stylesheet" href="/parking.css"><link rel="stylesheet" href="/records.css">
+<header>
+  <svg width="33" height="33" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#5ce0ce"/><path d="M9 26V15Q9 9 15 9H27M9 26Q9 20 16 20H20Q27 20 27 14V9" stroke="#103142" stroke-width="2.5" fill="none"/><g stroke="#103142" fill="#5ce0ce" stroke-width="2.5"><circle cx="9" cy="26" r="3"/><circle cx="27" cy="9" r="3"/></g></svg>
+  <div class="brand">路网实验室<small>WHEELTEC</small></div>
+  <span class="offline">仅离线 · 不接车</span>
+  <button id="parkingToggle">停车场与出库</button>
+  <nav><button id="new">＋ 新建</button><button id="example">双车位示例</button><button id="library">版本库</button><button id="import">导入 JSON</button><button id="export">导出 JSON ↗</button></nav>
+</header>
+<main>
+<section id="stage">
+  <canvas id="map" aria-label="沙盘地图，可拖动节点或平移，滚轮缩放"></canvas>
+  <div class="tools float">
+    <button data-mode="select" class="on" title="选择或拖动、平移地图">选择</button>
+    <button data-mode="node">＋ 节点</button><button data-mode="link">↗ 连路</button>
+    <button data-mode="anchor" title="在公共有向边上添加虚拟连接点">虚拟点</button>
+    <i></i><button id="undo" title="撤销 Ctrl Z">↶</button><button id="redo" title="恢复 Ctrl Shift Z">↷</button>
+  </div>
+  <button class="float" id="layers">图层 ▾</button>
+  <div class="float" id="layerbox" hidden>
+    <label><input type="checkbox" id="basemap" checked>沙盘底图</label>
+    <label><input type="checkbox" id="mask">公共禁行掩膜</label>
+    <label><input type="checkbox" id="public" checked>公共路网</label>
+    <label><input type="checkbox" id="extension" checked>用户扩展</label>
+    <label><input type="checkbox" id="widths" checked>扩展标宽</label>
+    <label><input type="checkbox" id="raw" checked>原始轨迹</label>
+    <label><input type="checkbox" id="planned" checked>路线参考</label>
+    <label><input type="checkbox" id="predict" checked>控制预测</label>
+    <label><input type="checkbox" id="body" checked>车身扫掠</label>
+    <label><input type="checkbox" id="tyres" checked>轮胎扫掠</label>
+  </div>
+  <div id="tag" class="float"></div>
+  <div id="hint" class="float"></div>
+  <div class="zoom float"><button id="plus" title="放大">＋</button><button id="minus" title="缩小">−</button><button id="focus">局部</button><button id="all">全图</button></div>
+  <div id="ruler"><span id="scale"></span><span id="coords">map · 米</span></div>
+  <div id="legend" class="float"><span>公共</span><span>扩展</span><span>路线</span><span>预测</span><span>原始</span><span>对照</span></div>
+  <div id="playback" class="float">
+    <button id="play" title="播放或暂停预测" aria-label="播放或暂停预测">▶</button>
+    <strong>控制预测</strong><input type="range" id="progress" aria-label="预测进度" value="0" min="0" max="1000"><output id="percent">0%</output>
+  </div>
+</section>
+<aside id="parking" hidden>
+  <div class="tabs"><button data-pane="exitPlan" class="on">前进出库</button><button data-pane="cal">现场标定</button><button data-pane="records">多次示教</button></div>
+  <div id="parkScroll">
+    <section id="exitPlan">
+      <div class="row"><label>停车位<select id="bay"><option value="1">1 号位</option><option value="2">2 号位</option></select></label>
+      <label>预测车辆<select id="parkCar"><option value="wheeltec-01">车贴 1 · 3 号</option><option value="wheeltec-02">车贴 2 · 4 号</option></select></label></div>
+      <div class="row"><label>后轴半径假设 cm<select id="radius"><option>30</option><option selected>40</option><option>45</option><option>50</option></select></label>
+      <label>公共有向边<select id="merge"></select></label></div>
+      <div class="row"><label>汇入 t % · 空为自动<input id="station" type="number" min="1" max="99" placeholder="自动"></label>
+      <label>巡航起点与方向<select id="target"></select></label></div>
+      <div class="row"><label><input type="checkbox" id="occupied" checked>邻位有车</label><label><input type="checkbox" id="vary">起点前后 ±3 cm</label></div>
+      <h3>出库候选 <small id="status"></small></h3>
+      <div id="alts"></div><p id="notes"></p>
+      <div id="selectedExit" hidden>
+        <p id="sections"></p><p id="diagnosis"></p>
+        <div class="row"><button id="editExit">微调路线 ↗</button><select id="refLoop" aria-label="后续巡航"><option value="">无巡航对照</option><option value="A">A · 公共小圈</option><option value="B">B · 几何优化</option><option value="C">C · 跟踪优化</option></select></div>
+      </div>
+    </section>
+    <section id="cal" hidden>
+      <h3>现场标定 <small>厘米 / 度</small></h3>
+      <div class="row"><button id="parkSave" class="primary">保存副本</button><button id="parkExport">导出 ↓</button><button id="parkImport">导入 ↑</button><input type="file" id="parkFile" accept=".json" hidden></div>
+      <select id="parkVersions" aria-label="停车场副本"></select>
+      <p id="missing"></p>
+      <p>两车位中心连线中点为原点。朝前闸为前，向左为正。闸位置取柱中心线，净宽量内侧。车位偏移以定位点相对各位中心计，偏航逆时针为正。</p>
+      <div id="fields"></div>
+      <div class="row"><input id="objName" placeholder="障碍物或边界名" maxlength="20"><button id="objAdd">＋ 矩形</button><button id="objPop">移除末项</button></div>
+      <p>矩形中心相对场地原点定位。沿道路边界可分段设置长条矩形。前方外沿按闸中心左右各 130 cm 截断。模型假设闸杆完全抬起。</p>
+    </section>
+    <section id="records" hidden></section>
+    <section id="safety" hidden></section>
+  </div>
+  <footer><span id="parkMeta"></span><b>仅离线 · 禁止装载</b></footer>
+</aside>
+<aside id="editor">
+  <div class="heading"><input id="name" aria-label="扩展路网名称" maxlength="48"><button id="save">保存副本</button></div>
+  <div class="tabs"><button data-tab="plan" class="on">路线规划</button><button data-tab="edit">路网编辑</button><button data-tab="teach">示教生成</button></div>
+  <div id="scroll">
+    <section id="plan">
+      <h3>规划起终点</h3>
+      <div class="waypoints">
+        <label>出发节点<select id="start"></select></label>
+        <label>目标节点<select id="end"></select></label>
+      </div>
+      <label>抵达后朝向<select id="toward"></select></label>
+      <button id="route" class="primary wide">自动补路与预测</button>
+      <details id="joining"><summary>寻找公共汇入点</summary>
+        <p>选择尚未接路的出口，按出发朝向、转弯半径和到目标的通路筛选。需手动确认加入。</p>
+        <div class="row"><select id="exit" aria-label="扩展出口"></select><button id="suggest">查找接入</button></div>
+        <div id="choices"></div>
+      </details>
+    </section>
+    <section id="edit" hidden>
+      <h3>扩展路网 <small id="counts"></small></h3>
+      <div class="row"><select id="objects" aria-label="选择编辑对象"></select><button id="locate">定位</button></div>
+      <p id="guide"></p>
+      <div id="nodeForm" hidden>
+        <div class="row"><label>节点名称<input id="nodeName" maxlength="48"></label><label>用途<select id="type"><option value="normal">普通节点</option><option value="parking">停车位</option><option value="merge">汇入点</option><option value="gate">道闸</option><option value="anchor" disabled>虚拟点</option></select></label></div>
+        <label>朝向 ° · 正东为 0，逆时针为正<input id="yaw" type="number" step="1"></label>
+      </div>
+      <div id="edgeForm" hidden>
+        <div class="row"><label>道路宽度 cm<input id="width" type="number" min="10" max="300" step="1"></label><label>编辑点<select id="part"></select></label></div>
+        <div class="row"><button id="curve">转为曲线</button><button id="insert">＋ 经过点</button><button id="removeVia">删经过点</button></div>
+      </div>
+      <div class="row" id="pos" hidden><label>X · cm<input type="number" id="x" step="1"></label><label>Y · cm<input type="number" id="y" step="1"></label></div>
+      <div class="row" id="actions" hidden><button id="previewEdge">预测此路</button><button id="from">设为起点</button><button id="to">设为终点</button><button id="delete" class="danger">删除</button></div>
+      <p>点击地图建点，拖动调整位置。连路时依次点起点、终点。虚拟点沿原有方向接入，不改公共道路。Esc 退出工具。</p>
+    </section>
+    <section id="teach" hidden>
+      <h3>原始驾驶轨迹</h3>
+      <div class="row"><select id="runs" aria-label="选择示教记录"></select><button id="openRun">导入示教</button></div>
+      <div class="row"><button id="viewRun">定位原轨迹</button><button id="downloadRun">导出原记录</button></div>
+      <p id="runInfo"></p>
+      <button id="fit" class="primary wide">生成候选路线</button>
+      <div id="fitted" hidden>
+        <label>连续前进片段<select id="passes"></select></label>
+        <p id="fitNotes"></p>
+        <button id="accept" class="wide">添加到扩展层并编辑</button>
+      </div>
+      <p>从手动驾驶录制，结束后导出示教 JSON。此处只读原件；候选先预览，再加入扩展层。倒车不生成前进路线。</p>
+    </section>
+    <section id="result">
+      <h3 id="resultTitle">预测结果</h3>
+      <div id="stats"></div>
+      <div id="sequence"></div>
+      <small id="geometry"></small>
+      <div id="warnings" hidden></div>
+    </section>
+    <section>
+      <h3>车辆与对照</h3>
+      <div class="row">
+        <label>预览模型<select id="vehicle"><option value="wheeltec-01">车贴 1 · 3 号</option><option value="wheeltec-02">车贴 2 · 4 号</option></select></label>
+        <label>叠加参考线<select id="compare"></select></label>
+      </div>
+      <p id="comparison"></p>
+      <p>Pure Pursuit · 20 Hz · 常规直道 0.10、急弯 0.08 m/s · 最小半径 30 cm。不读取在线调速，不模拟实灯、障碍跟车、道闸动作或停车滑行。</p>
+    </section>
+  </div>
+  <footer><span id="meta"></span><b>禁止实车装载</b></footer>
+</aside>
+</main>
+<dialog id="versions"><div class="row"><h3>本机版本库</h3><button id="close">关闭</button></div><p>每次保存新副本。加载替换当前视图，可撤销；建议另行导出 JSON。</p><div id="entries"></div></dialog>
+<input type="file" id="file" accept=".json,application/json" hidden>
+<div id="toast" role="status" hidden></div>
+<script type="module" src="/app.js"></script>
+</body></html>

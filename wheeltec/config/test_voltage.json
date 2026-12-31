@@ -1,0 +1,21 @@
+{
+  "wheeltec-02": {
+    "m1-02-stationary": {
+      "reminder_at_or_below_v": 11.1,
+      "charge_stop_at_or_below_v": 11.1,
+      "emergency_below_v": 10.5
+    },
+    "sandbox-trial": {
+      "reminder_at_or_below_v": 11.1,
+      "charge_stop_at_or_below_v": 10.5,
+      "emergency_below_v": 10.5
+    }
+  },
+  "wheeltec-01": {
+    "sandbox-trial": {
+      "reminder_at_or_below_v": 11.1,
+      "charge_stop_at_or_below_v": 10.5,
+      "emergency_below_v": 10.5
+    }
+  }
+}

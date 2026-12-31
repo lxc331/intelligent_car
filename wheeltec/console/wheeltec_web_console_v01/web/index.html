@@ -1,0 +1,996 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WHEELTEC 双车上位机</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- QGC-Style Single-Row Global Top Toolbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" title="WHEELTEC 双车上位机">
+          <span class="brand-mark">WT</span>
+          <span class="brand-name">WHEELTEC 双车上位机</span>
+        </div>
+        <nav class="main-nav" aria-label="主功能导航">
+          <button class="nav-tab active" data-page="monitor">运行监控</button>
+          <button class="nav-tab" data-page="plan">路线规划</button>
+          <button class="nav-tab" data-page="manual">手动驾驶</button>
+          <button class="nav-tab" data-page="diagnostics">设置与诊断</button>
+        </nav>
+      </div>
+
+      <!-- Unmistakable Vehicle, Connection & Data Source Truth Strip -->
+      <div class="topbar-center">
+        <label class="sr-only" for="global-vehicle-select">选择车辆</label>
+        <select id="global-vehicle-select" class="top-select" title="切换当前车辆，3 号车（车贴 1 号）与 4 号车（车贴 2 号）会话独立"></select>
+
+        <div id="real-conn-badge" class="status-badge badge-offline" title="车端控制服务连接状态">
+          <span class="status-dot"></span>
+          <span id="real-conn-text">未连接</span>
+        </div>
+
+        <div id="source-state-badge" class="status-badge badge-slate" title="严格区分离线、SSH 已连接、实车数据在线、历史回放、模拟数据与数据中断">
+          <span id="source-state-text">离线</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-top-connect" class="btn btn-sm btn-primary" title="核验 SSH，随后可启动已授权的只读采集">连接 SSH</button>
+        <button id="btn-top-disconnect" class="btn btn-sm btn-danger hidden" title="立即断开连接并清空全部遥测读数">断开</button>
+        <div class="popover-anchor">
+          <button id="btn-source-menu" class="btn btn-sm btn-subtle" aria-expanded="false">回放/模拟 ▾</button>
+          <div id="source-popover" class="popover hidden" role="menu">
+            <div class="popover-head">
+              <span>离线回放与模拟源</span>
+              <span id="pop-car-label" class="muted">—</span>
+            </div>
+            <div id="pop-source-list" class="popover-list"></div>
+          </div>
+        </div>
+        <button id="fleet-stop" class="btn btn-danger">STOP 双车急停</button>
+        <span id="plan-only-badge" class="status-badge badge-ssh hidden">离线规划 · 不接车</span>
+        <output id="stop-feedback" role="alert" hidden></output>
+      </div>
+    </header>
+
+    <!-- Main Content Viewport -->
+    <main class="main-viewport">
+      <!-- Shared Spatial Stage for Page 1 (运行监控) & Page 2 (路线规划) -->
+      <section id="view-spatial" class="view-spatial">
+        <div class="map-stage">
+          <canvas id="map-canvas"></canvas>
+
+          <!-- Top-Left Concise Ground-Truth Overlay -->
+          <div id="map-mode-overlay" class="map-overlay-tl">
+            <div id="map-mode-pill" class="mode-pill mode-offline">
+              <span id="map-mode-text">离线 · 未连接</span>
+              <button id="btn-mode-connect" class="btn btn-xs btn-primary">连接 SSH</button>
+              <button id="btn-mode-action" class="btn btn-xs btn-subtle">历史/模拟</button>
+            </div>
+          </div>
+
+          <!-- Top-Right Floating Map Layer Popover -->
+          <div class="map-overlay-tr">
+            <button id="pose-toggle" class="btn btn-sm btn-map" aria-controls="pose-panel" aria-expanded="false">重置定位</button>
+            <button id="traj-toggle" class="btn btn-sm btn-map" aria-pressed="false" aria-controls="traj-panel traj-dock" title="离线车辆预览">
+              <svg aria-hidden="true"><use href="/route-icons.svg#car-front"></use></svg>车辆预览
+            </button>
+            <div class="popover-anchor">
+              <button id="btn-layer-menu" class="btn btn-sm btn-map" aria-expanded="false">图层</button>
+              <div id="layer-popover" class="popover popover-compact hidden">
+                <div class="popover-head"><span>地图图层</span><span class="muted">map</span></div>
+                <label class="layer-item"><input type="checkbox" id="layer-map" checked /> SLAM 占用栅格底图</label>
+                <label class="layer-item"><input type="checkbox" id="layer-roads" checked /> 道路掩膜 (roads)</label>
+                <label class="layer-item"><input type="checkbox" id="layer-keepout" /> 禁行区掩膜 (keepout)</label>
+                <label class="layer-item"><input type="checkbox" id="layer-graph" checked /> 有向路网与行驶方向</label>
+                <label class="layer-item"><input type="checkbox" id="layer-labels" /> 显示节点编号</label>
+                <label class="layer-item"><input type="checkbox" id="layer-trace" checked /> 监控页定位轨迹</label>
+              </div>
+            </div>
+            <button id="btn-reset-map" class="btn btn-sm btn-map" title="重置地图缩放与居中">恢复全图</button>
+          </div>
+          <section id="pose-panel" class="popover hidden" aria-label="重置定位">
+            <div class="popover-head"><strong id="pose-title">重置定位</strong>
+              <button id="pose-close" class="btn btn-xs btn-subtle">关闭</button>
+            </div>
+            <div id="pose-live" class="mono"></div>
+            <div class="inline-row">
+              <button id="pose-start" class="btn btn-sm btn-subtle">回到起点定位</button>
+              <button id="pose-pick" class="btn btn-sm btn-subtle">地图指定</button>
+              <button id="pose-refresh" class="btn btn-sm btn-subtle">刷新</button>
+            </div>
+            <div id="pose-info" role="status"></div>
+            <button id="pose-apply" class="btn btn-sm btn-primary hidden">确认重置 · 保持急停</button>
+          </section>
+
+          <!-- Bottom-Left QGC Compact Telemetry & Traffic Signal Stack (Monitor Mode) -->
+          <div id="monitor-hud" class="map-overlay-bl">
+            <div class="hud-card hud-track" hidden>
+              <div class="hud-sig-row"><strong id="hud-route"></strong><span id="hud-index" class="mono"></span></div>
+              <div id="hud-lateral"></div>
+              <div class="hud-track-key"><span>装载路线</span><span>AMCL 轨迹</span>
+                <button id="btn-peak" class="btn btn-xs btn-map" hidden>查看峰值位置</button>
+              </div>
+            </div>
+            <div class="hud-card hud-signal-mini">
+              <div class="hud-sig-row">
+                <span class="hud-sig-title">沙盘红绿灯 <span class="muted">(UDP 8765 / 模拟 · 只读)</span></span>
+                <span id="hud-sig-gate" class="chip chip-rose">默认禁行</span>
+              </div>
+              <div class="hud-sig-lamps mono">
+                <span>H向: <b id="hud-sig-h">—</b></span>
+                <span>V向: <b id="hud-sig-v">—</b></span>
+                <span><span id="hud-sig-time-label">倒计时</span> <b id="hud-sig-cd">—</b></span>
+              </div>
+              <div id="hud-sig-reason" class="hud-sig-note">未收到广播报文 · 默认禁行</div>
+            </div>
+
+            <div class="hud-card">
+              <div class="hud-row hud-row-top">
+                <div class="hud-metric">
+                  <div class="hud-label-row">
+                    <span id="hud-volt-label" class="hud-label">3S 电池电压</span>
+                    <span id="hud-volt-health" class="chip chip-slate chip-xs">已清值</span>
+                  </div>
+                  <strong id="hud-volt-val" class="hud-value mono">—</strong>
+                  <span id="hud-volt-hint" class="hud-micro muted">≤10.5 V 停车充电 · &lt;10.5 V 急停</span>
+                </div>
+                <div class="hud-divider"></div>
+                <div class="hud-metric">
+                  <span class="hud-label">地图定位 (`map`)</span>
+                  <strong id="hud-loc-val" class="hud-subval">未对齐</strong>
+                  <span id="hud-diag-mini" class="hud-micro muted">链路离线 · 读数已清零</span>
+                </div>
+              </div>
+              <div class="hud-odom mono">
+                <div class="hud-odom-head">
+                  <span id="hud-odom-label">原始里程计 <code>/odom</code> <em class="prov-pill prov-raw">底盘轮速 · 非融合</em></span>
+                  <span id="hud-odom-status" class="muted">离线</span>
+                </div>
+                <div class="hud-odom-grid">
+                  <div><span>X</span><b id="hud-x">—</b></div>
+                  <div><span>Y</span><b id="hud-y">—</b></div>
+                  <div><span>Z</span><b id="hud-z">—</b></div>
+                  <div><span>Yaw</span><b id="hud-yaw">—</b></div>
+                  <div><span>Vx</span><b id="hud-vx">—</b></div>
+                  <div><span>Wz</span><b id="hud-wz">—</b></div>
+                </div>
+                <div class="hud-fused-row">
+                  <span>融合 <code>/odom_combined</code> <em class="prov-pill prov-ekf">EKF</em></span>
+                  <span id="hud-fused-status" class="muted">未启用 · 非当前源</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bottom-Center Archive Scrubber (Visible ONLY when replaying history/simulation) -->
+          <div id="floating-replay" class="map-overlay-bc hidden">
+            <div class="replay-pill">
+              <span id="replay-tag" class="replay-tag">历史回放</span>
+              <button id="btn-prev" class="btn btn-xs btn-subtle" title="上一帧">◀</button>
+              <button id="btn-play" class="btn btn-xs btn-subtle">播放</button>
+              <button id="btn-next" class="btn btn-xs btn-subtle" title="下一帧">▶</button>
+              <input id="replay-slider" type="range" min="0" max="0" value="0" class="replay-slider" />
+              <span id="replay-count" class="mono muted">0/0</span>
+            </div>
+          </div>
+
+          <div class="route-legend" aria-label="路网图例">
+            <span class="key-road">有向道路</span><span class="key-path">预览路线</span>
+            <span class="key-stop">不可装载</span><span class="key-signal">信号点</span>
+          </div>
+          <div id="traj-dock" hidden>
+            <select id="traj-section" aria-label="预览路段" title="跳到路段起点"></select>
+            <button id="traj-prev" class="btn btn-map" title="上一采样点" aria-label="上一采样点"><svg aria-hidden="true"><use href="/route-icons.svg#chevron-left"></use></svg></button>
+            <input type="range" id="traj-progress" min="0" max="0" value="0" step="1" aria-label="沿路线预览车辆姿态" />
+            <button id="traj-next" class="btn btn-map" title="下一采样点" aria-label="下一采样点"><svg aria-hidden="true"><use href="/route-icons.svg#chevron-right"></use></svg></button>
+            <output id="traj-distance" class="mono" for="traj-progress"></output>
+            <button id="traj-locate" class="btn btn-map" title="放大并跟随预览车辆" aria-label="跟随预览车辆" aria-pressed="false"><svg aria-hidden="true"><use href="/route-icons.svg#locate-fixed"></use></svg></button>
+          </div>
+          <!-- Bottom-Right Zoom & World Coordinates -->
+          <div class="map-overlay-br">
+            <span id="map-cursor" class="coord-pill mono">x=— m, y=— m</span>
+            <div class="zoom-group">
+              <button id="btn-zoom-in" class="btn btn-xs btn-map" title="放大">+</button>
+              <button id="btn-zoom-out" class="btn btn-xs btn-map" title="缩小">−</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Drawer: Visible ONLY on Page 2 (路线规划) -->
+        <aside id="plan-sidebar" class="plan-sidebar hidden">
+          <div class="side-header">
+            <h2>路线规划</h2><span id="route-version" class="muted mono">读取路网…</span>
+          </div>
+          <div class="side-scroll">
+            <!-- 1. 选择、导入与保存路线 -->
+            <div class="route-group">
+              <div class="card-head"><strong>1. 选择与导入路线</strong><span class="muted" id="route-storage"></span></div>
+              <div class="route-toolbar">
+                <select id="route-preset" class="select-input" aria-label="预设路线"></select>
+                <button class="btn btn-subtle" id="route-new" title="新建空白路线" aria-label="新建路线"><svg aria-hidden="true"><use href="/route-icons.svg#file-plus-2"></use></svg></button>
+                <button class="btn btn-subtle" id="route-undo" title="撤销" aria-label="撤销"><svg aria-hidden="true"><use href="/route-icons.svg#undo-2"></use></svg></button>
+                <button class="btn btn-subtle" id="route-redo" title="恢复" aria-label="恢复"><svg aria-hidden="true"><use href="/route-icons.svg#redo-2"></use></svg></button>
+              </div>
+              <div class="route-saved-row">
+                <select id="route-saved" class="select-input" aria-label="已保存路线"></select>
+                <button class="btn btn-subtle" id="route-load">加载预览</button>
+                <button class="btn btn-sm btn-subtle" id="route-refresh" title="刷新车端已保存路线" hidden>刷新</button>
+              </div>
+              <input type="file" id="route-quick-file" hidden accept=".json,application/json">
+              <details class="route-extra">
+                <summary>文件管理 · 保存、导入与导出</summary>
+                <div>
+                  <div class="route-file-actions">
+                    <button class="btn btn-subtle" id="route-quick-import" title="只预览，不装载；可撤销切换">导入 JSON</button>
+                    <button class="btn btn-subtle" id="route-quick-export">导出草稿 JSON</button>
+                  </div>
+                  <select id="route-scope" aria-label="路线适用车辆">
+                    <option value="shared">WHEELTEC · 两车共用</option>
+                    <option value="wheeltec-01">车贴 1 号专用 · 展示 3 号</option>
+                    <option value="wheeltec-02">车贴 2 号专用 · 展示 4 号</option>
+                  </select>
+                  <div class="route-input route-save-row">
+                    <input id="route-name" maxlength="32" placeholder="输入路线名称" aria-label="路线名称" />
+                    <button id="route-save" class="btn btn-subtle route-icon" title="保存，同名更新" aria-label="保存"><svg aria-hidden="true"><use href="/route-icons.svg#save"></use></svg></button>
+                    <button id="route-copy" class="btn btn-subtle route-icon" title="另存新版本，保留原路线" aria-label="另存新版本"><svg aria-hidden="true"><use href="/route-icons.svg#copy-plus"></use></svg></button>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <!-- 2. 打点、微调与当前状态 -->
+            <div class="route-group">
+              <div class="card-head"><strong>2. 编辑与预览</strong><span class="mono" id="route-length">—</span></div>
+              <div class="route-modes" role="group" aria-label="编辑模式">
+                <button class="btn" data-route-mode="pick" title="依次选择有向路网节点" aria-pressed="true"><svg aria-hidden="true"><use href="/route-icons.svg#route"></use></svg>选节点</button>
+                <button class="btn" data-route-mode="via" title="点击预览路线附近，添加经过点" aria-pressed="false"><svg aria-hidden="true"><use href="/route-icons.svg#map-pin-plus"></use></svg>打点</button>
+                <button class="btn" data-route-mode="edit" title="拖动节点和曲线控制点，或精确输入坐标" aria-pressed="false"><svg aria-hidden="true"><use href="/route-icons.svg#spline"></use></svg>微调</button>
+              </div>
+              <div class="route-editor" id="route-editor" hidden>
+                <div class="route-input">
+                  <select id="route-section" aria-label="锁定编辑路段" title="仅改本段，端点固定"></select>
+                  <button class="btn btn-subtle route-icon" id="route-focus" title="放大当前路段或选中点" aria-label="局部放大"><svg aria-hidden="true"><use href="/route-icons.svg#scan-search"></use></svg></button>
+                </div>
+                <label id="route-snap-row" hidden><input type="checkbox" id="route-snap" /> 吸附曲线</label>
+                <select id="route-handle" aria-label="编辑点"></select>
+                <div class="traj-jumps">
+                  <button class="btn" id="route-reset-edge" title="还原锁定路段的曲线及两端位置，共享端点影响相邻路段">恢复当前路段</button>
+                  <button class="btn" id="route-reset-all" title="保留节点顺序，清除全部微调与经过点">恢复原始路线</button>
+                </div>
+                <div class="route-coords" id="route-coords" hidden>
+                  <label>X (m)<input type="number" id="route-x" step="0.01" aria-label="X 坐标（米）" /></label>
+                  <label>Y (m)<input type="number" id="route-y" step="0.01" aria-label="Y 坐标（米）" /></label>
+                  <button class="btn btn-subtle" id="route-revert" title="还原选中节点或当前路段" aria-label="还原选中点"><svg aria-hidden="true"><use href="/route-icons.svg#rotate-ccw-square"></use></svg></button>
+                </div>
+                <div class="route-point-key">
+                  <span class="point-node" title="路网连接点，移动会影响相邻路段">节点</span>
+                  <span class="point-via" title="当前路线必须经过的点">经过点</span>
+                  <span class="point-ctrl" title="控制曲线形状，路线不必经过这里">控制点</span>
+                </div>
+              </div>
+              <div class="route-opts">
+                <label><input type="checkbox" id="route-auto" checked /> 自动补路</label>
+                <label><input type="checkbox" id="route-labels" /> 节点编号</label>
+                <button class="btn btn-subtle" id="route-clear">清空</button>
+              </div>
+              <output class="muted" id="route-hint" aria-live="polite"></output>
+              <section id="route-nodes">
+                <div id="route-actions"></div>
+                <div id="route-context"></div>
+                <div id="route-notice" role="status"></div>
+              </section>
+              <details id="route-preview" class="route-extra">
+                <summary>节点明细与实车定位</summary>
+                <div id="route-list" class="mono"></div>
+                <details id="route-location" style="margin-top:6px">
+                  <summary>实车定位 · AMCL</summary>
+                  <button class="btn" id="route-locate" disabled>定位当前车辆</button>
+                  <div id="route-match">暂无新鲜定位</div>
+                </details>
+              </details>
+            </div>
+
+            <div class="route-group">
+              <div class="card-head"><strong>3. 路线检查</strong><span id="route-title"></span></div>
+              <div id="route-state"></div>
+              <div id="route-summary"></div>
+              <div id="route-warnings" role="status"></div>
+            </div>
+
+            <details class="route-group" id="tl-checkpoint-panel">
+              <summary><strong>4. 红绿灯信号点 / 停止线调整</strong></summary>
+              <div class="tl-cp-wrap">
+                <div class="muted" style="font-size:11px;line-height:1.45">可直接按住地图上的停止线圆点沿道路拖动（黄框=车头停稳轮廓），松手自动保存并同步车端。</div>
+                <div class="tl-cp-toggles">
+                  <label><input type="checkbox" id="tl-cp-show-map" checked /> 地图显示停止线</label>
+                  <label><input type="checkbox" id="tl-cp-route-only" checked /> 仅当前路线路口</label>
+                </div>
+                <div id="tl-cp-list" class="tl-cp-list"></div>
+                <div class="tl-cp-footer">
+                  <button type="button" class="btn btn-primary btn-sm" id="tl-cp-save">保存并同步车端</button>
+                  <button type="button" class="btn btn-subtle btn-sm" id="tl-cp-reset">恢复默认 27cm</button>
+                </div>
+                <output id="tl-cp-status" class="muted" role="status"></output>
+                <details class="route-extra" id="tl-cal-box">
+                  <summary>手柄 X 键打点一键标定</summary>
+                  <div class="tl-cal-wrap">
+                    <div class="tl-cal-row">
+                      <select id="tl-cal-file-select" class="select-input" aria-label="选择打点录制文件"></select>
+                      <button type="button" class="btn btn-xs btn-subtle" id="tl-cal-refresh">刷新</button>
+                    </div>
+                    <div class="tl-cal-row">
+                      <button type="button" class="btn btn-xs btn-subtle" id="tl-cal-upload-btn">上传 JSON</button>
+                      <input type="file" id="tl-cal-file" hidden accept=".json,application/json" />
+                      <button type="button" class="btn btn-xs btn-subtle" id="tl-cal-preview-btn">预览标定</button>
+                      <button type="button" class="btn btn-xs btn-primary" id="tl-cal-apply-btn" disabled>应用标定并保存</button>
+                    </div>
+                    <output id="tl-cal-preview" class="muted" role="status"></output>
+                  </div>
+                </details>
+              </div>
+            </details>
+
+            <details class="route-group" id="plan-advanced-panel">
+              <summary><strong>高级分析与标定</strong> <span class="muted">轮迹 · 示教 · 对比</span></summary>
+              <div class="plan-advanced-body">
+            <section class="route-group" id="traj-panel" hidden aria-label="离线车辆预览">
+              <div class="card-head">
+                <strong>车辆轮迹预览</strong><span class="muted" id="traj-car"></span>
+              </div>
+              <div class="route-modes" role="group" aria-label="预览模型">
+                <button id="traj-ideal" class="btn" aria-pressed="true" title="定位点沿路线，后轴无侧滑"><svg aria-hidden="true"><use href="/route-icons.svg#spline"></use></svg>理想几何</button>
+                <button id="traj-predict" class="btn" aria-pressed="false" title="原速 Pure Pursuit，20 Hz，无执行延迟、信号灯或障碍"><svg aria-hidden="true"><use href="/route-icons.svg#chart-no-axes-combined"></use></svg>控制预测</button>
+              </div>
+              <div id="traj-status" class="muted" role="status"></div>
+              <button class="btn" id="traj-stop" hidden>定位中止位置</button>
+              <label id="traj-bend-row"><input type="checkbox" id="traj-bend" disabled /><span id="traj-bend-label">弯道补偿 v5</span></label>
+              <div id="traj-data" hidden>
+                <label id="traj-before-row" hidden><input type="checkbox" id="traj-before" />叠加原线预测</label>
+                <output id="traj-baseline"></output>
+                <div class="traj-legend">
+                  <span style="color:#93bfd5">公共路网</span><span style="color:#d9dbe9">原始参考</span>
+                  <span style="color:#3ae5ac">当前草稿</span><span style="color:#55deff">草稿预测</span>
+                  <span style="color:#dfa3ff">原线预测</span><span style="color:#ff995c">历史实跑</span>
+                </div>
+                <div class="traj-options">
+                  <label><input type="checkbox" id="traj-sweep" checked />扫掠</label>
+                  <label><input type="checkbox" id="traj-tyres" checked />轮迹</label>
+                  <label title="车端跟踪采样，含闭合终点"><input type="checkbox" id="traj-samples" />采样点</label>
+                  <label title="原始节点及曲线"><input type="checkbox" id="traj-original" checked />原始参考线</label>
+                </div>
+                <div class="traj-key">
+                  <span class="front">前轮</span><span class="rear">后轮</span><span class="base">定位</span><span class="laser">雷达</span>
+                </div>
+                <label class="traj-row" title="仅供目视对照，真实路缘与标线待测">
+                  <svg aria-hidden="true"><use href="/route-icons.svg#move-horizontal"></use></svg>边界
+                  <select id="traj-road" aria-label="道路宽度参考">
+                    <option value="off">不叠加边界</option>
+                    <option value="width">公共路网标宽 · 示意</option>
+                    <option value="straight">仅直道约 25 cm · 示意</option>
+                  </select>
+                </label>
+                <div class="traj-jumps" id="traj-jumps">
+                  <button class="btn btn-subtle" id="traj-first" title="放大 123 → 271"><svg aria-hidden="true"><use href="/route-icons.svg#scan-search"></use></svg>首弯</button>
+                  <button class="btn btn-subtle" id="traj-second" title="放大 257 → 278 出口"><svg aria-hidden="true"><use href="/route-icons.svg#scan-search"></use></svg>过灯左转</button>
+                </div>
+                <div class="traj-metrics">
+                  <div id="traj-curve"></div>
+                  <div id="traj-axle"></div>
+                  <div id="traj-angles"></div>
+                  <div id="traj-forecast"></div>
+                </div>
+                <output id="traj-risk"></output>
+                <button class="btn btn-subtle" id="traj-critical" title="定位下一处急弯或接缝" hidden></button>
+                <details class="route-extra"><summary>历史轨迹对比</summary>
+                <label class="traj-row" title="同一小圈按原始路段进度对齐">
+                  <svg aria-hidden="true"><use href="/route-icons.svg#history"></use></svg>实跑
+                  <select id="traj-history" aria-label="实车定位轨迹"><option value="">不叠加实跑</option></select>
+                </label>
+                <output id="traj-record"></output>
+                </details>
+                <details class="traj-model">
+                  <summary>高级参数 · 双车几何参考</summary>
+                  <div class="route-coords">
+                    <label>前轮外宽 mm<input id="traj-front" type="number" step="0.01" /></label>
+                    <label>后轮外宽 mm<input id="traj-rear" type="number" step="0.01" /></label>
+                    <button id="traj-reset" class="btn btn-subtle" title="恢复原厂轮胎外宽" aria-label="恢复原厂轮胎外宽"><svg aria-hidden="true"><use href="/route-icons.svg#rotate-ccw-square"></use></svg></button>
+                  </div>
+                  <div id="traj-geometry"></div>
+                </details>
+              </div>
+            </section>
+
+            <details class="route-group" id="teach-panel">
+              <summary>人工示教与拟合 <span id="teach-count"></span></summary>
+              <div class="teach-tools">
+                <select id="teach-list" aria-label="示教记录"></select>
+                <div class="teach-row">
+                  <label><input type="checkbox" id="teach-visible" disabled> 叠加示教</label>
+                  <button class="btn" id="teach-focus" title="定位示教轨迹" aria-label="定位示教轨迹" disabled><svg><use href="/route-icons.svg#scan-search"></use></svg></button>
+                  <button class="btn" id="teach-import">导入</button>
+                  <input type="file" hidden accept=".json" id="teach-file">
+                  <button class="btn" id="teach-export" disabled>导出</button>
+                </div>
+                <output id="teach-info"></output>
+                <div id="teach-key" hidden>
+                  <span style="color:#ff68b7">示教</span>
+                  <span style="color:#f7dc63">候选</span>
+                  <span style="color:#91d9ff">候选预测</span>
+                </div>
+                <select id="teach-marks" aria-label="定位示教标记" hidden></select>
+                <div class="teach-row">
+                  <button class="btn" id="teach-fit" disabled>生成候选</button>
+                  <button class="btn" id="teach-use" hidden>载入草稿</button>
+                  <button class="btn" id="teach-dismiss" hidden>取消</button>
+                </div>
+                <output id="teach-result" role="status"></output>
+              </div>
+            </details>
+
+            <section class="route-group" id="survey-panel-wrap">
+              <div class="survey-head">
+                <details id="survey-panel" hidden>
+                  <summary>沙盘标定与对比</summary>
+                  <div class="route-modes" id="survey-tabs">
+                    <button class="btn" data-survey="marks">标注</button>
+                    <button class="btn" data-survey="stop">停车</button>
+                    <button class="btn" data-survey="measure">测距</button>
+                    <button class="btn" data-survey="compare">对比</button>
+                    <button class="btn" data-survey="transfer">迁移</button>
+                  </div>
+                  <div id="survey-transfer">
+                    <select id="transfer-kind" aria-label="导出内容">
+                      <option value="draft">当前草稿</option>
+                      <option value="saved">“我的路线”下拉框选中项</option>
+                      <option value="marks">全部道路标注（含未保存）</option>
+                    </select>
+                    <div class="survey-row">
+                      <button class="btn btn-subtle" id="transfer-export">导出 JSON</button>
+                      <button class="btn btn-subtle" id="transfer-import">导入 JSON</button>
+                      <input type="file" id="transfer-file" hidden accept=".json,application/json">
+                    </div>
+                    <output id="transfer-hint" role="status"></output>
+                    <div class="muted">只导入当前浏览器。路线同名自动另存，标注合并后手动保存。换端口、电脑或浏览器需重新导入。</div>
+                  </div>
+                  <div id="survey-compare">
+                    <label class="survey-row">A <select id="compare-a" aria-label="对比 A"></select></label>
+                    <label class="survey-row">B <select id="compare-b" aria-label="对比 B"></select></label>
+                    <div class="survey-row">
+                      <select id="compare-part" aria-label="对比范围">
+                        <option value="0">全路线</option><option value="1">123 → 271 → 250</option>
+                        <option value="2">250 → 257 → 278</option><option value="3">278 → 296</option>
+                      </select>
+                      <button class="btn btn-subtle" id="compare-focus">看全段</button>
+                    </div>
+                    <div class="survey-row">
+                      <select id="compare-layer" aria-label="对比内容">
+                        <option value="ref">路线形状</option><option value="predict" selected>控制预测</option>
+                        <option value="wheels">前后轮迹</option><option value="sweep">车身与轮胎扫掠</option>
+                      </select>
+                      <select id="compare-show" aria-label="叠加方式">
+                        <option value="both">叠加 A/B</option><option value="0">仅 A</option><option value="1">仅 B</option>
+                      </select>
+                    </div>
+                    <div id="compare-stats"></div>
+                    <output id="compare-spot"></output>
+                    <output class="muted" id="compare-hint"></output>
+                    <div class="muted">橙 A、蓝 B。细虚线为参考线，粗实线为所选车原速预测（无补偿）。前轮实线，后轮虚线。半径取局部参考曲线，接缝含选段端点。</div>
+                  </div>
+                  <div id="survey-measure">
+                    <div class="survey-row">
+                      <select id="ruler-kind" aria-label="测量方式">
+                        <option value="chord">两点直线</option><option value="normal">点到直线</option>
+                        <option value="route">沿当前路线</option><option value="nodes">节点之间</option>
+                      </select>
+                      <button class="btn btn-subtle" id="ruler-reset">重测</button>
+                    </div>
+                    <output id="ruler-hint" class="muted"></output>
+                    <output id="ruler-values"></output>
+                  </div>
+                  <div id="survey-stop">
+                    <div class="survey-row">
+                      <select id="park-site" aria-label="预览停车节点"><option>250</option><option>296</option></select>
+                      <button class="btn btn-subtle" id="park-focus">定位路口</button>
+                      <label>滑行 cm<input id="park-roll" type="number" step="0.01" min="0" max="50" value="2.87"></label>
+                    </div>
+                    <select id="park-cross" aria-label="参照斑马线"></select>
+                    <output class="muted" id="park-entry"></output>
+                    <div id="park-table">
+                      <div><span>触发 cm</span><span>停稳角差</span><span>余距 cm</span><span>近边 cm</span></div>
+                      <div id="park-rows"></div>
+                    </div>
+                    <output id="park-detail"></output>
+                    <div class="muted">橙虚框发零，实框估停。余距为定位点沿车道到节点的投影，负值表示已过。近边取前沿含两角的最短距离，“已过”指前角越过近边延长线。2.87 cm 来自车贴 2 号一次 250 灯停，仅作假设。</div>
+                    <div class="muted" id="park-model"></div>
+                  </div>
+                  <div id="survey-marks">
+                    <div class="survey-row">
+                      <select id="mark-type" aria-label="新建类型">
+                        <option value="cross">斑马线</option><option value="stop">停止线</option>
+                        <option value="edge">道路边界</option><option value="pin">现场参考点</option>
+                      </select>
+                      <button class="btn btn-subtle" id="mark-new">新建</button>
+                    </div>
+                    <div class="survey-row">
+                      <select id="mark-site" aria-label="新建标注位置">
+                        <option value="250">新建于 250 路口</option><option value="296">新建于 296 路口</option><option value="">不绑定路口</option>
+                      </select>
+                      <button class="btn btn-subtle" id="mark-locate">放大路口</button>
+                    </div>
+                    <select id="mark-list" aria-label="已绘标注"></select>
+                    <div id="mark-fields">
+                      <div id="mark-pin-row" hidden>
+                        <input id="mark-pin" maxlength="32" placeholder="物理参照编号" aria-label="物理参照编号">
+                      </div>
+                      <label class="survey-row">选中项归属
+                        <select id="mark-binding"><option value="">不绑定</option><option>250</option><option>296</option></select>
+                      </label>
+                      <div class="survey-row">
+                        <input type="text" id="mark-name" maxlength="40" placeholder="备注或名称" aria-label="标注名称">
+                        <select id="mark-source" aria-label="标注依据">
+                          <option value="manual">人工标注</option><option value="estimate">估算</option><option value="measured">现场实测</option>
+                        </select>
+                      </div>
+                      <div class="survey-row">
+                        <label>A X (m)<input id="mark-ax" type="number" step="0.001"></label>
+                        <label>A Y (m)<input id="mark-ay" type="number" step="0.001"></label>
+                      </div>
+                      <div id="mark-line">
+                        <div class="survey-row">
+                          <label>B X (m)<input id="mark-bx" type="number" step="0.001"></label>
+                          <label>B Y (m)<input id="mark-by" type="number" step="0.001"></label>
+                        </div>
+                        <div class="survey-row">
+                          <label>长 cm<input id="mark-length" type="number" min="0.1" step="0.1"></label>
+                          <label>宽 cm<input id="mark-width" type="number" min="0.1" step="0.1"></label>
+                          <label>方向 °<input id="mark-angle" type="number" step="1"></label>
+                        </div>
+                      </div>
+                      <button class="btn btn-subtle" id="mark-delete">删除选中标注</button>
+                    </div>
+                    <output id="mark-hint" class="muted"></output>
+                    <div class="survey-row">
+                      <button class="btn btn-subtle" id="mark-undo">撤销</button>
+                      <span id="mark-dirty"></span>
+                      <button class="btn btn-subtle" id="mark-save">保存标注</button>
+                    </div>
+                  </div>
+                </details>
+                <label><input id="mark-visible" type="checkbox"> 显示标注 <span id="mark-count">0</span></label>
+              </div>
+            </section>
+              </div>
+            </details>
+          </div>
+          <div class="route-vehicle">
+            <div class="card-head"><strong>5. 装载到车辆</strong><span id="route-car">车端离线</span></div>
+            <output id="route-feedback" aria-live="polite"></output>
+            <div id="route-current" class="muted"></div>
+            <button id="route-apply" class="btn btn-primary" disabled>装载到当前车</button>
+            <details class="route-extra"><summary>车端开机默认路线</summary>
+            <div class="traj-jumps">
+              <button id="route-set-default" class="btn btn-subtle" disabled title="写入小车闪存，下次开机重启或大屏直连自动加载此路线">装载并设为默认</button>
+              <button id="route-clear-default" class="btn btn-subtle" hidden disabled title="清除车端自定义开机默认路线，恢复默认沙盘左圈">恢复并装载左圈</button>
+            </div>
+            </details>
+            <a href="#/manual">6. 进入驾驶与巡航 →</a>
+          </div>
+        </aside>
+      </section>
+
+      <!-- Page 3: 手动驾驶 -->
+      <section id="view-manual" class="view-scroll hidden">
+        <div class="page-container narrow">
+          <div class="page-head">
+            <div>
+              <h1>手动驾驶</h1>
+              <p class="muted">手动驾驶时按住鼠标方向键或 W / A / D，松开或失焦停车。空格停车，Esc 双车急停。</p>
+            </div>
+            <strong id="cruise-state">正在查询车端</strong>
+          </div>
+
+          <div class="interlock-bar">
+            <strong id="drive-permission" role="status">正在核对车辆状态</strong>　<span id="drive-reason"></span>
+          </div>
+          <div class="cruise-actions">
+            <div id="drive-route" class="mono">车端路线待确认</div>
+            <label class="single-lap"><input type="checkbox" id="single-lap" disabled /> 跑一圈停车</label>
+          </div>
+          <div class="cruise-actions light-settings">
+            <label class="gp-toggle"><input type="checkbox" id="traffic-lights-toggle" disabled autocomplete="off" /> 全局红绿灯检测</label>
+            <button id="btn-bypass-296" type="button" class="btn btn-sm btn-subtle" disabled>中心路口(296) 闯红灯</button>
+            <output id="traffic-feedback" role="status"></output>
+            <span id="traffic-reason" class="muted"></span>
+            <select id="traffic-stop-m" autocomplete="off" disabled hidden><option value="">待回传</option></select>
+            <span id="traffic-distance" class="muted"></span>
+            <div class="manual-tl-row">
+              <span class="muted">路口停止线：</span>
+              <div id="manual-tl-stops" class="manual-tl-stops"></div>
+              <button type="button" id="btn-manual-tl-save" class="btn btn-xs btn-subtle">保存停止线</button>
+              <button type="button" id="btn-manual-tl-map" class="btn btn-xs btn-subtle">地图调整信号点 →</button>
+              <output id="manual-tl-status" class="muted" role="status"></output>
+            </div>
+          </div>
+          <div class="cruise-actions">
+            <label class="single-lap">巡航直道
+              <select id="cruise-speed" autocomplete="off" disabled></select>
+            </label>
+            <label class="single-lap">急弯上限
+              <select id="turn-speed-select" autocomplete="off" disabled></select>
+            </label>
+            <label class="single-lap">前向避障
+              <select id="obstacle-stop-m" autocomplete="off" disabled>
+                <option value="0.18">0.18 m</option>
+                <option value="0.25">0.25 m</option>
+                <option value="0.30">0.30 m</option>
+                <option value="0.35">0.35 m</option>
+                <option value="0.40">0.40 m</option>
+                <option value="0.45" selected>0.45 m</option>
+                <option value="0.50">0.50 m</option>
+                <option value="0.55">0.55 m</option>
+                <option value="0.60">0.60 m</option>
+                <option value="0.70">0.70 m</option>
+                <option value="0.80">0.80 m</option>
+              </select>
+            </label>
+            <button class="btn btn-primary" data-control="start" disabled>启动连续巡航</button>
+            <button class="btn btn-subtle" data-control="stop">停车 · 空格</button>
+            <button class="btn btn-primary" data-control="fleet" disabled>双车连续巡航</button>
+            <details id="demo-panel" class="signal-actions" hidden>
+              <summary>250 模拟闯红灯 · 单次演示</summary>
+              <label class="single-lap"><input type="checkbox" id="red-demo-250" disabled autocomplete="off" /> 仅本次单圈启用</label>
+              <span id="demo-reason" class="muted"></span>
+            </details>
+          </div>
+          <div class="gp-actions gp-drive">
+            <label class="gp-toggle" title="勾选后用手柄操控；取消勾选（或直接操作下方键盘/网页按钮/滑块，或按手柄 Start 键）即可切回上位机网页控制"><input id="gp-enable" type="checkbox" disabled autocomplete="off"> <span id="gp-enable-label">手柄驾驶</span></label>
+            <label class="gp-toggle" title="赛车模式（免按 LB）：直接拉 RT 前进、LT 倒车、按 RB 恒速，左摇杆转向，十字键 ↑/↓ 切档，松开扳机即停车。">手柄满扳机限速
+              <select id="gp-limit" autocomplete="off">
+                <option value="20">0.02 m/s</option>
+                <option value="40">0.04 m/s</option>
+                <option value="60">0.06 m/s</option>
+                <option value="80" selected>0.08 m/s</option>
+                <option value="100">0.10 m/s</option>
+                <option value="120">0.12 m/s</option>
+                <option value="150">0.15 m/s</option>
+              </select>
+            </label>
+            <label class="gp-toggle" title="柔和精控：摇杆中心微调更稳、出弯回正更快、RT 油门缓起不猛窜">手感
+              <select id="gp-feel" autocomplete="off">
+                <option value="soft" selected>柔和精控</option>
+                <option value="balanced">均衡标准</option>
+                <option value="linear">直通线性</option>
+              </select>
+            </label>
+            <strong id="gp-state" role="status">仅预览</strong>
+          </div>
+          <div class="gp-actions gp-options">
+            <label class="single-lap" title="仅在全局未开启、路口已映射时可额外开启；切换前退出手柄驾驶"><input id="gp-signals" type="checkbox" disabled autocomplete="off"> 手柄额外灯控</label>
+            <label class="gp-toggle"><input id="gp-radar-guard" type="checkbox" autocomplete="off"> 手柄雷达避障</label>
+            <span class="muted" id="gp-light-status"></span>
+            <label class="single-lap"><input id="cam-enable" type="checkbox" autocomplete="off"> 车载画面</label>
+            <span id="cam-state" class="muted"></span>
+          </div>
+          <img id="cam-frame" alt="当前车辆前视画面" hidden>
+
+          <div class="grid-2">
+            <!-- Ackermann Teleop Card -->
+            <section class="card">
+              <div class="card-head">
+                <h3>键盘与网页按钮遥控</h3>
+                <span class="muted mono">仅管 W/A/D 与下方按钮 · 不影响手柄</span>
+              </div>
+              <div class="slider-field mono">
+                <div class="slider-meta"><label for="teleop-vx">键盘 / 网页按钮固定速度</label><strong id="teleop-vx-val">0.04 m/s</strong></div>
+                <input id="teleop-vx" type="range" min="0.02" max="0.15" step="0.01" value="0.04" />
+                <div class="drive-speeds" role="group" aria-label="预设前进速度，单位米每秒">
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.04">0.04</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.06">0.06</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.08">0.08</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.10">0.10</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.12">0.12</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.15">0.15</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.18" disabled title="停稳后仅供单车直行试验">试 0.18</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.20" disabled title="仅供直行试验，常规接入不开放">试 0.20</button>
+                  <button type="button" class="btn btn-subtle" data-drive-speed="0.25" disabled title="仅供直行试验，常规接入不开放">试 0.25</button>
+                </div>
+                <div id="drive-trial" class="muted" hidden></div>
+              </div>
+              <div class="teleop-pad">
+                <button class="btn btn-pad" data-teleop="a" disabled>↖ 左前 · A</button>
+                <button class="btn btn-pad" data-teleop="w" disabled>↑ 前进 · W</button>
+                <button class="btn btn-pad" data-teleop="d" disabled>↗ 右前 · D</button>
+                <button class="btn btn-pad" data-teleop="reverse" aria-describedby="drive-rear" disabled>↓ 按住倒车</button>
+              </div>
+              <button class="btn btn-pad btn-danger" id="btn-teleop-stop">■ 当前车急停</button>
+              <div class="card-desc">W、A、D 可接管巡航，转向时向前行驶。停稳并确认后方清空后，按住直线倒车，固定 0.04 m/s。仅按钮标有 S 时支持键盘倒车。</div>
+              <div id="teleop-result" class="result-box" role="status">等待操作</div>
+              <div id="drive-motion" class="muted">低速起步有延迟，松开后等轮速归零再核对位移</div>
+            </section>
+
+            <section class="card drive-instruments">
+              <div class="card-head"><h3>车端实况</h3><span id="drive-link" class="chip chip-slate">等待连接</span></div>
+              <div class="drive-metrics">
+                <span>电池电压 <small id="drive-battery-note"></small><strong id="drive-voltage">—</strong></span>
+                <span>前方最近回波 <small id="drive-stop-range"></small><strong id="drive-range">—</strong></span>
+                <span>实测车速<strong id="drive-velocity">—</strong></span>
+                <span>指令速度<strong id="drive-request">—</strong></span>
+              </div>
+              <div id="drive-rear" class="muted"></div>
+              <div id="drive-pose" class="mono"></div>
+              <div id="drive-sensors" class="muted"></div>
+              <div id="drive-lamps" class="hud-sig-lamps" hidden>
+                <span>沙盘实况灯色</span>
+                <span>H 横向 <b id="drive-h">—</b></span>
+                <span>V 纵向 <b id="drive-v">—</b></span>
+                <span id="drive-signal-age"></span>
+              </div>
+              <div id="drive-light" class="muted"></div>
+              <div id="drive-last-input" class="muted"></div>
+              <strong id="drive-start">单车测试 1 → 123 · 双车备用 278 → 296</strong>
+              <div class="muted" id="turn-speed">巡航档位：直道 0.10 m/s · 弯道 0.08 m/s</div>
+              <div class="card-desc">复位后保持停车。关闭网页不会停止巡航，请先停车并确认实车停稳。</div>
+            </section>
+          </div>
+
+          <details id="gamepad-panel" class="card fold-card" open>
+            <summary>手柄 <span id="gamepad-pill" class="chip chip-slate">未检测到手柄</span></summary>
+            <div class="gamepad-panel">
+              <strong id="gamepad-info">等待本机手柄输入</strong>
+              <section id="teach-manual" class="teach-tools" aria-label="人工示教">
+                <div class="teach-row">
+                  <strong>人工示教</strong>
+                  <button class="btn btn-sm" id="teach-start" disabled>开始录制 (Y)</button>
+                  <button class="btn btn-sm" id="teach-end" disabled>结束录制 (Y)</button>
+                  <button class="btn btn-sm" id="teach-download" disabled>导出 JSON</button>
+                </div>
+                <div class="teach-row">
+                  <select id="teach-tags" aria-label="标记类型"><option value="">自定义</option><option>入弯</option><option>弯中</option><option>出弯</option><option>外侧贴线</option><option>内侧贴线</option><option>擦线点</option><option>停车线</option><option>斑马线</option></select>
+                  <input id="teach-note" placeholder="备注（手柄按 X 一键标记当前位置）" aria-label="标记备注" maxlength="50">
+                  <button class="btn btn-sm" id="teach-mark" disabled>标记位置 (X)</button>
+                </div>
+                <output id="teach-status">等待实车 AMCL</output>
+              </section>
+              <div class="gp-grid mono">
+                <div class="gp-row"><label for="gp-steer">左摇杆 X</label><meter id="gp-steer" min="-1" max="1" value="0"></meter><output id="gp-steer-val"></output></div>
+                <div class="gp-row"><label for="gp-rt">RT · 7</label><meter id="gp-rt" value="0"></meter><output id="gp-rt-val"></output></div>
+                <div class="gp-row"><label for="gp-lt">LT · 6</label><meter id="gp-lt" value="0"></meter><output id="gp-lt-val"></output></div>
+              </div>
+              <div class="gp-flags mono">
+                <span id="gp-input"></span>
+                <span id="gp-native"></span>
+                <span id="gp-reverse"></span>
+              </div>
+              <div class="muted" style="font-size:12px">回中后按 <b>Start</b> 切换驾驶。按住 <b>LB</b>，再选 <b>RT</b> 渐进前进 / <b>RB</b> 按住恒速 / <b>LT</b> 低速直线倒车。<b>A</b> 停车 · <b>B</b> 当前车急停（驾驶启用时无需 LB）。<b>十字键↑↓</b> 调限速 · <b>←→</b> 转向微调（L3 归零） · <b>Select</b> 切车 · <b>Y</b> 录制 · <b>X</b> 标记</div>
+              <div class="gp-flags mono" id="gp-flags"></div>
+              <div class="gp-values mono" id="gp-axes"></div>
+              <div class="gp-values mono" id="gp-buttons"></div>
+              <div class="gp-actions">
+                <button id="btn-gamepad-dryrun" type="button" class="btn btn-sm btn-subtle" disabled>上报本次预览</button>
+                <output id="gamepad-result" role="status"></output>
+              </div>
+            </div>
+          </details>
+
+
+        </div>
+      </section>
+
+      <!-- Page 4: 设置与诊断 (Foxglove-Inspired Diagnostics & Settings Workbench) -->
+      <section id="view-diagnostics" class="view-scroll hidden">
+        <div class="page-container">
+          <div class="page-head">
+            <div>
+              <h1>设置与诊断</h1>
+              <p class="muted">查看车辆连接、传感器、最近操作与停车状态</p>
+            </div>
+            <div class="head-actions">
+              <span id="console-build" class="chip chip-slate">正在核对版本</span>
+              <span id="diag-sse-pill" class="chip chip-slate">SSE 连接中…</span>
+              <button id="btn-refresh" class="btn btn-sm btn-subtle">刷新状态</button>
+            </div>
+          </div>
+
+          <section class="card hidden" id="car-link">
+            <div class="card-head">
+              <h3 id="link-title">实车连接</h3>
+              <span class="chip chip-slate" id="link-status"></span>
+            </div>
+            <div class="inline-row" style="flex-wrap:wrap">
+              <select id="link-node" aria-label="定位起点">
+                <option value="1">起点 1 → 123</option>
+                <option value="278">双车 · 278 → 296</option>
+              </select>
+              <button class="btn btn-sm btn-subtle" data-link="check">检测连接</button>
+              <button class="btn btn-sm btn-primary" data-link="connect">连接车辆</button>
+              <button class="btn btn-sm btn-subtle" data-link="monitor">只读监测</button>
+              <button class="btn btn-sm btn-danger" data-link="disconnect">断开车辆</button>
+            </div>
+            <div id="link-detail" role="status" style="white-space:pre-line;overflow-wrap:anywhere"></div>
+            <div class="note-muted">连接及重连均锁存急停。等待传感器和定位就绪，现场确认安全后再到手动驾驶页复位。只读模式禁止复位。</div>
+          </section>
+
+          <!-- Fleet Independent Slots -->
+          <div id="diag-fleet-grid" class="grid-2"></div>
+
+          <!-- Source Controls + Channel Diagnostics -->
+          <div class="grid-2">
+            <section class="card">
+              <div class="card-head">
+                <h3>当前车连接</h3>
+                <span id="diag-active-car" class="chip chip-cyan mono">—</span>
+              </div>
+              <details id="legacy-source-controls">
+              <summary>工程调试 · 历史回放与只读采集</summary>
+              <label class="field-label" for="source-select">选择数据源</label>
+              <div class="inline-row">
+                <select id="source-select" class="select-input"></select>
+                <button id="btn-diag-ssh-connect" class="btn btn-sm btn-primary">连接 SSH</button>
+                <button id="btn-apply-source" class="btn btn-sm btn-subtle">应用回放/模拟</button>
+                <button id="btn-disconnect" class="btn btn-sm btn-danger">断开清值</button>
+              </div>
+
+              <div class="field-label" style="margin-top: 10px;">HostStreamGate 门禁与 ProxyJump 模拟验证</div>
+              <div class="btn-grid-2">
+                <button class="btn btn-sm btn-subtle" data-quick-source="proxyjump_mock_normal">ProxyJump 模拟流</button>
+                <button class="btn btn-sm btn-subtle" data-quick-source="mock_sample_timeout">注入样本超期清值</button>
+                <button class="btn btn-sm btn-subtle" data-quick-source="mock_abrupt_disconnect">注入异常断线清值</button>
+                <button class="btn btn-sm btn-subtle" data-quick-source="mock_wrong_identity">注入错车 SN 拦截</button>
+              </div>
+
+              </details>
+              <div id="diag-summary" class="note-muted" style="margin-top: 8px;">—</div>
+              <code id="diag-check-command" class="result-box mono" hidden></code>
+            </section>
+
+            <section class="card">
+              <div class="card-head">
+                <h3>车端控制与传感器</h3>
+                <span id="diag-stream-pill" class="chip chip-slate">离线</span>
+              </div>
+              <div id="diag-alert-banner" class="diag-alert-bar diag-alert-slate">
+                <strong id="diag-alert-cat">未连接</strong>
+                <span id="diag-alert-detail">默认离线状态，全部电压与里程计通道已清零。</span>
+              </div>
+              <div class="diag-split">
+                <dl id="diag-conn-kv" class="kv-table mono"></dl>
+                <div class="diag-spark-wrap">
+                  <div class="field-label">3S 电池电压趋势（非离线时记录 · 断连/超期即清）</div>
+                  <svg id="volt-sparkline" class="sparkline" viewBox="0 0 220 56" preserveAspectRatio="none"></svg>
+                  <dl id="diag-sensor-kv" class="kv-table mono" style="margin-top: 8px;"></dl>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Sandtable Traffic Signal Read-Only Card + Unified Fleet Snapshot Alignment -->
+          <div class="grid-2">
+            <section class="card" id="traffic-signal-card">
+              <div class="card-head">
+                <h3>沙盘红绿灯（UDP 8765 / 离线模拟 · 只读）</h3>
+                <span id="sig-gate-chip" class="chip chip-rose">默认禁行 (HOLD)</span>
+              </div>
+              <p class="card-desc">
+                复用 <code>wheeltec_traffic_signal_probe</code> 被动解析与 <code>SignalReleaseGate</code>；不发送任何网络包或底盘控制指令，超时（&gt;3.0s）、灯色不明或现场映射未核实时强制锁定禁行。
+              </p>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-primary" data-sig-action="sim_cycle">离线模拟循环</button>
+                <button class="btn btn-sm btn-amber" data-sig-action="sim_stale">注入超时禁行 (&gt;3s)</button>
+                <button class="btn btn-sm btn-subtle" data-sig-action="sim_unknown">注入不明灯色</button>
+                <button class="btn btn-sm btn-subtle" data-sig-action="udp_passive">UDP 8765 只读监听</button>
+                <button class="btn btn-sm btn-danger" data-sig-action="offline">停止/重置</button>
+              </div>
+              <div class="sig-lamp-grid mono">
+                <div class="sig-axis-box">
+                  <span class="muted">H 横向原始灯态</span>
+                  <div class="sig-dot-row">
+                    <span id="sig-dot-h" class="sig-dot sig-unknown"></span>
+                    <strong id="sig-val-h">—</strong>
+                  </div>
+                </div>
+                <div class="sig-axis-box">
+                  <span class="muted">V 纵向原始灯态</span>
+                  <div class="sig-dot-row">
+                    <span id="sig-dot-v" class="sig-dot sig-unknown"></span>
+                    <strong id="sig-val-v">—</strong>
+                  </div>
+                </div>
+                <div class="sig-axis-box">
+                  <span class="muted">倒计时 / 新鲜度</span>
+                  <strong id="sig-val-cd">—</strong>
+                </div>
+              </div>
+              <dl id="sig-meta-kv" class="kv-table mono"></dl>
+              <div id="sig-verdict-box" class="result-box result-prohibit mono">
+                #296 路口裁决: HOLD_BEFORE_STOP_LINE · 未收到广播报文 · 默认禁行
+              </div>
+            </section>
+
+            <section class="card" id="unified-fleet-card">
+              <div class="card-head">
+                <h3>车队状态快照</h3>
+                <button id="btn-refresh-unified" class="btn btn-xs btn-primary">刷新快照</button>
+              </div>
+              <p class="card-desc">
+                由本机 HTTP 后端提供。大屏和手机可独立读取车队状态与定位。
+              </p>
+              <dl id="unified-summary-kv" class="kv-table mono"></dl>
+              <details class="fold-card" style="border: 1px solid var(--border); border-radius: 5px;">
+                <summary>查看 <code>GET /api/v1/fleet/snapshot</code> 实时归一化 JSON</summary>
+                <div class="fold-body">
+                  <pre id="unified-json-box" class="code-box mono">等待加载…</pre>
+                </div>
+              </details>
+            </section>
+          </div>
+
+          <!-- Filterable Developer Logs -->
+          <section class="card">
+            <div class="card-head log-head-wrap">
+              <div class="log-head-left">
+                <h3>开发者实时日志</h3>
+                <div class="log-filters" id="log-filters">
+                  <button class="filter-btn active" data-cat="all">全部</button>
+                  <button class="filter-btn" data-cat="stream">流接收</button>
+                  <button class="filter-btn" data-cat="gate">安全门禁</button>
+                  <button class="filter-btn" data-cat="proxyjump">ProxyJump</button>
+                  <button class="filter-btn" data-cat="traffic_signal">红绿灯只读</button>
+                  <button class="filter-btn" data-cat="reserved_control">遥控</button>
+                  <button class="filter-btn" data-cat="reserved_nav2">Nav2 预留</button>
+                </div>
+              </div>
+              <button id="btn-log-clear" class="btn btn-xs btn-subtle">清空</button>
+            </div>
+            <div id="log-list" class="log-list mono"></div>
+          </section>
+
+          <!-- Collapsible Engineering Details -->
+          <details class="card fold-card" id="fold-proxyjump">
+            <summary>SSH ProxyJump 离线安全核验 (`ssh -G` · 零网络触达)</summary>
+            <div class="fold-body">
+              <div class="inline-row" style="margin-bottom: 8px;">
+                <span class="muted">核查 <code>wheeltec-lab.ssh_config</code> 的双跳严格指纹、<code>HostKeyAlias</code>、<code>BatchMode</code> 与禁代理转发配置。</span>
+                <button id="btn-run-ssh-audit" class="btn btn-sm btn-primary">执行离线核查</button>
+              </div>
+              <pre id="proxyjump-output" class="code-box mono">等待加载…</pre>
+            </div>
+          </details>
+
+          <details class="card fold-card">
+            <summary>统一上位机通用 API 契约 (`/api/v1`)</summary>
+            <div class="fold-body">
+              <pre id="api-contract-box" class="code-box mono">加载中…</pre>
+            </div>
+          </details>
+
+          <details class="card fold-card">
+            <summary>新车项目 (`lxc331/intelligent_car/app_new`) 功能复用边界审计</summary>
+            <div class="fold-body">
+              <table class="audit-table">
+                <thead>
+                  <tr><th>功能域</th><th>可借鉴 / 复用边界</th><th>禁止复制项</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>地图</td><td>共享沙盘公共占用栅格与路网几何（SHA-256 固化）</td><td>ClawPi 车体 footprint 与未复核标定声明</td></tr>
+                  <tr><td>路线规划</td><td>前端地图选点交互与纯数学折线连续性校验</td><td>全向车窄通道避障参数、Docker 导航脚本</td></tr>
+                  <tr><td>红绿灯广播</td><td>UDP 8765 非阻塞监听与双轴灯组 UI 形态</td><td>未现场核实的红绿反色映射、超时保留旧灯态</td></tr>
+                  <tr><td>视频</td><td>按需单路 MJPEG/HTTP 代理与路侧相机配置槽位</td><td>ClawPi 固定端口/话题假设与双路常驻高码率流</td></tr>
+                  <tr><td>通用交互</td><td>分页隔离、递增序号、松手/切车即停、HTTP+SSE 模式</td><td>麦克纳姆轮 Q/E 横移、夹爪舵机、密码自动登录、mV 电池模型</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

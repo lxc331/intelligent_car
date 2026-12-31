@@ -1,0 +1,40 @@
+#parkingToggle{background:#234545;color:#95f7dc;border:1px solid #397765}
+.parking nav,.parking .tools,.parking #legend,.parking #layerbox label:has(#extension,#widths){display:none}
+.parking #parkingToggle{margin-left:auto}
+#parking{min-width:0;font-variant-numeric:tabular-nums}
+#parkScroll{overflow:auto;flex:1}
+#parking section{padding:13px 17px}
+#parking h3{margin:6px 0}
+#parking .row{margin:5px 0;gap:7px}
+#parking input[type=checkbox]{min-height:0;display:inline-block;margin-right:7px}
+#parking :is(button,input:not([type=checkbox]),select){font-size:13px;padding:6px 8px;min-height:32px}
+#parking .tabs button{padding:14px 0;font-size:14px}
+#parking :is(p,small){white-space:pre-line;line-height:1.55}
+#alts button,#safety button{width:100%;display:block;text-align:left;margin:4px 0;white-space:normal}
+#alts span{float:right}
+#alts small{display:block;clear:both;font-size:12px}
+#parking .active{color:#05685f;background:#e2f6f0;border-color:#159486}
+#notes:not(:empty),#missing,.caution{color:#93511c;background:#ffefd9;padding:7px;border-radius:5px}
+#sections,#diagnosis{color:#30495d}
+#fields>div{display:grid;align-items:center;grid-template-columns:1fr 26% 30%;gap:4px;padding:3px;border-bottom:1px solid var(--line)}
+#fields label{overflow-wrap:anywhere;min-width:0;cursor:pointer}
+#fields>div:focus-within{background:#ddf5ed}
+#alts small.danger{color:#a33b32}
+#fields select[data-source="2"]{color:#087d72}
+#fields select[data-source="1"]{color:#a15d22}
+#safety .row button{text-align:center}
+#safety button.warn{color:#a33b32}
+#riskLegend{bottom:74px;left:16px;padding:5px 10px;font-size:12px;pointer-events:none}
+#riskLegend span{margin:0 6px}
+#parkTools{left:16px;top:16px;padding:4px}
+#parkTools .active{color:#86f5d8;background:#22504f}
+@media(max-width:800px){
+ #parkScroll{overflow:visible}
+ .parking #parkingToggle{padding:4px 7px}
+ #riskLegend{left:6px;font-size:11px;padding:4px}
+ #parkTools{left:6px;top:7px}
+ #parkTools button{padding:4px 7px}
+ .parking #hint{bottom:114px}
+ .parking header{gap:4px}
+ .parking .brand{font-size:15px}
+}

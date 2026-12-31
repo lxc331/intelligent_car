@@ -1,0 +1,30 @@
+{
+  "network_id": "10dee651cc2a8878",
+  "revision": 5,
+  "sections": [
+    {
+      "via": [1, 123, 271, 250],
+      "anchor": 123, "normal": "outgoing", "preview": true,
+      "center_m": 0.20, "half_span_m": 0.32, "left_m": 0.023,
+      "vehicle_left_m": {"wheeltec-02": 0.040}
+    },
+    {
+      "via": [250, 257, 278, 296],
+      "anchor": 257, "normal": "local",
+      "center_m": 0.15, "half_span_m": 0.48, "left_m": -0.012,
+      "vehicle_left_m": {"wheeltec-02": -0.006}
+    },
+    {
+      "via": [250, 257, 278, 296],
+      "anchor": 278, "normal": "bisector",
+      "center_m": -0.14, "half_span_m": 0.58, "left_m": -0.040,
+      "vehicle_left_m": {"wheeltec-02": -0.018}
+    },
+    {
+      "via": [257, 278, 296, 295],
+      "anchor": 296, "normal": "local",
+      "center_m": -0.14, "half_span_m": 0.51, "left_m": -0.014,
+      "vehicle_left_m": {"wheeltec-02": -0.007}
+    }
+  ]
+}
