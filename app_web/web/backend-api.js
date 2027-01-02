@@ -116,7 +116,7 @@
         return read(endpoint(sandboxOrigin, path));
     }
 
-    // 1、2 号车位姿可选独立只读来源：clawpiPoseBaseUrl 只提供 GET /api/fleet/poses；
+    // 1、2 号车位姿可选独立只读来源：clawpiPoseBaseUrl 只提供位姿相关接口；
     // 留空时由 clawpiBaseUrl（1、2 号车后端）提供。车辆归属仍来自各自后端的 /api/fleet。
     const poseSources = [
         {
@@ -133,42 +133,61 @@
         }
     ];
 
+    function sourceMeta(source) {
+        return {
+            ownerOrigin: source.ownerOrigin,
+            numbers: source.numbers,
+            dedicatedPoseSource: source.origin !== source.ownerOrigin
+        };
+    }
+
+    // 轮询与 SSE 共用同一位姿快照过滤：按 /api/fleet 的车号归属补全 number，
+    // 严格只采信本组车号、丢弃重复 vehicle_id 与不规范条目，避免串组或重复定位。
+    function sanitizePoseSnapshot(data, meta) {
+        if (!data || !Array.isArray(data.vehicles)) return null;
+        const { ownerOrigin, numbers, dedicatedPoseSource } = meta;
+        const counts = new Map();
+        for (const pose of data.vehicles) {
+            if (pose) counts.set(pose.vehicle_id, (counts.get(pose.vehicle_id) || 0) + 1);
+        }
+        const vehicles = data.vehicles.flatMap((pose) => {
+            if (!pose || typeof pose.vehicle_id !== "string") return [];
+            if (counts.get(pose.vehicle_id) !== 1) return [];
+            const owner = vehicleOrigins.get(pose.vehicle_id);
+            if (owner) {
+                const belongs = numbers.includes(owner.number)
+                    && (dedicatedPoseSource || owner.origin === ownerOrigin);
+                return belongs ? [{ ...pose, number: owner.number }] : [];
+            }
+            // 专用只读位姿源在车辆档案尚未加载完成时的兜底：仅接受条目自带的本组车号
+            if (dedicatedPoseSource && numbers.includes(pose.number)) {
+                return [{ ...pose, number: pose.number }];
+            }
+            return [];
+        });
+        return { ...data, vehicles };
+    }
+
     // 两组车辆后端各自提供（或经专用只读来源提供）本组车辆的实时位姿（GET /api/fleet/poses），
-    // 先由 /api/fleet 确认车辆归属，再严格按车号过滤，避免串组或重复定位。
-    async function loadFleetPoses(onUpdate) {
-        await Promise.all(poseSources.map(async ({ name, origin, ownerOrigin, numbers }) => {
+    // 先由 /api/fleet 确认车辆归属，再严格按车号过滤。onlyGroups 可限定只轮询仍在走轮询的组。
+    async function loadFleetPoses(onUpdate, onlyGroups = null) {
+        const groups = onlyGroups
+            ? poseSources.filter((source) => onlyGroups.includes(source.name))
+            : poseSources;
+        await Promise.all(groups.map(async (source) => {
+            const { name, origin, ownerOrigin, numbers } = source;
             const start = performance.now();
             let snapshot = null;
-            const dedicatedPoseSource = origin !== ownerOrigin;
+            const meta = sourceMeta(source);
             const groupDiscovered = Array.from(vehicleOrigins.values()).some((owner) =>
                 owner.origin === ownerOrigin && numbers.includes(owner.number));
-            if (origin && (dedicatedPoseSource || groupDiscovered)) {
+            if (origin && (meta.dedicatedPoseSource || groupDiscovered)) {
                 try {
                     const response = await read(endpoint(origin, "/api/fleet/poses"), 1000);
                     if (response.ok) {
                         const data = await response.json();
-                        if (data && Array.isArray(data.vehicles)) {
-                            const counts = new Map();
-                            for (const pose of data.vehicles) {
-                                if (pose) counts.set(pose.vehicle_id, (counts.get(pose.vehicle_id) || 0) + 1);
-                            }
-                            const vehicles = data.vehicles.flatMap((pose) => {
-                                if (!pose || typeof pose.vehicle_id !== "string") return [];
-                                if (counts.get(pose.vehicle_id) !== 1) return [];
-                                const owner = vehicleOrigins.get(pose.vehicle_id);
-                                if (owner) {
-                                    const belongs = numbers.includes(owner.number)
-                                        && (dedicatedPoseSource || owner.origin === ownerOrigin);
-                                    return belongs ? [{ ...pose, number: owner.number }] : [];
-                                }
-                                // 专用只读位姿源在车辆档案尚未加载完成时的兜底：仅接受条目自带的本组车号
-                                if (dedicatedPoseSource && numbers.includes(pose.number)) {
-                                    return [{ ...pose, number: pose.number }];
-                                }
-                                return [];
-                            });
-                            snapshot = { ...data, vehicles };
-                        }
+                        const sanitized = sanitizePoseSnapshot(data, meta);
+                        if (sanitized) snapshot = sanitized;
                     }
                 } catch {
                     // Each backend loses only its own markers.
@@ -176,6 +195,56 @@
             }
             onUpdate(name, snapshot, performance.now() - start);
         }));
+    }
+
+    // 实时位姿 SSE（GET /api/fleet/poses/stream，与轮询载荷完全一致）：每组后端各自提供。
+    // 页面按组优先连接 SSE，upstream 未实现/连接失败/流中断时自动回退到自适应轮询。
+    function getPoseStreams() {
+        return poseSources.map((source) => ({
+            name: source.name,
+            origin: source.origin,
+            ownerOrigin: source.ownerOrigin,
+            numbers: source.numbers.slice(),
+            dedicatedPoseSource: source.origin !== source.ownerOrigin,
+            url: source.origin ? endpoint(source.origin, "/api/fleet/poses/stream") : null
+        }));
+    }
+
+    function openPoseStream(name, handlers = {}) {
+        const source = poseSources.find((item) => item.name === name);
+        const EventSourceCtor = typeof EventSource === "function" ? EventSource : null;
+        if (!source?.origin || !EventSourceCtor) return null;
+        const meta = sourceMeta(source);
+        const stream = new EventSourceCtor(endpoint(source.origin, "/api/fleet/poses/stream"));
+        let closed = false;
+        stream.onopen = () => {
+            if (!closed) handlers.onOpen?.();
+        };
+        stream.onerror = () => {
+            if (!closed) handlers.onError?.();
+        };
+        stream.onmessage = (event) => {
+            if (closed) return;
+            let data;
+            try {
+                data = JSON.parse(event.data);
+            } catch {
+                return;
+            }
+            const snapshot = sanitizePoseSnapshot(data, meta);
+            if (snapshot) handlers.onMessage?.(name, snapshot);
+        };
+        return {
+            url: stream.url,
+            close() {
+                if (closed) return;
+                closed = true;
+                stream.onopen = null;
+                stream.onmessage = null;
+                stream.onerror = null;
+                stream.close();
+            }
+        };
     }
 
     // 巡航直连接口：1、2 号车走 backends[0]（clawpiBaseUrl，app/ 后端），3、4 号车走 backends[1]
@@ -495,7 +564,7 @@
     }
 
     window.AppWebApi = Object.freeze({
-        loadFleets, loadFleetPoses, vehicleUrl, getVehicle, postVehicle, getSandbox,
+        loadFleets, loadFleetPoses, getPoseStreams, openPoseStream, vehicleUrl, getVehicle, postVehicle, getSandbox,
         startFleetCruise, stopFleetCruise, getFleetCruiseState, shutdownVehicle
     });
 })();

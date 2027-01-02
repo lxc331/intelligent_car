@@ -25,6 +25,9 @@
     const message = document.getElementById("overviewMapMessage");
     const extent = document.getElementById("overviewMapExtent");
     const poses = window.AppWebOverviewPoses;
+    // 叠加图层：在底图绘制完成后以同一投影绘制（例如总览红绿灯小标志）。
+    // 每个图层签名为 fn(context, view)，view 含 data/project/bounds/width/height/scale。
+    const layers = [];
     let map = null;
     let requestId = 0;
     let showFullMap = false;
@@ -70,6 +73,16 @@
         context.drawImage(map.image, left, top, viewWidth, viewHeight,
             xOffset, yOffset, viewWidth * scale, viewHeight * scale);
 
+        const view = { data: map.data, project, bounds: [left, top, right, bottom], width, height, scale };
+        for (const layer of layers) {
+            context.save();
+            try {
+                layer(context, view);
+            } catch (error) {
+                console.error("Could not draw overview map layer", error);
+            }
+            context.restore();
+        }
         poses.setViewport(map.data, project, [left, top, right, bottom], width, height, outputScale);
     }
 
@@ -158,6 +171,17 @@
         extent.textContent = showFullMap ? "聚焦路网" : "显示全图";
         draw();
     });
+    function addLayer(layer) {
+        if (typeof layer === "function") layers.push(layer);
+    }
+
+    // 供叠加图层（如红绿灯状态）在数据变化时请求重绘底图与全部图层。
+    function redraw() {
+        draw();
+    }
+
+    window.AppWebOverviewMap = Object.freeze({ addLayer, redraw });
+
     new ResizeObserver(draw).observe(canvas);
     document.getElementById("refreshButton").addEventListener("click", refresh);
     refresh();

@@ -49,7 +49,7 @@ function fleetVehicle(id, number, online = true) {
     return { id, number, name: `${number} 号车`, online };
 }
 
-function loadApi(config) {
+function loadApi(config, extras = {}) {
     const context = vm.createContext({
         window: { AppWebConfig: config },
         console,
@@ -57,7 +57,8 @@ function loadApi(config) {
         Response,
         URL,
         AbortSignal,
-        performance
+        performance,
+        ...extras
     });
     const code = fs.readFileSync(path.join(WEB_DIR, "backend-api.js"), "utf8");
     vm.runInContext(code, context, { filename: "backend-api.js" });
@@ -430,4 +431,126 @@ test("dashboard-data：3、4 号车回环 endpoint 显示为所属后端网关�
     assert.equal(byNumber.get(4).endpoint, "192.168.167.236:8780");
     assert.equal(byNumber.get(3).name, "3号车");
     assert.equal(byNumber.get(4).name, "4号车");
+});
+
+class FakeEventSource {
+    constructor(url) {
+        this.url = url;
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.closed = false;
+        FakeEventSource.instances.push(this);
+    }
+    close() { this.closed = true; }
+    emitOpen() { this.onopen?.({}); }
+    emitMessage(data) { this.onmessage?.({ data: typeof data === "string" ? data : JSON.stringify(data) }); }
+    emitError() { this.onerror?.({}); }
+}
+FakeEventSource.instances = [];
+
+test("getPoseStreams：按最新配置返回各组 SSE 地址，clawpiPoseBaseUrl 留空回退 clawpiBaseUrl", () => {
+    const empty = loadApi(projectConfig({
+        clawpiBaseUrl: "http://192.168.167.158:8766",
+        legacyBaseUrl: "http://192.168.167.236:8780"
+    }));
+    const streams = empty.getPoseStreams();
+    const byName = new Map(streams.map((item) => [item.name, item]));
+    assert.equal(byName.get("app").url, "http://192.168.167.158:8766/api/fleet/poses/stream");
+    assert.equal(byName.get("app").dedicatedPoseSource, false);
+    assert.equal(byName.get("wheeltec").url, "http://192.168.167.236:8780/api/fleet/poses/stream");
+
+    const dedicated = loadApi(projectConfig({
+        clawpiBaseUrl: "http://192.168.167.158:8766",
+        clawpiPoseBaseUrl: "http://127.0.0.1:9999",
+        legacyBaseUrl: "http://192.168.167.236:8780"
+    }));
+    const appStream = dedicated.getPoseStreams().find((item) => item.name === "app");
+    assert.equal(appStream.url, "http://127.0.0.1:9999/api/fleet/poses/stream");
+    assert.equal(appStream.dedicatedPoseSource, true);
+});
+
+test("openPoseStream：SSE 消息复用位姿过滤与车号映射，非法/重复/别组条目被丢弃，close 彻底解绑", async (t) => {
+    FakeEventSource.instances = [];
+    const legacy = await startMockServer(({ url }) => {
+        if (url === "/api/fleet") {
+            return { json: { vehicles: [fleetVehicle("wheeltec-01", 3), fleetVehicle("wheeltec-02", 4)] } };
+        }
+        return { status: 404, json: {} };
+    });
+    t.after(() => closeServer(legacy));
+
+    const api = loadApi(projectConfig({ legacyBaseUrl: legacy.origin }), { EventSource: FakeEventSource });
+    await api.loadFleets();
+
+    const messages = [];
+    let errors = 0;
+    let opens = 0;
+    const stream = api.openPoseStream("wheeltec", {
+        onOpen: () => { opens += 1; },
+        onError: () => { errors += 1; },
+        onMessage: (name, snapshot) => messages.push({ name, snapshot })
+    });
+    assert.ok(stream);
+    assert.equal(FakeEventSource.instances.length, 1);
+    const es = FakeEventSource.instances[0];
+    assert.equal(es.url, `${legacy.origin}/api/fleet/poses/stream`);
+
+    es.emitOpen();
+    es.emitMessage({
+        project_id: "p", frame_id: "map",
+        vehicles: [
+            { vehicle_id: "wheeltec-01", x: 1, y: 2, yaw: 0.1, age_ms: 50 },
+            { vehicle_id: "wheeltec-02", x: 3, y: 4, yaw: 0.2, age_ms: 60 },
+            { vehicle_id: "HW-1", x: 9, y: 9, yaw: 0, age_ms: 10 } // 别组车辆不得混入
+        ]
+    });
+    es.emitMessage("not-json");
+    es.emitMessage({
+        project_id: "p", frame_id: "map",
+        vehicles: [
+            { vehicle_id: "wheeltec-01", x: 1, y: 2, yaw: 0.1, age_ms: 50 },
+            { vehicle_id: "wheeltec-01", x: 2, y: 2, yaw: 0.1, age_ms: 50 } // 重复 ID 整组剔
+        ]
+    });
+    es.emitError();
+
+    assert.equal(opens, 1);
+    assert.equal(errors, 1);
+    assert.equal(messages.length, 2);
+    assert.equal(messages[0].name, "wheeltec");
+    assert.deepEqual(Array.from(messages[0].snapshot.vehicles, (v) => [v.vehicle_id, v.number]), [["wheeltec-01", 3], ["wheeltec-02", 4]]);
+    assert.equal(messages[1].snapshot.vehicles.length, 0);
+
+    stream.close();
+    assert.equal(es.closed, true);
+    assert.equal(es.onmessage, null);
+    assert.equal(es.onerror, null);
+    assert.equal(api.openPoseStream("unknown-group", {}), null);
+});
+
+test("loadFleetPoses 支持 onlyGroups：SSE 生效的组不再被轮询", async (t) => {
+    const app = await startMockServer(({ url }) => {
+        if (url === "/api/fleet") return { json: { vehicles: [fleetVehicle("HW-1", 1), fleetVehicle("HW-2", 2)] } };
+        if (url === "/api/fleet/poses") {
+            return { json: { project_id: "p", frame_id: "map", vehicles: [{ vehicle_id: "HW-1", x: 1, y: 1, yaw: 0, age_ms: 10 }] } };
+        }
+        return { status: 404, json: {} };
+    });
+    const legacy = await startMockServer(({ url }) => {
+        if (url === "/api/fleet") return { json: { vehicles: [fleetVehicle("wheeltec-01", 3), fleetVehicle("wheeltec-02", 4)] } };
+        if (url === "/api/fleet/poses") {
+            return { json: { project_id: "p", frame_id: "map", vehicles: [{ vehicle_id: "wheeltec-01", x: 2, y: 2, yaw: 0, age_ms: 10 }] } };
+        }
+        return { status: 404, json: {} };
+    });
+    t.after(async () => { await Promise.all([closeServer(app), closeServer(legacy)]); });
+
+    const api = loadApi(projectConfig({ clawpiBaseUrl: app.origin, legacyBaseUrl: legacy.origin }));
+    await api.loadFleets();
+    const updates = new Map();
+    await api.loadFleetPoses((group, snapshot) => updates.set(group, snapshot), ["app"]);
+    assert.equal(app.requests.filter((r) => r.url === "/api/fleet/poses").length, 1);
+    assert.equal(legacy.requests.filter((r) => r.url === "/api/fleet/poses").length, 0);
+    assert.deepEqual(Array.from(updates.keys()), ["app"]);
 });
